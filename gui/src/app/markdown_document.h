@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QColor>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -22,6 +23,8 @@
 #include <QTimer>
 #include <QtQmlIntegration>
 #include <QtTypes>
+
+#include <utility>
 
 namespace refgui::math
 {
@@ -163,14 +166,30 @@ private:
 		bool retry = false;
 	};
 
-	struct CodeSpan
+	enum class PendingUpdate
 	{
-		int id;
-		QTextCursor cursor;
-		QString text;
+		None,
+		Math,
+		Incremental,
+		Full,
 	};
 
-	void appendCodeBlocks(const refgui::session::ImportResult& result);
+	struct CodeSpan
+	{
+		int id = 0;
+		QTextCursor cursor;
+		QString text;
+		qreal appliedHeight = -1.0;
+	};
+
+	void scheduleUpdate(PendingUpdate kind);
+	void flushUpdate();
+	bool applyCodeHeight(CodeSpan& span, qreal height);
+	void restorePreservedCodeHeights(const QList<std::pair<qsizetype, qreal>>& pending);
+	void appendCodeBlocks(const refgui::session::ImportResult& result,
+	                      QList<CodeSpan>* preserved = nullptr,
+	                      qsizetype* preservedCursor = nullptr,
+	                      QList<std::pair<qsizetype, qreal>>* pendingHeights = nullptr);
 	void refreshTaskBlocks(int fromBlockNumber);
 	void scheduleTaskLayout();
 	void refreshTaskLayout();
@@ -208,7 +227,15 @@ private:
 	qreal m_devicePixelRatio = 1.0;
 	QPointer<refgui::math::MathService> m_mathService;
 
+	QTimer m_updateTimer;
+	PendingUpdate m_pendingUpdate = PendingUpdate::None;
+	bool m_hasImported = false;
 	QString m_importedSource;
+	refgui::session::MarkdownStyle m_importedStyle;
+	bool m_importedPreview = false;
+	QVariantMap m_importedImageContext;
+	qreal m_importedImageDpr = 1.0;
+	bool m_importedResolvedRefs = false;
 	qsizetype m_committedOffset = 0;
 	int m_tailBlockNumber = 0;
 	refgui::session::ImportContext m_context;
@@ -219,10 +246,12 @@ private:
 	QList<QPointF> m_taskOrigins;
 	QVariantList m_taskDecorations;
 	QList<CodeSpan> m_code;
+	QHash<int, qsizetype> m_codeIndexById;
 	QList<QPointF> m_codeOrigins;
 	QVariantList m_publishedCode;
 	mutable QVariantList m_codeModel;
 	mutable bool m_codeModelDirty = false;
+	bool m_updatingCodeHeight = false;
 	int m_nextCodeId = 1;
 	bool m_completed = false;
 	QVariantMap m_imageContext;

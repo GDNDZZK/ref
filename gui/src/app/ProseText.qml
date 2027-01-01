@@ -105,7 +105,31 @@ TextEdit {
 		if (!markdown.activateInlineImage(link))
 			Links.open(link)
 	}
-	onWidthChanged: markdown.resizeImages(width)
+	property bool imageResizePending: false
+	function flushImageResize() {
+		imageResizePending = false
+		if (prose.visible && width > 0)
+			markdown.resizeImages(width)
+	}
+	function scheduleImageResize() {
+		if (!prose.visible || imageResizePending || markdown.imageActions.length === 0)
+			return
+		imageResizePending = true
+		Qt.callLater(flushImageResize)
+	}
+	onWidthChanged: scheduleImageResize()
+	onVisibleChanged: {
+		if (!visible)
+			return
+		if (markdown.imageActions.length > 0) {
+			imageRevision += 1
+			scheduleImageResize()
+		}
+		if (markdown.taskDecorations.length > 0)
+			taskRevision += 1
+		if (prose.codeModel.length > 0)
+			codeRevision += 1
+	}
 
 	Connections {
 		target: prose.previewChat && prose.imageContext.sessionId ? prose.previewChat.session : null
@@ -125,7 +149,7 @@ TextEdit {
 	}
 
 	Repeater {
-		model: markdown.imageActions
+		model: prose.visible ? markdown.imageActions : []
 		delegate: Rectangle {
 			id: action
 			objectName: "previewAction"
@@ -151,7 +175,7 @@ TextEdit {
 	}
 
 	Repeater {
-		model: markdown.taskDecorations
+		model: prose.visible ? markdown.taskDecorations : []
 		delegate: Rectangle {
 			objectName: "taskDecoration"
 			required property var modelData
@@ -173,7 +197,7 @@ TextEdit {
 	Repeater {
 		id: codeViews
 		// Keep existing scroll positions when only the document geometry changes.
-		model: prose.codeModel.length
+		model: prose.visible ? prose.codeModel.length : 0
 		delegate: Flickable {
 			id: viewport
 			objectName: "embeddedCodeViewport"
@@ -196,15 +220,39 @@ TextEdit {
 			acceptedButtons: Qt.NoButton
 			interactive: contentWidth > width
 
-			function measure() {
-				markdown.setCodeHeight(entry.id, height)
-				contentX = Math.max(0, Math.min(contentX, contentWidth - width))
+			property bool measurePending: false
+			property int lastMeasuredId: 0
+			property real lastMeasuredHeight: -1
+			property real lastMeasuredFontSize: -1
+
+			function flushMeasure() {
+				measurePending = false
+				if (!prose.visible)
+					return
+				const id = entry.id
+				const h = Math.ceil(height)
+				const fs = prose.font.pixelSize
+				if (id > 0 && h > 0 && (id !== lastMeasuredId || h !== lastMeasuredHeight || fs !== lastMeasuredFontSize)) {
+					lastMeasuredId = id
+					lastMeasuredHeight = h
+					lastMeasuredFontSize = fs
+					markdown.setCodeHeight(id, h)
+				}
+				const clamped = Math.max(0, Math.min(contentX, contentWidth - width))
+				if (contentX !== clamped)
+					contentX = clamped
 			}
-			Component.onCompleted: Qt.callLater(measure)
-			onHeightChanged: Qt.callLater(measure)
-			onEntryChanged: Qt.callLater(measure)
-			onWidthChanged: Qt.callLater(measure)
-			onContentWidthChanged: Qt.callLater(measure)
+			function scheduleMeasure() {
+				if (!prose.visible || measurePending)
+					return
+				measurePending = true
+				Qt.callLater(flushMeasure)
+			}
+			Component.onCompleted: scheduleMeasure()
+			onHeightChanged: scheduleMeasure()
+			onEntryChanged: scheduleMeasure()
+			onWidthChanged: scheduleMeasure()
+			onContentWidthChanged: scheduleMeasure()
 
 			ScrollBar.horizontal: ScrollBar {
 				id: sideBar
@@ -299,10 +347,11 @@ TextEdit {
 	MarkdownDocument {
 		id: markdown
 		imageContext: prose.imageContext
-		onImageActionsChanged: prose.imageRevision += 1
-		onTaskDecorationsChanged: prose.taskRevision += 1
+		onImageActionsChanged: if (prose.visible && markdown.imageActions.length > 0) prose.imageRevision += 1
+		onTaskDecorationsChanged: if (prose.visible && markdown.taskDecorations.length > 0) prose.taskRevision += 1
 		onCodeBlocksChanged: {
-			prose.codeRevision += 1
+			if (prose.visible && prose.codeModel.length > 0)
+				prose.codeRevision += 1
 			const range = prose.partialRange
 			if (range && (!prose.currentEndpoint(range.first) || !prose.currentEndpoint(range.last)))
 				prose.partialRange = null

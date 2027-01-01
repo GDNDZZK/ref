@@ -6,11 +6,13 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QByteArray>
+#include <QCache>
 #include <QFontMetricsF>
 #include <QGlyphRun>
 #include <QImage>
 #include <QPainterPath>
 #include <QRawFont>
+#include <QScopedValueRollback>
 #include <QSet>
 #include <QSizeF>
 #include <QStringView>
@@ -88,17 +90,57 @@ QRectF checkboxInterior(const QFont& font)
 	return ink.adjusted(stroke, stroke, -stroke, -stroke).translated(positions.first());
 }
 
+struct CheckboxMetrics
+{
+	QRectF interior;
+	qreal space = 0;
+	qreal advance = 0;
+};
+
+CheckboxMetrics checkboxMetricsFor(const QFont& font)
+{
+	static QCache<QString, CheckboxMetrics> cache(64);
+	const QString key = font.key();
+	if(const auto* cached = cache.object(key))
+	{
+		return *cached;
+	}
+	CheckboxMetrics computed;
+	computed.interior = checkboxInterior(font);
+	const QFontMetricsF metrics(font);
+	computed.space = metrics.horizontalAdvance(QChar(u' '));
+	computed.advance = metrics.horizontalAdvance(u"\u2610"_s);
+	cache.insert(key, new CheckboxMetrics(computed));
+	return computed;
+}
+
+bool stylesEqual(const refgui::session::MarkdownStyle& a, const refgui::session::MarkdownStyle& b)
+{
+	return a.monoFamily == b.monoFamily
+	       && a.linkColor == b.linkColor
+	       && a.codeBackground == b.codeBackground
+	       && a.quoteColor == b.quoteColor
+	       && a.markBackground == b.markBackground
+	       && a.embedCodeBlocks == b.embedCodeBlocks;
+}
+
 } // namespace
 
 MarkdownDocument::MarkdownDocument(QObject* parent)
 	: QObject(parent)
 {
+	m_updateTimer.setSingleShot(true);
+	m_updateTimer.setInterval(0);
+	connect(&m_updateTimer, &QTimer::timeout, this, &MarkdownDocument::flushUpdate);
+
 	m_layoutTimer.setSingleShot(true);
 	connect(&m_layoutTimer, &QTimer::timeout, this, &MarkdownDocument::refreshTaskLayout);
 }
 
 MarkdownDocument::~MarkdownDocument()
 {
+	m_updateTimer.stop();
+	m_layoutTimer.stop();
 	resetImages();
 	if(m_mathService)
 	{
@@ -109,6 +151,8 @@ MarkdownDocument::~MarkdownDocument()
 void MarkdownDocument::componentComplete()
 {
 	m_completed = true;
+	m_pendingUpdate = PendingUpdate::None;
+	m_updateTimer.stop();
 	fullImport();
 }
 
@@ -141,14 +185,17 @@ void MarkdownDocument::setDocument(QQuickTextDocument* document)
 		text->setUndoRedoEnabled(false);
 		connect(text, &QObject::destroyed, this, &MarkdownDocument::resetImportState);
 		connect(text, &QTextDocument::contentsChanged, this, [this] {
-			m_codeModelDirty = true;
+			if(!m_updatingCodeHeight)
+			{
+				m_codeModelDirty = true;
+			}
 			scheduleTaskLayout();
 		});
 		auto* layout = text->documentLayout();
 		connect(layout, &QAbstractTextDocumentLayout::update, this, &MarkdownDocument::scheduleTaskLayout);
 		connect(layout, &QAbstractTextDocumentLayout::documentSizeChanged, this, &MarkdownDocument::scheduleTaskLayout);
 	}
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit documentChanged();
 }
 
@@ -165,7 +212,7 @@ void MarkdownDocument::setEnabled(bool enabled)
 	}
 	else
 	{
-		fullImport();
+		scheduleUpdate(PendingUpdate::Full);
 	}
 	emit enabledChanged();
 }
@@ -177,7 +224,7 @@ void MarkdownDocument::setSource(const QString& source)
 		return;
 	}
 	m_source = source;
-	update();
+	scheduleUpdate(PendingUpdate::Incremental);
 	emit sourceChanged();
 }
 
@@ -188,7 +235,7 @@ void MarkdownDocument::setStreaming(bool streaming)
 		return;
 	}
 	m_streaming = streaming;
-	update();
+	scheduleUpdate(PendingUpdate::Incremental);
 	emit streamingChanged();
 }
 
@@ -199,7 +246,7 @@ void MarkdownDocument::setLinkColor(const QColor& color)
 		return;
 	}
 	m_linkColor = color;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit linkColorChanged();
 }
 
@@ -210,7 +257,7 @@ void MarkdownDocument::setCodeBackground(const QColor& color)
 		return;
 	}
 	m_codeBackground = color;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit codeBackgroundChanged();
 }
 
@@ -221,7 +268,7 @@ void MarkdownDocument::setMarkBackground(const QColor& color)
 		return;
 	}
 	m_markBackground = color;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit markBackgroundChanged();
 }
 
@@ -232,7 +279,7 @@ void MarkdownDocument::setQuoteColor(const QColor& color)
 		return;
 	}
 	m_quoteColor = color;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit quoteColorChanged();
 }
 
@@ -243,7 +290,7 @@ void MarkdownDocument::setMonoFamily(const QString& family)
 		return;
 	}
 	m_monoFamily = family;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Full);
 	emit monoFamilyChanged();
 }
 
@@ -254,7 +301,7 @@ void MarkdownDocument::setTextColor(const QColor& color)
 		return;
 	}
 	m_textColor = color;
-	renderPendingMath();
+	scheduleUpdate(PendingUpdate::Math);
 	emit textColorChanged();
 }
 
@@ -266,7 +313,11 @@ void MarkdownDocument::setFontSize(qreal fontSize)
 		return;
 	}
 	m_fontSize = sanitized;
-	renderPendingMath();
+	for(auto& span : m_code)
+	{
+		span.appliedHeight = -1.0;
+	}
+	scheduleUpdate(PendingUpdate::Math);
 	scheduleTaskLayout();
 	emit fontSizeChanged();
 }
@@ -279,14 +330,7 @@ void MarkdownDocument::setDevicePixelRatio(qreal dpr)
 		return;
 	}
 	m_devicePixelRatio = sanitized;
-	if(!m_images.isEmpty())
-	{
-		fullImport();
-	}
-	else
-	{
-		renderPendingMath();
-	}
+	scheduleUpdate(!m_images.isEmpty() ? PendingUpdate::Full : PendingUpdate::Math);
 	scheduleTaskLayout();
 	emit devicePixelRatioChanged();
 }
@@ -312,12 +356,95 @@ void MarkdownDocument::setMathService(QObject* service)
 	{
 		connect(m_mathService, &refgui::math::MathService::formulaFinished, this, &MarkdownDocument::onFormulaFinished);
 	}
-	renderPendingMath();
+	scheduleUpdate(PendingUpdate::Math);
 	emit mathServiceChanged();
+}
+
+void MarkdownDocument::scheduleUpdate(PendingUpdate kind)
+{
+	if(!m_completed || !m_enabled || !m_textDocument)
+	{
+		return;
+	}
+	if(static_cast<int>(kind) > static_cast<int>(m_pendingUpdate))
+	{
+		m_pendingUpdate = kind;
+	}
+	if(!m_updateTimer.isActive())
+	{
+		m_updateTimer.start();
+	}
+}
+
+void MarkdownDocument::flushUpdate()
+{
+	const PendingUpdate pending = m_pendingUpdate;
+	m_pendingUpdate = PendingUpdate::None;
+	m_updateTimer.stop();
+	if(pending == PendingUpdate::None || !m_completed || !m_enabled || !m_textDocument)
+	{
+		return;
+	}
+	if(pending == PendingUpdate::Math)
+	{
+		if(m_hasImported)
+		{
+			renderPendingMath();
+		}
+		else
+		{
+			fullImport();
+		}
+		return;
+	}
+
+	const bool preview = !m_streaming && !m_imageContext.isEmpty() && m_source.contains(u"![");
+	const refgui::session::MarkdownStyle style = currentStyle();
+	const bool styleChanged = !m_hasImported || !stylesEqual(style, m_importedStyle);
+	const bool dprChangedForImages = !m_images.isEmpty() && !qFuzzyCompare(m_devicePixelRatio, m_importedImageDpr);
+	const bool previewChanged = !m_hasImported || preview != m_importedPreview
+	                            || (preview && m_imageContext != m_importedImageContext)
+	                            || dprChangedForImages;
+	const bool resolveRefs = !m_streaming && refgui::session::hasLinkReferenceDefinition(m_source);
+	const bool refsNeedFull = resolveRefs && (!m_importedResolvedRefs || m_source != m_importedSource);
+
+	if(pending == PendingUpdate::Full)
+	{
+		if(!m_hasImported || styleChanged || previewChanged || refsNeedFull || m_source != m_importedSource)
+		{
+			fullImport();
+		}
+		else
+		{
+			renderPendingMath();
+		}
+		return;
+	}
+
+	if(styleChanged || previewChanged || refsNeedFull)
+	{
+		fullImport();
+		return;
+	}
+	if(m_source == m_importedSource)
+	{
+		renderPendingMath();
+		return;
+	}
+	update();
 }
 
 void MarkdownDocument::resetImportState()
 {
+	m_updateTimer.stop();
+	m_pendingUpdate = PendingUpdate::None;
+	m_hasImported = false;
+	m_importedStyle = {};
+	m_importedPreview = false;
+	m_importedImageContext.clear();
+	m_importedImageDpr = DefaultDpr;
+	m_importedResolvedRefs = false;
+	const bool hadImages = !m_images.isEmpty();
 	resetImages();
 	m_importedSource.clear();
 	m_committedOffset = 0;
@@ -329,9 +456,14 @@ void MarkdownDocument::resetImportState()
 	m_taskBlocks.clear();
 	m_taskOrigins.clear();
 	m_code.clear();
+	m_codeIndexById.clear();
 	m_codeModel.clear();
 	m_codeModelDirty = false;
 	m_codeOrigins.clear();
+	if(hadImages)
+	{
+		emit imageActionsChanged();
+	}
 	if(!m_taskDecorations.isEmpty())
 	{
 		m_taskDecorations.clear();
@@ -351,10 +483,20 @@ void MarkdownDocument::fullImport()
 		return;
 	}
 
+	const bool sameSource = m_hasImported && m_source == m_importedSource;
+	QList<CodeSpan> previousCode;
+	if(sameSource)
+	{
+		previousCode = std::move(m_code);
+	}
+	qsizetype preservedCursor = 0;
+	QList<std::pair<qsizetype, qreal>> pendingHeights;
+
 	const bool hadImages = !m_images.isEmpty();
 	resetImages();
 	m_taskBlocks.clear();
 	m_code.clear();
+	m_codeIndexById.clear();
 	m_codeModelDirty = true;
 	const bool preview = !m_streaming && !m_imageContext.isEmpty() && m_source.contains(u"![");
 	QString source = m_source;
@@ -369,7 +511,8 @@ void MarkdownDocument::fullImport()
 	{
 		m_context = refgui::session::importContextFor(source);
 	}
-	const bool singlePass = preview || (!m_streaming && refgui::session::hasLinkReferenceDefinition(m_source));
+	const bool resolveRefs = !m_streaming && refgui::session::hasLinkReferenceDefinition(m_source);
+	const bool singlePass = preview || resolveRefs;
 	const qsizetype commit = singlePass ? 0 : refgui::session::findSafeCommitOffset(m_source);
 	const refgui::session::MarkdownStyle style = currentStyle();
 
@@ -382,7 +525,8 @@ void MarkdownDocument::fullImport()
 			m_context);
 		m_tailBlockNumber = 0;
 		m_committedMath.clear();
-		appendCodeBlocks(result);
+		appendCodeBlocks(result, sameSource ? &previousCode : nullptr, &preservedCursor, &pendingHeights);
+		restorePreservedCodeHeights(pendingHeights);
 		if(preview)
 		{
 			prepareImages(result);
@@ -401,7 +545,7 @@ void MarkdownDocument::fullImport()
 			m_context);
 		m_tailBlockNumber = committedResult.nextBlockNumber;
 		m_committedMath = makeMathSpans(committedResult.inlineMath);
-		appendCodeBlocks(committedResult);
+		appendCodeBlocks(committedResult, sameSource ? &previousCode : nullptr, &preservedCursor, &pendingHeights);
 
 		const QStringView tail = QStringView(m_source).sliced(commit);
 		if(!tail.isEmpty())
@@ -413,12 +557,13 @@ void MarkdownDocument::fullImport()
 				style,
 				m_context);
 			m_tailMath = makeMathSpans(tailResult.inlineMath);
-			appendCodeBlocks(tailResult);
+			appendCodeBlocks(tailResult, sameSource ? &previousCode : nullptr, &preservedCursor, &pendingHeights);
 		}
 		else
 		{
 			m_tailMath.clear();
 		}
+		restorePreservedCodeHeights(pendingHeights);
 	}
 
 	if(hadImages || !m_images.isEmpty())
@@ -427,6 +572,12 @@ void MarkdownDocument::fullImport()
 	}
 	m_committedOffset = commit;
 	m_importedSource = m_source;
+	m_importedStyle = style;
+	m_importedPreview = preview;
+	m_importedImageContext = preview ? m_imageContext : QVariantMap{};
+	m_importedImageDpr = m_devicePixelRatio;
+	m_importedResolvedRefs = resolveRefs;
+	m_hasImported = true;
 	renderPendingMath();
 	refreshTaskBlocks(0);
 }
@@ -438,7 +589,8 @@ void MarkdownDocument::update()
 		return;
 	}
 
-	const bool full = !m_images.isEmpty() || (!m_streaming && !m_imageContext.isEmpty())
+	const bool preview = !m_streaming && !m_imageContext.isEmpty() && m_source.contains(u"![");
+	const bool full = !m_images.isEmpty() || preview
 	                  || m_importedSource.isEmpty()
 	                  || !m_source.startsWith(m_importedSource)
 	                  || refgui::session::importContextFor(m_source) != m_context
@@ -451,10 +603,7 @@ void MarkdownDocument::update()
 
 	if(m_source == m_importedSource)
 	{
-		if(!m_streaming)
-		{
-			renderPendingMath();
-		}
+		renderPendingMath();
 		return;
 	}
 
@@ -468,10 +617,17 @@ void MarkdownDocument::update()
 		{
 			m_taskBlocks.removeLast();
 		}
+		QList<CodeSpan> poppedTail;
 		while(!m_code.isEmpty() && m_code.constLast().cursor.blockNumber() >= firstChanged)
 		{
+			m_codeIndexById.remove(m_code.constLast().id);
+			poppedTail.append(std::move(m_code.last()));
 			m_code.removeLast();
 		}
+		std::reverse(poppedTail.begin(), poppedTail.end());
+		qsizetype preservedCursor = 0;
+		QList<std::pair<qsizetype, qreal>> pendingHeights;
+
 		const refgui::session::MarkdownStyle style = currentStyle();
 		QTextCursor editCursor(m_textDocument);
 		editCursor.beginEditBlock();
@@ -485,7 +641,7 @@ void MarkdownDocument::update()
 				m_context);
 			m_tailBlockNumber = committedResult.nextBlockNumber;
 			m_committedMath.append(makeMathSpans(committedResult.inlineMath));
-			appendCodeBlocks(committedResult);
+			appendCodeBlocks(committedResult, &poppedTail, &preservedCursor, &pendingHeights);
 		}
 		const QStringView rest = tail.sliced(delta);
 		if(!rest.isEmpty())
@@ -497,13 +653,14 @@ void MarkdownDocument::update()
 				style,
 				m_context);
 			m_tailMath = makeMathSpans(tailResult.inlineMath);
-			appendCodeBlocks(tailResult);
+			appendCodeBlocks(tailResult, &poppedTail, &preservedCursor, &pendingHeights);
 		}
 		else
 		{
 			m_tailMath.clear();
 		}
 		editCursor.endEditBlock();
+		restorePreservedCodeHeights(pendingHeights);
 		refreshTaskBlocks(firstChanged);
 	}
 
@@ -628,7 +785,10 @@ void MarkdownDocument::onFormulaFinished(const QString& key, bool ok, const QByt
 	}
 }
 
-void MarkdownDocument::appendCodeBlocks(const refgui::session::ImportResult& result)
+void MarkdownDocument::appendCodeBlocks(const refgui::session::ImportResult& result,
+                                        QList<CodeSpan>* preserved,
+                                        qsizetype* preservedCursor,
+                                        QList<std::pair<qsizetype, qreal>>* pendingHeights)
 {
 	m_codeModelDirty = true;
 	for(const auto& anchor : result.codeBlocks)
@@ -636,11 +796,93 @@ void MarkdownDocument::appendCodeBlocks(const refgui::session::ImportResult& res
 		QTextCursor cursor(m_textDocument);
 		cursor.setPosition(anchor.start);
 		cursor.setKeepPositionOnInsert(true);
-		// IDs are never reset on reimport or document replacement. A delayed
-		// measurement from a dead delegate cannot resize its successor.
-		m_code.append(CodeSpan{m_nextCodeId, std::move(cursor), anchor.text});
-		m_nextCodeId = m_nextCodeId == std::numeric_limits<int>::max() ? 1 : m_nextCodeId + 1;
+		int id = 0;
+		qreal previousHeight = -1.0;
+		if(preserved && preservedCursor && *preservedCursor < preserved->size()
+		   && preserved->at(*preservedCursor).text == anchor.text)
+		{
+			id = preserved->at(*preservedCursor).id;
+			previousHeight = preserved->at(*preservedCursor).appliedHeight;
+			++(*preservedCursor);
+		}
+		if(id == 0)
+		{
+			// IDs are never reset on reimport or document replacement. A delayed
+			// measurement from a dead delegate cannot resize its successor.
+			id = m_nextCodeId;
+			m_nextCodeId = m_nextCodeId == std::numeric_limits<int>::max() ? 1 : m_nextCodeId + 1;
+		}
+		const qsizetype idx = m_code.size();
+		m_codeIndexById.insert(id, idx);
+		m_code.append(CodeSpan{id, std::move(cursor), anchor.text, -1.0});
+		if(pendingHeights && previousHeight > 0)
+		{
+			pendingHeights->append({idx, previousHeight});
+		}
 	}
+}
+
+void MarkdownDocument::restorePreservedCodeHeights(const QList<std::pair<qsizetype, qreal>>& pending)
+{
+	for(const auto& [idx, height] : pending)
+	{
+		if(idx < 0 || idx >= m_code.size() || height <= 0)
+		{
+			continue;
+		}
+		if(!applyCodeHeight(m_code[idx], height))
+		{
+			m_codeIndexById.remove(m_code[idx].id);
+			const int id = m_nextCodeId;
+			m_nextCodeId = m_nextCodeId == std::numeric_limits<int>::max() ? 1 : m_nextCodeId + 1;
+			m_code[idx].id = id;
+			m_codeIndexById.insert(id, idx);
+			m_codeModelDirty = true;
+		}
+	}
+}
+
+bool MarkdownDocument::applyCodeHeight(CodeSpan& span, qreal height)
+{
+	if(!m_textDocument || !m_enabled || !std::isfinite(height) || height <= 0)
+	{
+		return false;
+	}
+	const qreal ceiled = std::ceil(height);
+	if(span.appliedHeight == ceiled)
+	{
+		return true;
+	}
+	if(m_textDocument->characterAt(span.cursor.position()) != u'\u200B')
+	{
+		return false;
+	}
+	QTextCursor cursor(span.cursor);
+	const auto block = cursor.block();
+	m_textDocument->documentLayout()->blockBoundingRect(block);
+	if(!block.layout()->lineCount())
+	{
+		return false;
+	}
+	// Add space *after* the natural line: MinimumHeight and FixedHeight
+	// would move the caret (and the original list bullet) down the block.
+	const auto line = block.layout()->lineAt(0);
+	const qreal natural = std::ceil(line.ascent() + line.descent() + line.leading());
+	const qreal extra = std::max<qreal>(0, ceiled - natural);
+	auto format = block.blockFormat();
+	span.appliedHeight = ceiled;
+	if(format.lineHeight() == extra)
+	{
+		return true;
+	}
+	format.setLineHeight(extra, QTextBlockFormat::LineDistanceHeight);
+	const QScopedValueRollback<bool> guard(m_updatingCodeHeight, true);
+	cursor.setBlockFormat(format);
+	if(!m_images.isEmpty())
+	{
+		emit imageActionsChanged();
+	}
+	return true;
 }
 
 QVariantList MarkdownDocument::codeBlocks() const
@@ -667,34 +909,12 @@ void MarkdownDocument::setCodeHeight(int id, qreal height)
 	{
 		return;
 	}
-	const auto it = std::ranges::find(m_code, id, &CodeSpan::id);
-	if(it == m_code.end() || m_textDocument->characterAt(it->cursor.position()) != u'\u200B')
+	const auto it = m_codeIndexById.constFind(id);
+	if(it == m_codeIndexById.constEnd())
 	{
 		return;
 	}
-	QTextCursor cursor(it->cursor);
-	const auto block = cursor.block();
-	m_textDocument->documentLayout()->blockBoundingRect(block);
-	if(!block.layout()->lineCount())
-	{
-		return;
-	}
-	// Add space *after* the natural line: MinimumHeight and FixedHeight
-	// would move the caret (and the original list bullet) down the block.
-	const auto line = block.layout()->lineAt(0);
-	const qreal natural = std::ceil(line.ascent() + line.descent() + line.leading());
-	const qreal extra = std::max<qreal>(0, std::ceil(height) - natural);
-	auto format = block.blockFormat();
-	if(format.lineHeight() == extra)
-	{
-		return;
-	}
-	format.setLineHeight(extra, QTextBlockFormat::LineDistanceHeight);
-	cursor.setBlockFormat(format);
-	if(!m_images.isEmpty())
-	{
-		emit imageActionsChanged();
-	}
+	applyCodeHeight(m_code[it.value()], height);
 }
 
 void MarkdownDocument::refreshTaskBlocks(int fromBlockNumber)
@@ -728,9 +948,7 @@ void MarkdownDocument::refreshTaskLayout()
 	QList<QPointF> origins;
 	QVariantList decorations;
 	std::optional<QFont> lastFont;
-	QRectF interior;
-	qreal space = 0;
-	qreal advance = 0;
+	CheckboxMetrics checkboxMetrics;
 	for(const auto& block : std::as_const(m_taskBlocks))
 	{
 		if(!block.isValid() || !block.textList())
@@ -747,19 +965,18 @@ void MarkdownDocument::refreshTaskLayout()
 		if(!lastFont || *lastFont != font)
 		{
 			lastFont = font;
-			interior = checkboxInterior(font);
-			const QFontMetricsF metrics(font);
-			space = metrics.horizontalAdvance(QChar(u' '));
-			advance = metrics.horizontalAdvance(u"\u2610"_s);
+			checkboxMetrics = checkboxMetricsFor(font);
 		}
-		if(interior.isEmpty())
+		if(checkboxMetrics.interior.isEmpty())
 		{
 			continue;
 		}
 		const auto line = block.layout()->lineAt(0);
 		const QRectF text = line.naturalTextRect();
-		const qreal x = block.textDirection() == Qt::RightToLeft ? text.right() + space : text.left() - space - advance;
-		const QRectF box = interior.translated(topLeft + QPointF(x, text.top()));
+		const qreal x = block.textDirection() == Qt::RightToLeft
+		                    ? text.right() + checkboxMetrics.space
+		                    : text.left() - checkboxMetrics.space - checkboxMetrics.advance;
+		const QRectF box = checkboxMetrics.interior.translated(topLeft + QPointF(x, text.top()));
 		const QPointF origin = topLeft + QPointF(line.cursorToX(0), line.y());
 		const auto snap = [this](qreal v) { return std::round(v * m_devicePixelRatio) / m_devicePixelRatio; };
 		origins.append(origin);

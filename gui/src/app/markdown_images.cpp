@@ -71,7 +71,7 @@ void MarkdownDocument::setImageContext(const QVariantMap& context)
 		return;
 	}
 	m_imageContext = context;
-	fullImport();
+	scheduleUpdate(PendingUpdate::Incremental);
 	emit imageContextChanged();
 }
 
@@ -232,6 +232,10 @@ bool MarkdownDocument::previewsPending() const
 
 void MarkdownDocument::updateImageVisibility(QQuickItem* item)
 {
+	if(m_pendingUpdate != PendingUpdate::None)
+	{
+		flushUpdate();
+	}
 	if(!m_textDocument || m_images.isEmpty())
 	{
 		return;

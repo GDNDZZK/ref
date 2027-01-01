@@ -191,6 +191,11 @@ struct ProseFixture
 		return doc != nullptr;
 	}
 
+	void flush() const
+	{
+		QGuiApplication::processEvents();
+	}
+
 	QList<QQuickItem*> delegates(const QString& name) const
 	{
 		QList<QQuickItem*> items;
@@ -276,6 +281,8 @@ private slots:
 	void linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds();
 	void inlinePreviewUsesOnlyChatProvider();
 	void cachesWebImageSources();
+	void coalescesRuntimeUpdatesAndSkipsNoopReimports();
+	void embeddedCodeKeepsStableIdAcrossThemeChangeAndAvoidsRedundantLayout();
 };
 
 void TestProseText::initTestCase()
@@ -288,6 +295,7 @@ void TestProseText::orderedListItemCopyHasNoLeadingNewline()
 	ProseFixture f;
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("markdownSource", u"1. alpha\n2. ✅ 三端智能体颜色统一"_s);
+	f.flush();
 
 	const QString fullItem = u"✅ 三端智能体颜色统一"_s;
 	f.selectSubstring(fullItem);
@@ -319,6 +327,7 @@ void TestProseText::unorderedListItemCopyHasNoLeadingNewline()
 	ProseFixture f;
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("markdownSource", u"- item one\n- ✅ 项目二"_s);
+	f.flush();
 
 	const QString partial = u"项目二"_s;
 	f.selectSubstring(partial);
@@ -349,6 +358,7 @@ void TestProseText::extendedTaskDecorations()
 	const QString prefix = intro + u"\n\n- [ ] todo\n- [~] "_s;
 	f.prose->setProperty("streaming", true);
 	f.prose->setProperty("markdownSource", prefix);
+	f.flush();
 	QVERIFY(f.doc->toPlainText().endsWith(u"[~]"));
 	QVERIFY(markdown->taskDecorations().isEmpty());
 	const QString source = prefix + u"**中文**\n- [X] done\n- [-] stop"_s;
@@ -477,6 +487,7 @@ void TestProseText::embeddedCodeScrollsIndependently()
 	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
 	QCOMPARE(QGuiApplication::clipboard()->text(), intro + u'\n' + first + u"\nitem\n"_s + second + u"\nafter"_s);
 	f.prose->setProperty("markdownSource", source + u"\n\nmore"_s);
+	f.flush();
 	QCOMPARE(markdown->codeBlocks().first().toMap().value(u"id"_s).toInt(), oldId);
 	f.prose->setWidth(2000);
 	QTRY_VERIFY(!left->property("interactive").toBool() && !right->property("interactive").toBool());
@@ -531,6 +542,7 @@ void TestProseText::bmpAndNonBmpEmojiSelectionAndCopy()
 	ProseFixture f;
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("markdownSource", u"- ✅ BMP\n- ✅\uFE0F VS16\n- 🚀 non-BMP 🚀 end"_s);
+	f.flush();
 
 	const QStringList samples = {
 		u"✅ BMP"_s,
@@ -553,6 +565,7 @@ void TestProseText::multiParagraphCopyNormalizesParagraphSeparator()
 	ProseFixture f;
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("markdownSource", u"1. alpha\n2. beta\n\npara one\n\npara two"_s);
+	f.flush();
 
 	const QString plain = f.doc->toPlainText();
 	const int start = static_cast<int>(plain.indexOf(u"alpha"_s));
@@ -574,6 +587,7 @@ void TestProseText::multiParagraphCopyNormalizesParagraphSeparator()
 	QCOMPARE(QGuiApplication::clipboard()->text(), u"alpha\nbeta\npara one\npara two"_s);
 
 	f.prose->setProperty("markdownSource", u"line1  \nline2"_s);
+	f.flush();
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
 	QGuiApplication::clipboard()->setText(u"sentinel"_s);
 	QTest::keyClick(&f.window, Qt::Key_C, Qt::ControlModifier);
@@ -658,6 +672,7 @@ void TestProseText::cjkFriendlyEmphasisRendersAndCopiesCleanly()
 
 	const QString raw1 = u"想要**“除浏览器外一切照常自动打开”**且不想被更新覆盖"_s;
 	f.prose->setProperty("markdownSource", raw1);
+	f.flush();
 
 	const QString expected1 = u"想要“除浏览器外一切照常自动打开”且不想被更新覆盖"_s;
 	QCOMPARE(f.doc->toPlainText(), expected1);
@@ -680,6 +695,7 @@ void TestProseText::cjkFriendlyEmphasisRendersAndCopiesCleanly()
 
 	const QString raw2 = u"想要**“一”**和**“二”**吗"_s;
 	f.prose->setProperty("markdownSource", raw2);
+	f.flush();
 	QCOMPARE(f.doc->toPlainText(), u"想要“一”和“二”吗"_s);
 	QVERIFY(!f.doc->toPlainText().contains(CjkEmphasisSentinel));
 	QVERIFY(hasWeightOver(f.doc, u"“一”"_s, true));
@@ -696,6 +712,7 @@ void TestProseText::cjkFriendlyEmphasisCleansWhileStreamingAndRespectsPlainAndSe
 		f.prose->setProperty("streaming", true);
 		const QString raw = u"想要**“流式”**测试"_s;
 		f.prose->setProperty("markdownSource", raw);
+		f.flush();
 		QCOMPARE(f.doc->toPlainText(), u"想要“流式”测试"_s);
 		QVERIFY(!f.doc->toPlainText().contains(CjkEmphasisSentinel));
 		QVERIFY(hasWeightOver(f.doc, u"“流式”"_s, true));
@@ -714,6 +731,7 @@ void TestProseText::cjkFriendlyEmphasisCleansWhileStreamingAndRespectsPlainAndSe
 		QVERIFY(f.create(MarkdownProseQml));
 		const QString rawWithSentinel = u"想要**“一”**"_s + CjkEmphasisSentinel + u"吗"_s;
 		f.prose->setProperty("markdownSource", rawWithSentinel);
+		f.flush();
 		QVERIFY(f.doc->toPlainText().contains(CjkEmphasisSentinel));
 		QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 	}
@@ -751,6 +769,7 @@ void TestProseText::headingCodeSpanInProseText()
 	ProseFixture f;
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("markdownSource", u"# Heading `code`"_s);
+	f.flush();
 
 	const QString plain = f.doc->toPlainText();
 	const qsizetype codePos = plain.indexOf(u"code"_s);
@@ -811,6 +830,7 @@ void TestProseText::committedMathAtBlockEndSurvivesTailInsert()
 	QTRY_VERIFY_WITH_TIMEOUT(findFirstImageFormat(f.doc).has_value(), MathWaitTimeoutMs);
 
 	f.prose->setProperty("markdownSource", u"a $x$\n\nb\n\nc"_s);
+	f.flush();
 	QCOMPARE(f.doc->blockCount(), 3);
 	QVERIFY(f.doc->findBlockByNumber(0).text().contains(QChar::ObjectReplacementCharacter));
 	QCOMPARE(f.doc->findBlockByNumber(1).text(), u"b"_s);
@@ -880,6 +900,7 @@ void TestProseText::selectionSurvivesTailAppend()
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("streaming", true);
 	f.prose->setProperty("markdownSource", u"one\n\ntwo"_s);
+	f.flush();
 	f.selectSubstring(u"one"_s);
 	const int selStart = f.prose->property("selectionStart").toInt();
 	const int selEnd = f.prose->property("selectionEnd").toInt();
@@ -887,6 +908,7 @@ void TestProseText::selectionSurvivesTailAppend()
 	QCOMPARE(selText, u"one"_s);
 
 	f.prose->setProperty("markdownSource", u"one\n\ntwo\n\nmore"_s);
+	f.flush();
 	QCOMPARE(f.prose->property("selectionStart").toInt(), selStart);
 	QCOMPARE(f.prose->property("selectionEnd").toInt(), selEnd);
 	QCOMPARE(f.prose->property("selectedText").toString(), selText);
@@ -899,11 +921,13 @@ void TestProseText::caretFollowsEnd()
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("streaming", true);
 	f.prose->setProperty("markdownSource", u"first paragraph"_s);
+	f.flush();
 	const int len1 = f.prose->property("length").toInt();
 	QRectF rect1;
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "positionToRectangle", Q_RETURN_ARG(QRectF, rect1), Q_ARG(int, len1)));
 
 	f.prose->setProperty("markdownSource", u"first paragraph\n\nsecond paragraph"_s);
+	f.flush();
 	const int len2 = f.prose->property("length").toInt();
 	QRectF rect2;
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "positionToRectangle", Q_RETURN_ARG(QRectF, rect2), Q_ARG(int, len2)));
@@ -922,6 +946,7 @@ void TestProseText::noUndoGrowth()
 	{
 		source += u"paragraph %1\n\n"_s.arg(i);
 		f.prose->setProperty("markdownSource", source);
+		f.flush();
 	}
 	QCOMPARE(f.doc->availableUndoSteps(), 0);
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
@@ -944,6 +969,7 @@ void TestProseText::mathImageDoesNotCorruptTail()
 	QTRY_VERIFY_WITH_TIMEOUT(findFirstImageFormat(f.doc).has_value(), MathWaitTimeoutMs);
 
 	f.prose->setProperty("markdownSource", u"head $x^2$ end\n\ntail updated\n\nfinal"_s);
+	f.flush();
 	QVERIFY(f.doc->toPlainText().endsWith(u"tail updated\nfinal"_s));
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 }
@@ -954,6 +980,7 @@ void TestProseText::themeChangeReimports()
 	QVERIFY(f.create(MarkdownProseQml));
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, false)));
 	f.prose->setProperty("markdownSource", u"[docs](https://example.com)"_s);
+	f.flush();
 
 	const auto anchorColor = [&f]() -> QColor {
 		for(auto it = f.doc->firstBlock().begin(); !it.atEnd(); ++it)
@@ -968,6 +995,7 @@ void TestProseText::themeChangeReimports()
 	};
 	QCOMPARE(anchorColor(), QColor(u"#356889"_s));
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
+	f.flush();
 	QCOMPARE(anchorColor(), QColor(u"#7aa2f7"_s));
 	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 }
@@ -980,10 +1008,12 @@ void TestProseText::trailingCharsAfterStreamingEndsStayInSameBlock()
 
 	QString source = u"- 第一项\n- 第二项\n\n并重跑 Flyway 双跑和全"_s;
 	f.prose->setProperty("markdownSource", source);
+	f.flush();
 	QCOMPARE(f.doc->blockCount(), 3);
 	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全"_s);
 
 	f.prose->setProperty("streaming", false);
+	f.flush();
 	QCOMPARE(f.doc->blockCount(), 3);
 
 	const QString suffix = u"量单测。"_s;
@@ -991,6 +1021,7 @@ void TestProseText::trailingCharsAfterStreamingEndsStayInSameBlock()
 	{
 		source += ch;
 		f.prose->setProperty("markdownSource", source);
+		f.flush();
 		QCOMPARE(f.doc->blockCount(), 3);
 	}
 	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全量单测。"_s);
@@ -1000,6 +1031,7 @@ void TestProseText::trailingCharsAfterStreamingEndsStayInSameBlock()
 	{
 		source += ch;
 		f.prose->setProperty("markdownSource", source);
+		f.flush();
 	}
 	QCOMPARE(f.doc->blockCount(), 4);
 	QCOMPARE(f.doc->findBlockByNumber(2).text(), u"并重跑 Flyway 双跑和全量单测。"_s);
@@ -1022,6 +1054,7 @@ void TestProseText::tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly()
 	f.prose->setProperty("streaming", true);
 	QString source = u"- 列表项\n\n尾段 $x^2$"_s;
 	f.prose->setProperty("markdownSource", source);
+	f.flush();
 	QCOMPARE(f.doc->blockCount(), 2);
 	QVERIFY(!findFirstImageFormat(f.doc).has_value());
 
@@ -1035,6 +1068,7 @@ void TestProseText::tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly()
 	{
 		source += ch;
 		f.prose->setProperty("markdownSource", source);
+		f.flush();
 		QCOMPARE(f.doc->blockCount(), 2);
 	}
 	QVERIFY(findFirstImageFormat(f.doc).has_value());
@@ -1045,6 +1079,7 @@ void TestProseText::tailInlineMathRendersAfterStreamingEndsAndAppendsCleanly()
 	{
 		source += ch;
 		f.prose->setProperty("markdownSource", source);
+		f.flush();
 	}
 	QCOMPARE(f.doc->blockCount(), 3);
 	QVERIFY(findFirstImageFormat(f.doc).has_value());
@@ -1060,10 +1095,12 @@ void TestProseText::linkReferenceDefinitionResolvesAcrossBlocksWhenStreamingEnds
 	QVERIFY(f.create(MarkdownProseQml));
 	f.prose->setProperty("streaming", true);
 	f.prose->setProperty("markdownSource", u"see [ref]\n\nnext"_s);
+	f.flush();
 	QCOMPARE(f.doc->blockCount(), 2);
 
 	f.prose->setProperty("markdownSource", u"see [ref]\n\nnext\n\n[ref]: https://example.com"_s);
 	f.prose->setProperty("streaming", false);
+	f.flush();
 
 	bool foundAnchor = false;
 	const QTextBlock firstBlock = f.doc->findBlockByNumber(0);
@@ -1124,10 +1161,11 @@ void TestProseText::inlinePreviewUsesOnlyChatProvider()
 	QVERIFY(!linkFor(u"Open link"_s).isEmpty());
 	const QString stale = linkFor(u"one"_s);
 	f.prose->setWidth(70);
-	QVERIFY(findFirstImageFormat(f.doc)->width() <= 70);
+	QTRY_VERIFY(findFirstImageFormat(f.doc)->width() <= 70);
 	f.prose->setProperty("markdownSource", u"![other](def)"_s);
 	QTRY_COMPARE(provider->keys.size(), 3);
 	f.prose->setProperty("markdownSource", u"new text"_s);
+	f.flush();
 	QVERIFY(provider->requests.last()->cancelled);
 	provider->requests.last()->complete();
 	QVERIFY(!markdown->activateInlineImage(stale));
@@ -1185,6 +1223,7 @@ TextEdit {
 	useReferences(refs);
 	f.doc->setLayoutEnabled(false); // Skip layout, not prepareImages/writeImage, for the large paragraph.
 	markdown->setSource(many);
+	f.flush();
 	QCOMPARE(links(u"/source").size(), 1000);
 	QCOMPARE(links(u"/copy").size(), 1000);
 	QCOMPARE(refs.stats().webAddressParses, 1);
@@ -1215,6 +1254,7 @@ TextEdit {
 	const ImageReferences invalid(one + u"\n\n[r]: https://user@example.invalid/x"_s, u"v2"_s);
 	useReferences(invalid);
 	markdown->setSource(u"![][r] ![][r]"_s);
+	f.flush();
 	QVERIFY(links(u"/source").isEmpty());
 	QCOMPARE(links(u"/copy").size(), 2);
 	QCOMPARE(invalid.stats().webAddressParses, 1);
@@ -1231,6 +1271,105 @@ TextEdit {
 	QVERIFY(!isWebImageSource(direct.first(), context));
 	QCOMPARE(refs.stats().webAddressParses, 3);
 	QVERIFY(f.warningSpy->isEmpty());
+}
+
+void TestProseText::coalescesRuntimeUpdatesAndSkipsNoopReimports()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, false)));
+	f.prose->setProperty("markdownSource", u"[docs](https://example.com)"_s);
+	f.flush();
+	QCOMPARE(f.doc->toPlainText(), u"docs"_s);
+
+	QSignalSpy contentsSpy(f.doc, &QTextDocument::contentsChanged);
+	f.prose->setProperty("imageContext", QVariantMap{{u"sessionId"_s, u"s"_s}, {u"messageId"_s, u"m"_s}, {u"partIndex"_s, 0}});
+	f.flush();
+	QCOMPARE(contentsSpy.size(), 0);
+
+	f.prose->setProperty("streaming", true);
+	f.flush();
+	f.prose->setProperty("streaming", false);
+	f.flush();
+	QCOMPARE(contentsSpy.size(), 0);
+
+	const QColor originalLink = markdown->linkColor();
+	markdown->setLinkColor(QColor(u"#112233"_s));
+	markdown->setLinkColor(originalLink);
+	f.flush();
+	QCOMPARE(contentsSpy.size(), 0);
+
+	markdown->setLinkColor(QColor(u"#112233"_s));
+	f.flush();
+	const int singleImportSignals = contentsSpy.size();
+	QVERIFY(singleImportSignals > 0);
+
+	contentsSpy.clear();
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
+	f.flush();
+	QCOMPARE(contentsSpy.size(), singleImportSignals);
+
+	contentsSpy.clear();
+	f.prose->setProperty("markdownSource", u"pending after unbind"_s);
+	markdown->setDocument(nullptr);
+	f.flush();
+	QCOMPARE(contentsSpy.size(), 0);
+	QCOMPARE(f.doc->toPlainText(), u"docs"_s);
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
+}
+
+void TestProseText::embeddedCodeKeepsStableIdAcrossThemeChangeAndAvoidsRedundantLayout()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, false)));
+	f.prose->setWidth(240);
+	const auto views = [&] { return f.delegates(u"embeddedCodeViewport"_s); };
+	const QString source = u"intro\n\n> ```\n> alpha1\n> alpha2\n> alpha3\n> ```\n\n- item\n\n  ~~~\n  beta1\n  beta2\n  beta3\n  ~~~\n\nafter"_s;
+	f.prose->setProperty("markdownSource", source);
+	QTRY_COMPARE(views().size(), 2);
+	QCOMPARE(markdown->codeBlocks().size(), 2);
+
+	const auto lineHeightAt = [&](int index) {
+		const int pos = markdown->codeBlocks().at(index).toMap().value(u"position"_s).toInt();
+		return f.doc->findBlock(pos).blockFormat().lineHeight();
+	};
+	QTRY_VERIFY(lineHeightAt(0) > 0 && lineHeightAt(1) > 0);
+
+	const int id0 = markdown->codeBlocks().at(0).toMap().value(u"id"_s).toInt();
+	const int id1 = markdown->codeBlocks().at(1).toMap().value(u"id"_s).toInt();
+	const qreal height0 = lineHeightAt(0);
+	const qreal height1 = lineHeightAt(1);
+
+	QSignalSpy contentsSpy(f.doc, &QTextDocument::contentsChanged);
+	markdown->setCodeHeight(id0, views().first()->height());
+	QCOMPARE(contentsSpy.size(), 0);
+
+	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
+	f.flush();
+	QCOMPARE(markdown->codeBlocks().size(), 2);
+	QCOMPARE(markdown->codeBlocks().at(0).toMap().value(u"id"_s).toInt(), id0);
+	QCOMPARE(markdown->codeBlocks().at(1).toMap().value(u"id"_s).toInt(), id1);
+	QCOMPARE(lineHeightAt(0), height0);
+	QCOMPARE(lineHeightAt(1), height1);
+
+	f.prose->setVisible(false);
+	QTRY_VERIFY(views().isEmpty());
+	f.prose->setVisible(true);
+	QTRY_COMPARE(views().size(), 2);
+
+	f.prose->setProperty("markdownSource", u"    line1\n    line2\n    line3"_s);
+	QTRY_COMPARE(views().size(), 1);
+	const int newId = markdown->codeBlocks().first().toMap().value(u"id"_s).toInt();
+	QVERIFY(newId != id0 && newId != id1);
+	const qreal before = f.doc->firstBlock().blockFormat().lineHeight();
+	markdown->setCodeHeight(id0, 900);
+	QCOMPARE(f.doc->firstBlock().blockFormat().lineHeight(), before);
+	QVERIFY2(f.warningSpy->isEmpty(), "ProseText emitted unexpected QML warnings");
 }
 
 QTEST_MAIN(TestProseText)
