@@ -87,6 +87,7 @@ SessionController::SessionController(client::Backend& backend, QObject* parent)
 		{
 			m_subscribed = false;
 			++m_pageGen;
+			++m_attachGen;
 			setLoadingOlder(false);
 			setLoadingNewer(false);
 		}
@@ -147,7 +148,8 @@ QCoro::Task<SessionController::Result<void>> SessionController::create(QString c
 
 QCoro::Task<SessionController::Result<void>> SessionController::attach(QString sessionId,
                                                                        bool foreground,
-                                                                       std::optional<proto::GoalUpdate> goal)
+                                                                       std::optional<proto::GoalUpdate> goal,
+                                                                       std::function<bool()> stillCurrent)
 {
 	if(isReadOnly())
 	{
@@ -159,13 +161,27 @@ QCoro::Task<SessionController::Result<void>> SessionController::attach(QString s
 	const bool wasDeferred = std::exchange(m_reattachDeferred, false);
 	const bool onlyModeChanges = m_subscribed && m_attached && sessionId == m_sessionId && !wasDeferred;
 	const int limit = static_cast<int>(m_model.pageSize());
-	m_attaching = true;
+	const quint64 gen = ++m_attachGen;
+	++m_attachingCount;
 	const auto snapshot = co_await m_backend.client().attach(sessionId, foreground, limit, std::move(goal));
 	if(!self)
 	{
 		co_return std::unexpected(destroyedError());
 	}
-	m_attaching = false;
+	--m_attachingCount;
+	const bool stale = gen != m_attachGen || (stillCurrent && !stillCurrent());
+	if(stale)
+	{
+		if(!snapshot && wasDeferred && m_attached && !m_subscribed)
+		{
+			m_reattachDeferred = true;
+		}
+		if(!snapshot)
+		{
+			co_return std::unexpected(snapshot.error());
+		}
+		co_return Result<void>();
+	}
 	if(!snapshot)
 	{
 		m_reattachDeferred = wasDeferred; // nothing was attached, so the reattach still waits
@@ -190,6 +206,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::detach()
 	Q_ASSERT(m_attached);
 	m_attached = false; // also when the request fails: a lost connection detaches anyway
 	++m_pageGen;
+	++m_attachGen;
 	m_offWindowMessageIds.clear();
 	setLoadingOlder(false);
 	setLoadingNewer(false);
@@ -790,10 +807,19 @@ QCoro::Task<SessionController::Result<void>> SessionController::reattach()
 		m_foreground = false;
 	}
 	const int limit = static_cast<int>(m_model.pageSize());
+	const quint64 gen = ++m_attachGen;
 	const auto snapshot = co_await m_backend.client().attach(m_sessionId, m_foreground, limit);
 	if(!self)
 	{
 		co_return std::unexpected(destroyedError());
+	}
+	if(!m_attached || gen != m_attachGen)
+	{
+		if(!snapshot)
+		{
+			co_return std::unexpected(snapshot.error());
+		}
+		co_return Result<void>();
 	}
 	if(!snapshot)
 	{
@@ -817,7 +843,7 @@ QCoro::Task<SessionController::Result<void>> SessionController::resumeDeferredRe
 		co_return Result<void>();
 	}
 	const Result<void> reattached = co_await reattach();
-	if(self && !reattached)
+	if(self && !reattached && m_attached && !m_subscribed)
 	{
 		m_reattachDeferred = true; // still offered: the offer's end or the view's next request attaches again
 	}

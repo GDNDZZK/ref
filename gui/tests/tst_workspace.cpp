@@ -180,6 +180,16 @@ public:
 		Q_ASSERT(!m_heldAttaches.isEmpty());
 		respondAttach(m_heldAttaches.takeFirst());
 	}
+	void releaseAttachAt(qsizetype index)
+	{
+		Q_ASSERT(index >= 0 && index < m_heldAttaches.size());
+		respondAttach(m_heldAttaches.takeAt(index));
+	}
+	void failHeldAttachAt(qsizetype index, const QString& error)
+	{
+		Q_ASSERT(index >= 0 && index < m_heldAttaches.size());
+		m_fake.fail(m_heldAttaches.takeAt(index), error);
+	}
 
 	QStringList ops() const
 	{
@@ -1319,6 +1329,7 @@ private slots:
 	void anOfferIgnoredElsewhereClosesTheViewsWithoutAttaching();
 	void theViewedSessionIsNotOpenedInFrontInSplitView();
 	void switchingSessionsDoesNotRefetchHistory();
+	void rapidSwitchDiscardsStaleAttachRepliesWithoutDetachingLatest();
 };
 
 void TestWorkspace::opensTheSessionFromTheCommandLine()
@@ -4463,6 +4474,96 @@ void TestWorkspace::switchingSessionsDoesNotRefetchHistory()
 	// Real HistoryChanged events still trigger a history refresh.
 	f.stub.pushHistoryChanged();
 	QTRY_VERIFY(f.stub.requests(u"list_history"_s).size() > historyCallsBefore);
+}
+
+void TestWorkspace::rapidSwitchDiscardsStaleAttachRepliesWithoutDetachingLatest()
+{
+	Fixture f(refgui::proto::ProtocolVersion, true, {}, [](StubServer& stub) {
+		stub.add(u"ses_c"_s, 3);
+	});
+	QTRY_COMPARE(f.workspace->sessions()->rowCount(), 3);
+	QSignalSpy toasts(f.workspace.get(), &Workspace::toastRequested);
+
+	// 1. Click away to ses_b then click back to current ses_a: stale B success & failure are discarded.
+	f.stub.holdAttach(true);
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 1);
+	f.workspace->openSession(u"ses_a"_s); // clicking back to current cancels pending B
+	const qsizetype detachesBeforeB = f.stub.requests(u"detach"_s).size();
+	f.stub.releaseAttachAt(0);
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeB + 1);
+	QCOMPARE(f.stub.requests(u"detach"_s).last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
+	QCOMPARE(toasts.count(), 0);
+
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 1);
+	f.workspace->openSession(u"ses_a"_s);
+	const qsizetype detachesBeforeBFail = f.stub.requests(u"detach"_s).size();
+	f.stub.failHeldAttachAt(0, u"transient error"_s);
+	QTest::qWait(settleMs);
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QCOMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeBFail);
+	QCOMPARE(toasts.count(), 0);
+	f.stub.holdAttach(false);
+
+	// 2. Switch to ses_c, then rapid A -> B -> A with reverse-order replies: newest A stays attached and intact.
+	f.workspace->openSession(u"ses_c"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_c"_s);
+	QTRY_VERIFY(!f.workspace->session(u"ses_a"_s)->isAttached());
+	const QJsonObject newestMsg{{u"id"_s, u"m_new"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 2},
+	                            {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Newest A"_s}, {u"time"_s, 2}}}}};
+	const QJsonObject staleMsg{{u"id"_s, u"m_old"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+	                           {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Stale A"_s}, {u"time"_s, 1}}}}};
+	const QJsonObject extraMsg{{u"id"_s, u"m_extra"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 3},
+	                           {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Extra"_s}, {u"time"_s, 3}}}}};
+	f.stub.holdAttach(true);
+	f.workspace->openSession(u"ses_a"_s); // held[0]: stale A#1
+	f.workspace->openSession(u"ses_b"_s); // held[1]: stale B#2
+	f.workspace->openSession(u"ses_a"_s); // held[2]: newest A#3
+	QTRY_COMPARE(f.stub.heldAttachCount(), 3);
+	const qsizetype detachesBeforeSwitchToA = f.stub.requests(u"detach"_s).size();
+	f.stub.setMessages(u"ses_a"_s, {newestMsg});
+	f.stub.releaseAttachAt(2); // newest A#3 arrives first
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QTRY_VERIFY(f.workspace->session(u"ses_a"_s)->isAttached());
+	QCOMPARE(f.workspace->session(u"ses_a"_s)->totalMessages(), 1);
+	QTRY_VERIFY(!f.workspace->session(u"ses_c"_s)->isAttached());
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeSwitchToA + 1);
+	QCOMPARE(f.stub.requests(u"detach"_s).last().value(u"session_id"_s).toString(), u"ses_c"_s);
+
+	const qsizetype detachesBeforeStale = f.stub.requests(u"detach"_s).size();
+	f.stub.releaseAttachAt(1); // stale B#2 arrives second -> detached on server without adopting
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeStale + 1);
+	QCOMPARE(f.stub.requests(u"detach"_s).last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
+
+	f.stub.setMessages(u"ses_a"_s, {staleMsg, extraMsg});
+	const qsizetype detachesBeforeStaleA = f.stub.requests(u"detach"_s).size();
+	f.stub.releaseAttachAt(0); // stale A#1 arrives last -> ignored, must NOT overwrite or detach newest A
+	QTest::qWait(settleMs);
+	QCOMPARE(f.workspace->currentId(), u"ses_a"_s);
+	QVERIFY(f.workspace->session(u"ses_a"_s)->isAttached());
+	QCOMPARE(f.workspace->session(u"ses_a"_s)->totalMessages(), 1);
+	QCOMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeStaleA);
+	QCOMPARE(toasts.count(), 0);
+
+	// 3. detachCurrent cancels an in-flight switch and cleans up its server subscription.
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.stub.heldAttachCount(), 1);
+	const qsizetype detachesBeforeManual = f.stub.requests(u"detach"_s).size();
+	f.workspace->detachCurrent();
+	QTRY_VERIFY(f.workspace->current() == nullptr);
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesBeforeManual + 1);
+	const qsizetype detachesAfterManual = f.stub.requests(u"detach"_s).size();
+	f.stub.releaseAttachAt(0);
+	QTRY_COMPARE(f.stub.requests(u"detach"_s).size(), detachesAfterManual + 1);
+	QCOMPARE(f.stub.requests(u"detach"_s).last().value(u"session_id"_s).toString(), u"ses_b"_s);
+	QVERIFY(f.workspace->current() == nullptr);
+	QVERIFY(!f.workspace->session(u"ses_b"_s)->isAttached());
+	QCOMPARE(toasts.count(), 0);
+	f.stub.holdAttach(false);
 }
 
 QTEST_MAIN(TestWorkspace)

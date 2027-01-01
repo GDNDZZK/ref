@@ -229,6 +229,7 @@ private slots:
 	void observerSnapshotThenBarrierAndReset_data();
 	void observerSnapshotThenBarrierAndReset();
 	void streamingPendingChangesDoNotEmitSpuriousTurnSignals();
+	void staleAttachDoesNotAdoptOrOverwriteState();
 };
 
 void TestSessionController::createShowsTheSnapshot()
@@ -1869,6 +1870,68 @@ void TestSessionController::streamingPendingChangesDoNotEmitSpuriousTurnSignals(
 	QCOMPARE(workingSpy.count(), 0);
 	QVERIFY(f.controller.isTurnInProgress());
 	QVERIFY(f.controller.isActivelyWorking());
+}
+
+void TestSessionController::staleAttachDoesNotAdoptOrOverwriteState()
+{
+	Fixture f;
+	QList<QJsonObject> heldAttaches;
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"attach"_s)
+		{
+			heldAttaches.append(request);
+			return;
+		}
+		f.answer(request);
+	};
+
+	// 1. Stale attach reply is ignored before adopt when stillCurrent becomes false.
+	QSignalSpy infoSpy(&f.controller, &SessionController::infoChanged);
+	bool current = true;
+	auto staleTask = f.controller.attach(u"ses_1"_s, true, std::nullopt, [&current] { return current; });
+	QTRY_COMPARE(heldAttaches.size(), 1);
+	QVERIFY(f.controller.isAttaching());
+	current = false;
+	f.fake.respond(heldAttaches.takeFirst(), f.snapshot);
+	const auto staleResult = await(std::move(staleTask));
+	QVERIFY(staleResult && staleResult->has_value());
+	QVERIFY(!f.controller.isAttaching());
+	QVERIFY(!f.controller.isAttached());
+	QVERIFY(!f.controller.hasSession());
+	QCOMPARE(contentRowCount(f.controller.model()), 0);
+	QCOMPARE(infoSpy.count(), 0);
+
+	// 2. Two overlapping attaches finishing in reverse order keep the newer snapshot.
+	const QJsonObject oldSnap = snapshotJson(u"ses_1"_s, u"idle"_s, {messageJson(u"u_old"_s, u"user"_s, u"Stale"_s, true)});
+	const QJsonObject newSnap = snapshotJson(u"ses_1"_s, u"idle"_s, {messageJson(u"u_new"_s, u"user"_s, u"Fresh"_s, true)});
+	auto firstTask = f.controller.attach(u"ses_1"_s, true);
+	auto secondTask = f.controller.attach(u"ses_1"_s, true);
+	QTRY_COMPARE(heldAttaches.size(), 2);
+	QVERIFY(f.controller.isAttaching());
+	f.fake.respond(heldAttaches.takeLast(), newSnap);
+	const auto secondResult = await(std::move(secondTask));
+	QVERIFY(secondResult && secondResult->has_value());
+	QVERIFY(f.controller.isAttached());
+	QVERIFY(f.controller.isAttaching()); // firstTask is still in flight
+	QCOMPARE(render(f.controller.model()), (QStringList{u"user:Fresh"_s}));
+	f.fake.respond(heldAttaches.takeFirst(), oldSnap);
+	const auto firstResult = await(std::move(firstTask));
+	QVERIFY(firstResult && firstResult->has_value());
+	QVERIFY(!f.controller.isAttaching());
+	QVERIFY(f.controller.isAttached());
+	QCOMPARE(render(f.controller.model()), (QStringList{u"user:Fresh"_s}));
+
+	// 3. Stale attach failure after detach neither resurrects nor mutates the controller.
+	bool stillValid = true;
+	auto failTask = f.controller.attach(u"ses_1"_s, true, std::nullopt, [&stillValid] { return stillValid; });
+	QTRY_COMPARE(heldAttaches.size(), 1);
+	QVERIFY(await(f.controller.detach()));
+	stillValid = false;
+	f.fake.fail(heldAttaches.takeFirst(), u"stale failure"_s);
+	const auto failResult = await(std::move(failTask));
+	QVERIFY(failResult && !failResult->has_value());
+	QVERIFY(!f.controller.isAttached());
+	QVERIFY(!f.controller.isAttaching());
 }
 
 QTEST_GUILESS_MAIN(TestSessionController)

@@ -143,6 +143,7 @@ QCoro::Task<> Workspace::enterSplit()
 {
 	m_lastSplitRetained.clear();
 	m_tileAttachQueue.clear();
+	++m_showSerial;
 	m_split = true;
 	emit splitViewChanged();
 	syncTiles();
@@ -195,8 +196,10 @@ QCoro::Task<> Workspace::leaveSplit(bool adoptZoomed, QString openId, QVariantMa
 	bool openOk = true;
 	if(!openId.isEmpty() && openId != currentId())
 	{
-		const Result<void> shown = co_await show(openId);
-		openOk = !toastFailure(shown);
+		auto task = show(openId);
+		const int serial = m_showSerial;
+		const Result<void> shown = co_await std::move(task);
+		openOk = serial == m_showSerial && !toastFailure(shown);
 	}
 	if(m_split)
 	{

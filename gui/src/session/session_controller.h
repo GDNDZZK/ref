@@ -10,6 +10,7 @@
 #include <QObject>
 #include <QSet>
 
+#include <functional>
 #include <optional>
 #include <type_traits>
 
@@ -75,7 +76,7 @@ public:
 	// The reconnect left the attach to the restore offer (resumeDeferredReattach).
 	bool isReattachDeferred() const { return m_reattachDeferred; }
 	// An attach is on its way (attach()): the backend makes the session live with it.
-	bool isAttaching() const { return m_attaching; }
+	bool isAttaching() const { return m_attachingCount > 0; }
 	bool isForeground() const { return m_attached && m_foreground; }
 	// The session has work going on (an LLM response, tools, a question to the user).
 	bool isBusy() const;
@@ -97,7 +98,8 @@ public:
 	// the model is kept, so a tile can be zoomed without its conversation reloading.
 	QCoro::Task<Result<void>> attach(QString sessionId,
 	                                 bool foreground = true,
-	                                 std::optional<proto::GoalUpdate> goal = std::nullopt);
+	                                 std::optional<proto::GoalUpdate> goal = std::nullopt,
+	                                 std::function<bool()> stillCurrent = {});
 	// Stops the events (unless a WatchAll is on) but keeps the model and the session id, so
 	// the controller can attach again.
 	QCoro::Task<Result<void>> detach();
@@ -234,7 +236,8 @@ private:
 	bool m_subscribed = false; // unlike m_attached, never survives a disconnect
 	bool m_foreground = true;
 	bool m_reattachDeferred = false; // the reattach a reconnect left to resumeDeferredReattach()
-	bool m_attaching = false; // attach() is out
+	int m_attachingCount = 0; // attach() calls in flight
+	quint64 m_attachGen = 0;
 	proto::SessionInfo m_info;
 	QList<proto::Message> m_queued;
 	QList<proto::QuestionRequest> m_questions;

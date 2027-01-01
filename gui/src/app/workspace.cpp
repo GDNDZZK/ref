@@ -86,6 +86,7 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 		setReadOnly(m_connection.isReadOnly());
 		if(!m_connection.isConnected())
 		{
+			++m_showSerial;
 			emit clearImageCacheRequested();
 			const bool hadResolved = invalidateResolvedSessions();
 			rebuildKnownSessions(hadResolved);
@@ -742,6 +743,7 @@ void Workspace::onBackendConnected()
 		}
 		if(m_current != nullptr)
 		{
+			++m_showSerial;
 			ChatSession* old = m_current;
 			setCurrent(nullptr);
 			if(old->isAttached() && !m_leaving.contains(old->sessionId()))
@@ -1257,6 +1259,7 @@ void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 	}
 	if(sessionId == currentId())
 	{
+		++m_showSerial;
 		if(hasJumpTarget(target) && m_current != nullptr)
 		{
 			m_current->jumpToTarget(target);
@@ -1264,8 +1267,10 @@ void Workspace::openSession(const QString& sessionId, const QVariantMap& target)
 		return;
 	}
 	[](QPointer<Workspace> self, QString id, QVariantMap jumpTarget) -> QCoro::Task<> {
-		const Result<void> shown = co_await self->show(id);
-		if(!self)
+		auto task = self->show(id);
+		const int serial = self->m_showSerial;
+		const Result<void> shown = co_await std::move(task);
+		if(!self || serial != self->m_showSerial)
 		{
 			co_return;
 		}
@@ -1283,26 +1288,53 @@ QCoro::Task<Workspace::Done> Workspace::show(QString sessionId, std::optional<re
 	{
 		co_return refgui::client::readOnlyFailure(tr("Read-only observer mode."));
 	}
+	const QPointer<Workspace> self(this);
 	const int serial = ++m_showSerial;
 	ChatSession& target = chat(sessionId);
-	const Result<void> attached = co_await target.attach(true, std::move(goal));
+	const QPointer<ChatSession> targetPtr(&target);
+	const auto stillCurrent = [self, serial, sessionId, targetPtr]() {
+		return self && serial == self->m_showSerial && !self->m_leaving.contains(sessionId)
+		       && self->m_chats.value(sessionId) == targetPtr;
+	};
+	const Result<void> attached = co_await target.attach(true, std::move(goal), stillCurrent);
+	if(!self)
+	{
+		co_return Result<void>();
+	}
+	if(!stillCurrent())
+	{
+		// The user has moved on to another session, detached, or disconnected meanwhile.
+		// Only release an extra server-side subscription when nobody else needs this session,
+		// and never call detach()/background() on an unattached controller.
+		if(attached && m_connection.isConnected())
+		{
+			const bool stillCurrentSession = m_current != nullptr && m_current->sessionId() == sessionId;
+			const bool activeTile = m_split && m_tiles.indexOf(sessionId) >= 0 && !m_leaving.contains(sessionId);
+			const bool newerAttachInFlight = targetPtr && targetPtr->isAttaching();
+			if(!stillCurrentSession && !newerAttachInFlight)
+			{
+				if(activeTile)
+				{
+					if(targetPtr && targetPtr->isAttached())
+					{
+						logDropped(co_await targetPtr->background(), "background"_L1, sessionId);
+					}
+					else
+					{
+						logDropped(co_await m_connection.backend().client().detach(sessionId), "detach"_L1, sessionId);
+					}
+				}
+				else if(!m_leaving.contains(sessionId))
+				{
+					logDropped(co_await m_connection.backend().client().detach(sessionId), "detach"_L1, sessionId);
+				}
+			}
+		}
+		co_return Result<void>();
+	}
 	if(!attached)
 	{
 		co_return std::unexpected(attached.error());
-	}
-	const bool superseded = serial != m_showSerial && &target != m_current;
-	if(superseded)
-	{
-		// The user has moved on to another session or detached meanwhile.
-		if(m_split && m_tiles.indexOf(sessionId) >= 0)
-		{
-			logDropped(co_await target.background(), "background"_L1, sessionId);
-		}
-		else
-		{
-			logDropped(co_await target.detach(), "detach"_L1, sessionId);
-		}
-		co_return Result<void>();
 	}
 	ChatSession* old = m_current;
 	setCurrent(&target);

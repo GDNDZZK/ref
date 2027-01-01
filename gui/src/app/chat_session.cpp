@@ -107,11 +107,17 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	        [this](const QString& callId) { sendQuestionReply(callId, std::nullopt); });
 }
 
-QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground, std::optional<refgui::proto::GoalUpdate> goal)
+QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground,
+                                                              std::optional<refgui::proto::GoalUpdate> goal,
+                                                              std::function<bool()> stillCurrent)
 {
 	const QPointer<ChatSession> self(this); // the session can be gone when the answer arrives
-	const auto result = co_await m_controller.attach(m_sessionId, foreground, std::move(goal));
+	const auto result = co_await m_controller.attach(m_sessionId, foreground, std::move(goal), stillCurrent);
 	if(!self)
+	{
+		co_return result;
+	}
+	if(stillCurrent && !stillCurrent())
 	{
 		co_return result;
 	}

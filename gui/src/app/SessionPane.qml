@@ -255,7 +255,22 @@ Item {
 		}
 	}
 
+	function syncChatSession() {
+		if (!chat)
+			return
+		const next = pane.session
+		const nextId = next ? next.sessionId : ""
+		const nextBlocks = next ? next.blocks : null
+		if (chat.session !== next)
+			chat.session = next
+		if (chat.sessionId !== nextId)
+			chat.sessionId = nextId
+		if (chat.activeBlocks !== nextBlocks)
+			chat.activeBlocks = nextBlocks
+	}
+	Component.onCompleted: syncChatSession()
 	onSessionChanged: {
+		syncChatSession()
 		if (lightboxLoader.item)
 			(lightboxLoader.item as Lightbox).close()
 		armKeys()
@@ -296,16 +311,15 @@ Item {
 	ChatView {
 		id: chat
 		anchors { left: parent.left; right: parent.right; top: parent.top; bottom: dock.top }
+		property var activeBlocks: null
 		// Detach across prependPage reset so Qt 6 ListView with a header does not keep a phantom row-0 delegate.
-		// New image rows must see the ID belonging to their model at creation.
-		model: chat.prependingAnchor || chat.sessionId !== pane.session.sessionId ? null : pane.session.blocks
+		// session and sessionId are synced ahead of activeBlocks in syncChatSession() so rows never bounce through null.
+		model: chat.prependingAnchor ? null : chat.activeBlocks
 		compact: pane.compact
 		previewsAllowed: pane.previewsAllowed
 		readOnly: pane.readOnly
 		layoutWidth: pane.layoutWidth
 		sidePadding: pane.columnPadding
-		sessionId: pane.session.sessionId
-		session: pane.session
 		agents: Workspace.config.agents
 		knownSessions: Workspace.knownSessions
 		permissionCount: pane.session.permissionCount
