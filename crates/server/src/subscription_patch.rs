@@ -2391,7 +2391,7 @@ impl<'a> Basis<'a> {
     fn propose(&self, draft: &Document, release: &[String]) -> Result<(Patch, Document)> {
         let retained = self.retained(release)?;
         let anchor = self.anchor(&retained)?;
-        if self.candidate.is_some() && release.is_empty() {
+        if self.candidate.is_some() && !self.saved.0.is_empty() && release.is_empty() {
             // An empty set is not evidence of resolving a candidate.
             return Err(PatchError::Conflict(Vec::new()));
         }
@@ -2420,9 +2420,6 @@ impl<'a> Basis<'a> {
                 }
                 if self.candidate.is_some() {
                     self.anchor(&Patch::default())?;
-                    if release_ids.is_empty() {
-                        return Err(PatchError::Conflict(Vec::new()));
-                    }
                 }
                 Ok(ConfigResetPreview {
                     file: self.file.into(),

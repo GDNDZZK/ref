@@ -328,13 +328,6 @@ fn decode(row: &RawValue) -> Option<SubscriptionState> {
     }
 }
 
-pub(crate) fn read_states(dir: &Path) -> Result<BTreeMap<String, SubscriptionState>> {
-    Ok(read_state_table(dir)?
-        .into_iter()
-        .filter_map(|(k, v)| decode(&v).map(|s| (k, s)))
-        .collect())
-}
-
 fn validate_record(record: &Record, state: &SubscriptionState, spec: &SubscriptionSpec) -> Result<()> {
     require(record.schema == VERSION && state.schema == VERSION)?;
     require(!record.binding.is_empty() && !record.revision.is_empty())?;
