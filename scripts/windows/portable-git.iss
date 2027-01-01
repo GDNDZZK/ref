@@ -795,7 +795,85 @@ begin
     end;
 end;
 
-function GitDeletePath(Path: String): Boolean;
+procedure GitAppend(var List: TArrayOfString; var Count: Integer; const Item: String);
+var
+  Cap: Integer;
+begin
+  Cap := GetArrayLength(List);
+  if Count >= Cap then begin
+    if Cap < 64 then Cap := 64 else Cap := Cap * 2;
+    SetArrayLength(List, Cap);
+  end;
+  List[Count] := Item;
+  Count := Count + 1;
+end;
+
+procedure GitRecordTree(const Root, Rel: String; var Files, Dirs: TArrayOfString;
+  var FileCount, DirCount: Integer);
+var
+  Dir, Name, ChildRel: String;
+  Found: TGitFindData;
+  H: NativeInt;
+  Code: DWORD;
+begin
+  if Rel = '' then Dir := Root else Dir := Root + '\' + Rel;
+  H := GitFindFirst(Dir + '\*', Found);
+  if H = -1 then GitWinError(Dir, DLLGetLastError, 'find-first');
+  try
+    repeat
+      Name := GitLongName(Found);
+      if (Name = '.') or (Name = '..') then Continue;
+      if Rel = '' then ChildRel := Name else ChildRel := Rel + '\' + Name;
+      if (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then
+        GitUnsafe(Root + '\' + ChildRel, 'reparse');
+      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0 then begin
+        GitAppend(Dirs, DirCount, ChildRel);
+        GitRecordTree(Root, ChildRel, Files, Dirs, FileCount, DirCount);
+      end else
+        GitAppend(Files, FileCount, ChildRel);
+    until not GitFindNext(H, Found);
+    Code := DLLGetLastError;
+    if Code <> GitEnumerationEnd then GitWinError(Dir, Code, 'find-next');
+  finally
+    if not GitFindClose(H) then GitWinError(Dir, DLLGetLastError, 'find-close');
+  end;
+end;
+
+procedure GitRecordStage(var Stage: TGitStage);
+var
+  FileCount, DirCount: Integer;
+begin
+  SetArrayLength(Stage.Files, 0);
+  SetArrayLength(Stage.Dirs, 0);
+  FileCount := 0;
+  DirCount := 0;
+  GitRecordTree(Stage.Root, '', Stage.Files, Stage.Dirs, FileCount, DirCount);
+  SetArrayLength(Stage.Files, FileCount);
+  SetArrayLength(Stage.Dirs, DirCount);
+end;
+
+function GitTopName(const Rel: String): String;
+var
+  P: Integer;
+begin
+  P := Pos('\', Rel);
+  if P > 0 then Result := Copy(Rel, 1, P - 1) else Result := Rel;
+end;
+
+function GitInList(const List: TArrayOfString; const Item: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(List) - 1 do begin
+    if List[I] = Item then begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function GitDeleteRecordedFile(Path: String): Boolean;
 var
   Attrs, Code: DWORD;
 begin
@@ -805,16 +883,55 @@ begin
     Result := (Code = GitMissingFile) or (Code = PathParentNotFound);
     Exit;
   end;
-  if (Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0 then begin
-    Log('PortableGit rollback: skipping reparse point' + GitDiagnosticPath(Path));
+  if ((Attrs and FILE_ATTRIBUTE_DIRECTORY) <> 0) or
+     ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then begin
+    Log('PortableGit rollback: skipping unexpected entry' + GitDiagnosticPath(Path));
     Result := False;
     Exit;
   end;
-  if (Attrs and FILE_ATTRIBUTE_DIRECTORY) <> 0 then Result := GitDeleteTree(Path)
-  else begin
-    Result := DeleteFile(Path);
-    if not Result then Log('PortableGit file rollback: ' + Path);
+  Result := DeleteFile(Path);
+  if not Result then Log('PortableGit file rollback: ' + Path);
+end;
+
+function GitRemoveRecordedDir(Path: String): Boolean;
+var
+  Attrs, Code: DWORD;
+begin
+  Attrs := GitAttributes(Path);
+  if Attrs = GitInvalidAttributes then begin
+    Code := DLLGetLastError;
+    Result := (Code = GitMissingFile) or (Code = PathParentNotFound);
+    Exit;
   end;
+  if ((Attrs and FILE_ATTRIBUTE_DIRECTORY) = 0) or
+     ((Attrs and FILE_ATTRIBUTE_REPARSE_POINT) <> 0) then begin
+    Log('PortableGit rollback: skipping unexpected entry' + GitDiagnosticPath(Path));
+    Result := False;
+    Exit;
+  end;
+  Result := RemoveDir(Path);
+  if not Result then Log('PortableGit directory rollback: retaining non-empty or busy ' + Path);
+end;
+
+// Remove only files extracted by the installer and empty directories; preserve external files.
+function GitRollbackPublished(const Stage: TGitStage): Boolean;
+var
+  I: Integer;
+  Rel: String;
+begin
+  Result := True;
+  for I := 0 to GetArrayLength(Stage.Files) - 1 do begin
+    Rel := Stage.Files[I];
+    if Stage.CreatedFinal or GitInList(Stage.MovedTop, GitTopName(Rel)) then
+      if not GitDeleteRecordedFile(Stage.FinalDir + '\' + Rel) then Result := False;
+  end;
+  for I := GetArrayLength(Stage.Dirs) - 1 downto 0 do begin
+    Rel := Stage.Dirs[I];
+    if Stage.CreatedFinal or GitInList(Stage.MovedTop, GitTopName(Rel)) then
+      if not GitRemoveRecordedDir(Stage.FinalDir + '\' + Rel) then Result := False;
+  end;
+  if Stage.CreatedFinal then
+    if not GitRemoveRecordedDir(Stage.FinalDir) then Result := False;
 end;
 
 // Ordinally sorted top-level children so publication order is deterministic.
@@ -991,6 +1108,7 @@ begin
   if not GitProgress('init', 0, 0) then GitReportCancellation;
   if not VerifyPortable(Stage.Root, True, Stage) then GitUnsafe(Stage.Root, 'stage-verify');
   if not GitProgress('init', 0, 0) then GitReportCancellation;
+  GitRecordStage(Stage);
   Stage.Ready := True;
 end;
 
@@ -1084,9 +1202,6 @@ end;
 procedure RollbackPortable(var Stage: TGitStage);
 var
   Complete: Boolean;
-#ifdef PortableArchive
-  I: Integer;
-#endif
 begin
   if Stage.Committed then Exit;
   if (Stage.Root = '') and not Stage.CreatedFinal and (GetArrayLength(Stage.MovedTop) = 0) then Exit;
@@ -1095,12 +1210,9 @@ begin
   if not Stage.Busy then begin
     try
       Complete := True;
-      if Stage.CreatedFinal or (GetArrayLength(Stage.MovedTop) > 0) then GitFixtureBarrier('undo');
-      if Stage.CreatedFinal then begin
-        if not GitDeleteTree(Stage.FinalDir) then Complete := False;
-      end else begin
-        for I := GetArrayLength(Stage.MovedTop) - 1 downto 0 do
-          if not GitDeletePath(Stage.FinalDir + '\' + Stage.MovedTop[I]) then Complete := False;
+      if Stage.CreatedFinal or (GetArrayLength(Stage.MovedTop) > 0) then begin
+        GitFixtureBarrier('undo');
+        if not GitRollbackPublished(Stage) then Complete := False;
       end;
       if Stage.Root <> '' then
         if not GitDeleteTree(Stage.Root) then Complete := False;
@@ -1120,6 +1232,8 @@ begin
   Stage.Ready := False;
   Stage.CreatedFinal := False;
   SetArrayLength(Stage.MovedTop, 0);
+  SetArrayLength(Stage.Files, 0);
+  SetArrayLength(Stage.Dirs, 0);
   Stage.Root := '';
 end;
 
@@ -1176,6 +1290,8 @@ begin
 #else
     if not Stage.CreatedFinal and (Stage.Root <> '') then RemoveDir(Stage.Root);
     Stage.Root := '';
+    SetArrayLength(Stage.Files, 0);
+    SetArrayLength(Stage.Dirs, 0);
     Stage.Committed := True;
     Result := True;
 #endif

@@ -200,7 +200,7 @@ type
   end;
   TGitStage = record
     Root, FinalDir, Notice: String;
-    MovedTop: TArrayOfString;
+    MovedTop, Files, Dirs: TArrayOfString;
     Ready, CreatedFinal, Busy, Committed: Boolean;
   end;
   TPathValue = record
