@@ -91,11 +91,44 @@ pub struct UpdateManager {
 impl UpdateManager {
     pub fn new(is_mock: bool, state_dir: Option<PathBuf>) -> Self {
         #[cfg(windows)]
+        {
+            Self::new_with_owner(is_mock, state_dir, None)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new_inner(is_mock, state_dir)
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new_with_owner(
+        is_mock: bool,
+        state_dir: Option<PathBuf>,
+        managed_owner: Option<Option<ref_win_install::Identity>>,
+    ) -> Self {
+        Self::new_inner(is_mock, state_dir, managed_owner)
+    }
+
+    fn new_inner(
+        is_mock: bool,
+        state_dir: Option<PathBuf>,
+        #[cfg(windows)] managed_owner: Option<Option<ref_win_install::Identity>>,
+    ) -> Self {
+        #[cfg(windows)]
         let scope = if is_mock {
             Ok(None)
+        } else if let Some(owner) = managed_owner {
+            install::scope_from_owner(owner)
         } else {
             install::detect_scope()
         };
+        #[cfg(windows)]
+        let layout = if is_mock {
+            None
+        } else {
+            install::detect_install_layout_for_scope(&scope)
+        };
+        #[cfg(not(windows))]
         let layout = if is_mock {
             None
         } else {
@@ -223,6 +256,14 @@ impl UpdateManager {
     pub(crate) fn set_api_base(&self, base: impl Into<String>) {
         *lock(&self.api_base) = Some(base.into());
         self.meta_cache.invalidate();
+    }
+
+    #[cfg(windows)]
+    pub(super) fn cached_scope(&self) -> install::CheckedScope {
+        if self.is_mock {
+            return Ok(None);
+        }
+        self.scope.clone()
     }
 
     #[cfg(windows)]
@@ -359,14 +400,10 @@ impl UpdateManager {
         } else if self.is_mock {
             None
         } else {
-            match (
-                self.update_scope(),
-                &st.latest_release,
-                ref_proto::RELEASE_TARGET,
-            ) {
-                (Err(e), _, _) => Some(e),
+            match (&self.scope, &st.latest_release, ref_proto::RELEASE_TARGET) {
+                (Err(e), _, _) => Some(e.clone()),
                 (Ok(Some(owner)), Some(release), Some(target)) if has_update => {
-                    install::managed_eligible(&owner, release, target).err()
+                    install::managed_release_eligible(owner, release, target).err()
                 }
                 _ => None,
             }
@@ -1384,11 +1421,17 @@ mod tests {
             install_dir: app,
             macos_app_only: false,
         };
-        assert!(manager.checked_scope().is_err());
+        let scope_err = manager.checked_scope().unwrap_err();
         assert!(!manager.probe_layout(&layout));
+        // Status queries use cached scope and do not re-scan disk/registry on every call.
+        let cached = manager.status_for(true);
+        assert!(!cached.can_apply_update);
+        assert_ne!(cached.cannot_apply_reason.as_deref(), Some(scope_err.as_str()));
+        // A startup scope error is still surfaced directly from the cached scope.
+        manager.scope = Err(scope_err.clone());
         let status = manager.status_for(true);
         assert!(!status.can_apply_update);
-        assert_eq!(status.cannot_apply_reason, manager.checked_scope().err());
+        assert_eq!(status.cannot_apply_reason.as_deref(), Some(scope_err.as_str()));
         lock(&manager.state).phase = UpdatePhase::Downloading;
         let busy = manager.status_for(true);
         assert!(!busy.can_apply_update);

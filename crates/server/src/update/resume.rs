@@ -1305,7 +1305,7 @@ async fn restore_after_update_at(hub: &Arc<Hub>, now_ms: i64) {
     };
 
     #[cfg(windows)]
-    match hub.update.checked_scope() {
+    match hub.update.cached_scope() {
         Ok(Some(owner)) => {
             let last = match txn::last(&owner) {
                 Ok(Some(last)) => last,

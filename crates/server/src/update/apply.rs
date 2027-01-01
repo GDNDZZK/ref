@@ -17,7 +17,11 @@ use sha2::{Digest, Sha256};
 use crate::http::build_http_client;
 use crate::hub::Hub;
 use crate::update::github::{GithubAsset, GithubRelease};
-use crate::update::install::{InstallLayout, detect_install_layout};
+use crate::update::install::InstallLayout;
+#[cfg(not(windows))]
+use crate::update::install::detect_install_layout;
+#[cfg(windows)]
+use crate::update::install::detect_install_layout_from;
 use crate::update::resume::{UpdateResultFile, write_result};
 use crate::util::write_atomic;
 
@@ -1137,23 +1141,26 @@ fn collect_managed(owner: &ref_win_install::Identity) -> Result<()> {
 }
 
 #[cfg(windows)]
-pub fn cleanup_stale_artifacts(expected: Option<&ref_win_install::Identity>) -> Result<()> {
-    super::install::ensure_server_ready(expected)?;
+pub fn cleanup_stale_artifacts(expected: Option<&ref_win_install::Identity>) {
     if let Some(owner) = expected {
-        return collect_managed(owner).context(
-            "startup cleanup failed; preserve .ref-setup and check with verified ref-maint.exe recover",
-        );
+        if let Err(e) = collect_managed(owner) {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                "startup cleanup failed; continuing without blocking"
+            );
+        }
+        return;
     }
     match portable::portable_temp() {
         Ok(()) => cleanup_stale_temp_files(&std::env::temp_dir()),
         Err(e) => tracing::warn!("skipping temporary updater cleanup: {e:#}"),
     }
-    if let Some(layout) = detect_install_layout()
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(layout) = detect_install_layout_from(&exe, std::env::consts::EXE_SUFFIX)
         && let Err(e) = clear_portable_scratch(&layout.install_dir, PortableScratch::Staging)
     {
         tracing::warn!("preserving portable staging: {e}");
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1373,13 +1380,13 @@ mod tests {
 
     #[cfg(all(windows, ref_setup_fixture))]
     #[test]
-    fn startup_cleanup_is_a_gate() {
+    fn startup_cleanup_is_best_effort() {
         let app = Path::new(env!("REF_SETUP_FIXTURE_ROOT"))
             .join("handoff")
             .join("ref");
         let owner = super::super::fixture_owner(&app);
-        // This test binary is not the installed server. Never fall back to portable cleanup.
-        assert!(cleanup_stale_artifacts(Some(&owner)).is_err());
+        // Best-effort startup cleanup does not re-gate startup or fail on errors.
+        cleanup_stale_artifacts(Some(&owner));
         let writer = ref_win_install::lock(&owner, false).unwrap();
         collect_managed(&owner).unwrap();
         drop(writer);
@@ -1387,6 +1394,7 @@ mod tests {
         let mut wrong = owner.clone();
         wrong.install_id.0[0] ^= 1;
         assert!(collect_managed(&wrong).is_err());
+        cleanup_stale_artifacts(Some(&wrong));
     }
 
     #[cfg(windows)]

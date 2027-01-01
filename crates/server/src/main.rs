@@ -255,8 +255,6 @@ async fn serve(
     cli: Cli,
     #[cfg(windows)] expected: Option<&ref_win_install::Identity>,
 ) -> anyhow::Result<()> {
-    #[cfg(windows)]
-    ref_server::update::install::ensure_server_ready(expected)?;
     let pid = std::process::id();
     let log = match cli.log.clone() {
         Some(p) => p,
@@ -269,7 +267,7 @@ async fn serve(
         eprintln!("ref-server: cannot open log file {}: {e}", log.display());
     }
     #[cfg(windows)]
-    ref_server::update::cleanup_stale_artifacts(expected)?;
+    ref_server::update::cleanup_stale_artifacts(expected);
     let allow = allowed_hosts(&cli);
     let bind = bind_address(&cli, &allow);
     let port = pick_or_given_port(&cli, &bind)?;
@@ -305,6 +303,10 @@ async fn serve(
             None
         }
     };
+    #[cfg(windows)]
+    {
+        opts.managed_owner = Some(expected.cloned());
+    }
     #[cfg(not(windows))]
     ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;

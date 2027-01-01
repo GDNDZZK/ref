@@ -1668,7 +1668,7 @@ function Test-Handoff([string] $App, [string] $Case) {
     if ($Case -eq 'handoff') {
         # Claim uses the initial Committed decision; cancellation replaces it.
         $tests = 'update::apply::tests::portable_nested_install_is_untouched',
-                 'update::apply::tests::startup_cleanup_is_a_gate',
+                 'update::apply::tests::startup_cleanup_is_best_effort',
                  'update::tests::managed_preflight_precedes_probe',
                  'update::resume::tests::claim_managed_once',
                  'update::managed::tests::cancel_partial_download'

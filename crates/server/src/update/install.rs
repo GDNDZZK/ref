@@ -82,46 +82,36 @@ pub const fn windows_target() -> &'static str {
 pub(super) type CheckedScope = Result<Option<ref_win_install::Identity>, String>;
 
 #[cfg(windows)]
+pub(super) fn scope_from_owner(owner: Option<ref_win_install::Identity>) -> CheckedScope {
+    let Some(owner) = owner else {
+        return Ok(None);
+    };
+    let version = ref_win_install::txn::current_version(&owner).map_err(|e| e.to_string())?;
+    if version != ref_proto::APP_VERSION || owner.target != windows_target() {
+        return Err("Server does not match the installed generation; check .ref-setup".into());
+    }
+    Ok(Some(owner))
+}
+
+#[cfg(windows)]
 pub(super) fn detect_scope() -> CheckedScope {
-    use ref_win_install::{Scope, classify, txn};
+    use ref_win_install::{Scope, classify};
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("Cannot locate ref installation")?;
     match classify(dir, windows_target()) {
         Scope::Portable => Ok(None),
         Scope::Blocked(e) => Err(format!("Check {} and .ref-setup: {e}", dir.display())),
-        Scope::Managed(owner) => {
-            let version = txn::current_version(&owner).map_err(|e| e.to_string())?;
-            if version != ref_proto::APP_VERSION || owner.target != windows_target() {
-                return Err(
-                    "Server does not match the installed generation; check .ref-setup".into(),
-                );
-            }
-            Ok(Some(owner))
-        }
+        Scope::Managed(owner) => scope_from_owner(Some(owner)),
     }
 }
 
 #[cfg(windows)]
-pub(super) fn managed_eligible(
+pub(super) fn managed_release_eligible(
     owner: &ref_win_install::Identity,
     release: &super::github::GithubRelease,
     target: &str,
 ) -> Result<(), String> {
-    ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
-    for legacy in [
-        super::apply::STAGING_DIR_NAME,
-        super::apply::BACKUP_DIR_NAME,
-    ] {
-        match std::fs::symlink_metadata(owner.app.join(legacy)) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            _ => {
-                return Err(format!(
-                    "Inspect and move {legacy} out of the installation before updating"
-                ));
-            }
-        }
-    }
     let tag = &release.tag;
     if owner.target != target
         || tag.trim() != tag
@@ -144,6 +134,29 @@ pub(super) fn managed_eligible(
 }
 
 #[cfg(windows)]
+pub(super) fn managed_eligible(
+    owner: &ref_win_install::Identity,
+    release: &super::github::GithubRelease,
+    target: &str,
+) -> Result<(), String> {
+    ref_win_install::txn::update_allowed(owner).map_err(|e| e.to_string())?;
+    for legacy in [
+        super::apply::STAGING_DIR_NAME,
+        super::apply::BACKUP_DIR_NAME,
+    ] {
+        match std::fs::symlink_metadata(owner.app.join(legacy)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(format!(
+                    "Inspect and move {legacy} out of the installation before updating"
+                ));
+            }
+        }
+    }
+    managed_release_eligible(owner, release, target)
+}
+
+#[cfg(windows)]
 pub(super) fn managed_writable(app: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -160,13 +173,19 @@ pub(super) fn managed_writable(app: &Path) -> bool {
 }
 
 #[cfg(windows)]
-pub fn ensure_server_ready(expected: Option<&ref_win_install::Identity>) -> anyhow::Result<()> {
-    let current = detect_scope().map_err(anyhow::Error::msg)?;
-    anyhow::ensure!(
-        current.as_ref() == expected,
-        "installation identity changed; inspect .ref-setup"
-    );
-    Ok(())
+pub(super) fn detect_install_layout_for_scope(scope: &CheckedScope) -> Option<InstallLayout> {
+    match scope {
+        Ok(Some(owner)) => Some(InstallLayout {
+            kind: PackageKind::All,
+            install_dir: owner.app.clone(),
+            macos_app_only: false,
+        }),
+        Ok(None) => {
+            let exe = std::env::current_exe().ok()?;
+            detect_install_layout_from(&exe, std::env::consts::EXE_SUFFIX)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Detects the installation layout of the currently running `ref-server` executable.

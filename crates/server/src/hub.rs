@@ -160,6 +160,10 @@ pub struct HubOptions {
     pub is_mock: bool,
     /// Runtime state directory (`<state_dir>` for update cache/resume/instance files).
     pub state_dir: Option<PathBuf>,
+    /// Pre-verified Windows managed installation identity from startup `RunGuard`.
+    /// `None` auto-detects (tests); `Some(None)` is portable; `Some(Some(id))` is managed.
+    #[cfg(windows)]
+    pub managed_owner: Option<Option<ref_win_install::Identity>>,
 }
 
 impl HubOptions {
@@ -178,6 +182,8 @@ impl HubOptions {
             server_cwd: None,
             is_mock: false,
             state_dir: None,
+            #[cfg(windows)]
+            managed_owner: None,
         }
     }
 }
@@ -586,6 +592,13 @@ impl Hub {
                 );
             }
         }
+        #[cfg(windows)]
+        let update = Arc::new(crate::update::UpdateManager::new_with_owner(
+            opts.is_mock,
+            opts.state_dir.clone(),
+            opts.managed_owner.clone(),
+        ));
+        #[cfg(not(windows))]
         let update = Arc::new(crate::update::UpdateManager::new(
             opts.is_mock,
             opts.state_dir.clone(),
