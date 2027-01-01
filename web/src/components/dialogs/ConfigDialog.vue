@@ -22,14 +22,11 @@ import {
   draftChanges,
   equivalentDraft,
   itemsTarget,
-  matchesSavedScope,
-  nextResetEvidence,
   provideEditHost,
   resetTarget,
   reviewPreview,
   saveRow,
   validEdits,
-  type ResetEvidence,
 } from '../../config/subscriptionEdits.ts'
 import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
@@ -127,13 +124,45 @@ const savedRawText = ref('')
 const rawText = ref('')
 const doc = shallowRef<JsonObject>({})
 const jsonParseError = ref<string | null>(null)
-const documentDraft = computed(() => readConfig(rawText.value))
-const preview = shallowRef<ConfigResetPreview>()
-// Baseline evidence, not draft state. Never mutate published maps or paths.
-function emptyEvidence(): ResetEvidence {
-  return { paths: new Map(), puts: new Map() }
+const DIFF_DEBOUNCE_THRESHOLD = 8192
+const DIFF_DEBOUNCE_MS = 120
+const diffRawText = ref('')
+let diffTimer: ReturnType<typeof setTimeout> | undefined
+let cachedRaw = ''
+let cachedDoc: ConfigDocument | undefined
+function parsedConfig(text: string): ConfigDocument | undefined {
+  if (text !== cachedRaw) {
+    cachedRaw = text
+    cachedDoc = readConfig(text)
+  }
+  return cachedDoc
 }
-let knownPaths: ResetEvidence = emptyEvidence()
+function currentDraft(): ConfigDocument | undefined {
+  return parsedConfig(rawText.value)
+}
+function clearDiffTimer(): void {
+  if (diffTimer !== undefined) {
+    clearTimeout(diffTimer)
+    diffTimer = undefined
+  }
+}
+function flushDiffSync(): void {
+  clearDiffTimer()
+  if (diffRawText.value !== rawText.value) diffRawText.value = rawText.value
+}
+function scheduleDiffSync(): void {
+  clearDiffTimer()
+  if (!hasResetBaseline.value) return
+  if (rawText.value.length <= DIFF_DEBOUNCE_THRESHOLD) {
+    diffRawText.value = rawText.value
+    return
+  }
+  diffTimer = setTimeout(() => {
+    diffTimer = undefined
+    if (!disposed) diffRawText.value = rawText.value
+  }, DIFF_DEBOUNCE_MS)
+}
+const preview = shallowRef<ConfigResetPreview>()
 // Only known values for *draft-only* operations, never a reconstructed remote file.
 const origins = shallowRef<Map<string, string>>()
 const releaseIds = computed(() => preview.value?.release_ids ?? [])
@@ -244,12 +273,16 @@ const edits = computed(() => {
   return selectedSubscription.value && validEdits(data) ? data : undefined
 })
 const missingLocal = computed(() => !selectedSubscription.value && selectedEntry.value?.exists === false)
+const hasResetBaseline = computed(() => ['ready', 'conflict'].includes(edits.value?.status ?? ''))
 const editable = computed(() => {
   if (!selectedEntry.value) return false
   if (!selectedSubscription.value) return !filesInfo.value?.subscription_edits
-  return edits.value?.status === 'ready' || edits.value?.status === 'conflict'
+  return ['ready', 'conflict', 'drift', 'baseline_missing'].includes(edits.value?.status ?? '')
 })
-const anchor = computed(() => readConfig(preview.value?.raw_text ?? savedRawText.value))
+const anchor = computed(() =>
+  hasResetBaseline.value ? readConfig(preview.value?.raw_text ?? savedRawText.value) : undefined,
+)
+const diffDraft = computed(() => (hasResetBaseline.value ? parsedConfig(diffRawText.value) : undefined))
 const retained = computed(() => {
   const released = new Set(releaseIds.value)
   return edits.value?.changes.filter((item) => item.id && !released.has(item.id)) ?? []
@@ -298,11 +331,11 @@ function pureOrigins(result: ConfigResetPreview): Map<string, string> {
   return next
 }
 
-function reverted(change: ConfigChange): boolean {
+function reverted(change: ConfigChange, draft: ConfigDocument | undefined): boolean {
   if (change.id || !origins.value?.size) return false
   const original = origins.value.get(JSON.stringify(change.path))
   if (original === undefined) return false
-  const current = valueAt(documentDraft.value, change.path)
+  const current = valueAt(draft, change.path)
   if (current === valueAt(anchor.value, change.path)) return false
   if (current === undefined || current === original) return current === original
   // Compare just this subtree in its schema context (ordered rules, exact numbers).
@@ -314,10 +347,11 @@ function reverted(change: ConfigChange): boolean {
 }
 
 const changes = computed(() => {
-  if (!edits.value) return []
+  if (!edits.value || !hasResetBaseline.value) return []
   const marks = preview.value?.changes ?? edits.value.changes
-  const list = draftChanges(anchor.value, documentDraft.value, marks)
-  if (!list || !preview.value || !documentDraft.value || documentDraft.value.duplicate) return list
+  const draft = diffDraft.value
+  const list = draftChanges(anchor.value, draft, marks)
+  if (!list || !preview.value || !draft || draft.duplicate) return list
   // A zero delta in a preview does not release the old ID. A later edit below
   // an atomic Put must still address that one Put, never a guessed child path.
   const mapped = new Map<string, ConfigChange>()
@@ -333,7 +367,7 @@ const changes = computed(() => {
         }
       }
     }
-    if (!reverted(mark)) mapped.set(mark.id ? `id:${mark.id}` : JSON.stringify(mark.path), mark)
+    if (!reverted(mark, draft)) mapped.set(mark.id ? `id:${mark.id}` : JSON.stringify(mark.path), mark)
   }
   return [...mapped.values()]
 })
@@ -348,6 +382,7 @@ const blocked = computed(() => itemsTarget(changes.value?.filter((item) => item.
 const canReset = computed(
   () =>
     editable.value &&
+    hasResetBaseline.value &&
     writable.value &&
     formReady.value &&
     !busy.value &&
@@ -580,10 +615,11 @@ function restoreDraft(state: DraftState): void {
   rawText.value = state.text
   preview.value = state.preview
   origins.value = state.origins
+  flushDiffSync()
   projectionFailed.value = false
   original.value = true
   activeSection.value = state.section
-  const parsed = documentDraft.value
+  const parsed = currentDraft()
   doc.value = parsed?.value ?? {}
   editorMode.value = parsed?.visualSafe ? state.mode : 'json'
   actionError.value = null
@@ -619,7 +655,6 @@ function discardEdits(): void {
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
   if (info.files.filter((entry) => entry.file === info.selected_file).length !== 1) throw stale()
-  knownPaths = emptyEvidence()
   loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
@@ -720,11 +755,13 @@ async function fetchInitial(): Promise<void> {
   loading.value = false
 }
 
-function recordEdit(text: string): void {
+function recordEdit(text: string, immediate = true): void {
   if (text === rawText.value) return
   draftSerial++
   redo.value = []
   rawText.value = text
+  if (immediate) flushDiffSync()
+  else scheduleDiffSync()
   original.value = true
   confirmingReset.value = false
   confirmingDelete.value = false
@@ -732,7 +769,7 @@ function recordEdit(text: string): void {
 }
 
 function onUpdateDoc(nextDoc: JsonObject): void {
-  const parsed = documentDraft.value
+  const parsed = currentDraft()
   const next = parsed && updateVisual(parsed, nextDoc)
   if (next === undefined) {
     // Keep this input in the visual model for correction, not in the last
@@ -747,25 +784,51 @@ function onUpdateDoc(nextDoc: JsonObject): void {
   if (projectionFailed.value) actionError.value = null
   projectionFailed.value = false
   doc.value = nextDoc
-  recordEdit(next)
+  recordEdit(next, true)
 }
 
 function onUpdateRawText(nextRaw: string): void {
   // Textareas expose LF even for an untouched CRLF file. Preserve the original
   // prefix/suffix around the edit instead of rewriting unrelated line endings.
   const raw = rawText.value
-  if (!raw.includes('\r')) return recordEdit(nextRaw)
-  const normalized = raw.replace(/\r\n?/g, '\n')
-  if (normalized === nextRaw) return
-  let first = 0
-  let tail = 0
-  while (first < normalized.length && normalized[first] === nextRaw[first]) first++
-  const limit = Math.min(normalized.length, nextRaw.length) - first
-  while (tail < limit && normalized.at(-1 - tail) === nextRaw.at(-1 - tail)) tail++
-  const normalizedOffsets = Array.from(raw.matchAll(/\r\n/g), (match, i) => match.index - i)
-  const offset = (index: number) => index + normalizedOffsets.filter((pos) => pos < index).length
-  const middle = nextRaw.slice(first, nextRaw.length - tail)
-  recordEdit(raw.slice(0, offset(first)) + middle + raw.slice(offset(normalized.length - tail)))
+  if (!raw.includes('\r')) return recordEdit(nextRaw, false)
+  let rawStart = 0
+  let nextStart = 0
+  while (rawStart < raw.length && nextStart < nextRaw.length) {
+    const ch = raw.charCodeAt(rawStart)
+    if (ch === 13) {
+      if (nextRaw.charCodeAt(nextStart) !== 10) break
+      rawStart += raw.charCodeAt(rawStart + 1) === 10 ? 2 : 1
+      nextStart++
+    } else if (ch === nextRaw.charCodeAt(nextStart)) {
+      rawStart++
+      nextStart++
+    } else {
+      break
+    }
+  }
+  if (rawStart === raw.length && nextStart === nextRaw.length) return
+  let rawEnd = raw.length
+  let nextEnd = nextRaw.length
+  while (rawEnd > rawStart && nextEnd > nextStart) {
+    const ch = raw.charCodeAt(rawEnd - 1)
+    if (ch === 10) {
+      if (nextRaw.charCodeAt(nextEnd - 1) !== 10) break
+      rawEnd -= rawEnd - 1 > rawStart && raw.charCodeAt(rawEnd - 2) === 13 ? 2 : 1
+      nextEnd--
+    } else if (ch === 13) {
+      if (nextRaw.charCodeAt(nextEnd - 1) !== 10) break
+      rawEnd--
+      nextEnd--
+    } else if (ch === nextRaw.charCodeAt(nextEnd - 1)) {
+      rawEnd--
+      nextEnd--
+    } else {
+      break
+    }
+  }
+  const middle = nextRaw.slice(nextStart, nextEnd)
+  recordEdit(raw.slice(0, rawStart) + middle + raw.slice(rawEnd), false)
 }
 
 // A control may already have emitted a document in the stack that starts a flush.
@@ -804,7 +867,6 @@ async function flushForm(): Promise<boolean> {
         files: filesInfo.value,
         file: selectedFile.value,
         revision: edits.value?.revision,
-        paths: knownPaths,
         hello: connection.hello,
         cwd: workspace.effectiveCwd,
       }
@@ -824,7 +886,6 @@ async function flushForm(): Promise<boolean> {
         filesInfo.value !== owner.files ||
         selectedFile.value !== owner.file ||
         edits.value?.revision !== owner.revision ||
-        knownPaths !== owner.paths ||
         connection.hello !== owner.hello ||
         workspace.effectiveCwd !== owner.cwd
       ) {
@@ -861,7 +922,8 @@ async function switchEditorMode(target: EditorMode): Promise<void> {
     editorMode.value = 'json'
     return
   }
-  const parsed = documentDraft.value
+  flushDiffSync()
+  const parsed = currentDraft()
   if (!parsed) {
     if (validDraft()) actionError.value = t('config.editor.unsafeVisual')
     return
@@ -904,6 +966,7 @@ function editOriginal(): void {
 }
 
 function requestReset(target: ResetTarget): void {
+  flushDiffSync()
   if (!canReset.value || pendingDirtyAction.value) return
   if (target.kind === 'all') {
     confirmingReset.value = true
@@ -913,9 +976,8 @@ function requestReset(target: ResetTarget): void {
 }
 
 function validDraft(): boolean {
-  const valid = selectedSubscription.value
-    ? !!documentDraft.value && !documentDraft.value.duplicate
-    : parseJsoncObject(rawText.value).ok
+  const draft = selectedSubscription.value ? currentDraft() : undefined
+  const valid = selectedSubscription.value ? !!draft && !draft.duplicate : parseJsoncObject(rawText.value).ok
   if (!valid) {
     jsonParseError.value = t('config.editor.invalidJson')
     return false
@@ -935,12 +997,13 @@ function currentTarget(target: ResetTarget, before: ConfigDocument | undefined):
   for (const { path } of retained.value) {
     for (let i = 1; i < path.length; i++) parents.add(JSON.stringify(path.slice(0, i)))
   }
+  const draft = currentDraft()
   const unchanged = (path: string[]) => {
-    if (before === documentDraft.value) return true
+    if (before === draft) return true
     // Renames can leave a removal at the old key. Require a new click even
     // if the path still occurs in the list after flushing the form.
     const old = valueAt(before, path)
-    return path.length > 0 && old !== undefined && old === valueAt(documentDraft.value, path)
+    return path.length > 0 && old !== undefined && old === valueAt(draft, path)
   }
   return (
     target.ids.every((id) => {
@@ -991,42 +1054,36 @@ function sameChanges(a: ConfigChange[], b: ConfigChange[]): boolean {
 
 async function previewReset(target: ResetTarget): Promise<void> {
   confirmingReset.value = false
+  flushDiffSync()
   const metadata = edits.value
-  const before = documentDraft.value
-  const owner = knownPaths
+  const before = currentDraft()
   const requested = copyTarget(target)
   if (!canReset.value || !metadata || !(await flushForm())) return
+  flushDiffSync()
   if (!canReset.value || metadata !== edits.value || !validDraft()) return
   const file = selectedFile.value
   await runRequest(async (check) => {
     await nextTick()
     check()
-    if (owner !== knownPaths) throw stale()
     if (incomplete.value || !formReady.value || !currentTarget(requested, before)) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
     const prior = { ...metadata, changes: copyChanges(metadata.changes) }
-    const saved = readConfig(savedRawText.value)
     const content = rawText.value
     const released = [...releaseIds.value]
-    const evidence = {
-      known: new Map([...owner.paths].map(([id, path]) => [id, [...path]] as const)),
-      puts: new Map(owner.puts),
-      marks: copyChanges(changes.value ?? []),
-      draft: readConfig(content),
-    }
-    const checkEvidence = () => {
+    const marks = copyChanges(changes.value ?? [])
+    const checkState = () => {
       check()
-      if (!writable.value || !editable.value || incomplete.value || !formReady.value) throw stale()
-      if (metadata !== filesInfo.value?.subscription_edits || saved?.raw !== savedRawText.value) throw stale()
-      if (metadata !== edits.value || prior.status !== metadata.status) throw stale()
-      if (prior.revision !== metadata.revision) throw stale()
+      if (!writable.value || !editable.value || !hasResetBaseline.value) throw stale()
+      if (incomplete.value || !formReady.value) throw stale()
+      if (metadata !== filesInfo.value?.subscription_edits || metadata !== edits.value) throw stale()
+      if (prior.status !== metadata.status || prior.revision !== metadata.revision) throw stale()
       if (!validEdits(metadata) || !sameChanges(prior.changes, metadata.changes)) throw stale()
       if (content !== rawText.value || !sameList(released, releaseIds.value)) throw stale()
-      if (owner !== knownPaths || !sameChanges(evidence.marks, changes.value ?? [])) throw stale()
+      if (!sameChanges(marks, changes.value ?? [])) throw stale()
       if (!currentTarget(requested, before)) throw stale()
     }
-    checkEvidence()
+    checkState()
     const result = await connection
       .previewConfigReset(file, prior.revision, content, [...released], copyTarget(requested))
       .catch((error: unknown) => {
@@ -1036,30 +1093,28 @@ async function previewReset(target: ResetTarget): Promise<void> {
         throw error
       })
     const review = () => {
-      checkEvidence()
-      return reviewPreview(result, file, prior, released, requested, saved, evidence)
+      checkState()
+      return reviewPreview(result, file, prior, released, requested, marks)
     }
     const decision = review()
     if (decision.kind === 'reject') throw stale()
     if (decision.kind === 'confirm') {
       const raw = result.raw_text
       const ids = [...result.release_ids]
-      const changes = copyChanges(result.changes)
+      const nextChanges = copyChanges(result.changes)
       if (!(await confirmExtraReset(decision.hidden, decision.visible))) return
       const again = review()
       if (again.kind !== 'confirm') throw stale()
       if (again.hidden !== decision.hidden || again.visible !== decision.visible) throw stale()
       if (raw !== result.raw_text || !sameList(ids, result.release_ids)) throw stale()
-      if (!sameChanges(changes, result.changes)) throw stale()
+      if (!sameChanges(nextChanges, result.changes)) throw stale()
     }
     const copy = { ...result, release_ids: [...result.release_ids], changes: copyChanges(result.changes) }
-    const next = nextResetEvidence(prior, { paths: evidence.known, puts: evidence.puts }, copy.changes)
-    if (!next) throw stale()
-    applyResetDraft(copy, next)
+    applyResetDraft(copy)
   })
 }
 
-function applyResetDraft(result: ConfigResetPreview, next: ResetEvidence): void {
+function applyResetDraft(result: ConfigResetPreview): void {
   const parsed = readConfig(result.raw_text)
   if (!parsed || parsed.duplicate) throw stale()
   const before = snapshot()
@@ -1074,7 +1129,6 @@ function applyResetDraft(result: ConfigResetPreview, next: ResetEvidence): void 
   const last = history.at(-1)?.after
   if (last && last.text !== before.text) history.push({ before: last, after: before })
   history.push({ before, after })
-  knownPaths = next
   undo.value = trimHistory(history)
   redo.value = []
   restoreDraft(after)
@@ -1095,6 +1149,7 @@ function trimHistory(history: ResetStep[]): ResetStep[] {
 }
 
 function undoReset(forward: boolean): void {
+  flushDiffSync()
   if (busy.value || incomplete.value || !formReady.value) return
   const from = forward ? redo : undo
   const to = forward ? undo : redo
@@ -1436,7 +1491,6 @@ type SaveSnapshot = Readonly<{
   prior: SubscriptionEdits | undefined
   ids: readonly string[]
   draft?: ConfigDocument
-  known: ResetEvidence
   subscription: ConfigSubscription | null
 }>
 
@@ -1468,30 +1522,37 @@ function checkSave(info: ConfigFilesInfo, sent: SaveSnapshot): 'saved' | 'struct
   if (!sent.subscription) return 'saved'
   if (!row.subscription || !sameBinding(sent.subscription, row.subscription)) throw stale()
   const next = info.subscription_edits
-  if (!next || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
-  const byId = new Map(next.changes.map((item) => [item.id, item]))
+  if (!next || !sent.prior || !equivalentDraft(sent.draft, info.raw_text)) throw stale()
+  const statusOk =
+    next.status === 'ready' ||
+    (sent.prior.status === 'drift' && next.status === 'drift') ||
+    (sent.prior.status === 'baseline_missing' && next.status === 'baseline_missing')
+  if (!statusOk) throw stale()
+  if (sent.prior.status === 'conflict' && sent.prior.changes.length > 0 && !sent.ids.length) throw stale()
+  const byId = new Map(next.changes.map((item) => [item.id!, item]))
   if (sent.ids.some((id) => byId.has(id))) throw stale()
-  if (!sent.prior) throw stale()
-  if (!matchesSavedScope(sent.prior, sent.known, next.changes, sent.base, info.raw_text, sent.ids)) {
-    throw stale()
+  const priorById = new Map(sent.prior.changes.map((item) => [item.id!, item]))
+  for (const item of next.changes) {
+    const old = item.id ? priorById.get(item.id) : undefined
+    if (old && old.path.length && item.path.length && !sameList(old.path, item.path)) throw stale()
   }
   if (next.revision !== sent.revision) return 'saved'
-  if (sent.ids.length || sent.prior.status !== 'ready' || info.raw_text !== sent.base) throw stale()
+  if (sent.ids.length || sent.prior.status !== next.status || info.raw_text !== sent.base) throw stale()
   const prior = sent.prior.changes
-  if (prior.length !== byId.size || prior.some((item) => !sameChange(item, byId.get(item.id)))) throw stale()
+  if (prior.length !== byId.size || prior.some((item) => !sameChange(item, byId.get(item.id!)))) throw stale()
   return 'structureOnly'
 }
 
 async function save(continueAfter = false): Promise<void> {
-  const known = knownPaths
+  flushDiffSync()
   if (!canSave.value || !(await flushForm()) || !writable.value || !validDraft()) return
+  flushDiffSync()
   if (!changed.value && !missingLocal.value) return
   const action = continueAfter ? pendingDirtyAction.value : null
   pendingDirtyAction.value = null
   const ok = await runRequest(async (check) => {
     await nextTick()
     check()
-    if (known !== knownPaths) throw stale()
     if (incomplete.value || !formReady.value || !validDraft()) {
       throw new RefError('Incomplete draft', 'invalid_reset')
     }
@@ -1503,10 +1564,9 @@ async function save(continueAfter = false): Promise<void> {
       base: savedRawText.value,
       cwd: workspace.effectiveCwd,
       revision: prior?.revision,
-      known,
       prior: prior && { ...prior, changes: copyChanges(prior.changes) },
       ids: [...releaseIds.value],
-      draft: documentDraft.value,
+      draft: selectedSubscription.value ? currentDraft() : undefined,
       subscription: selectedSubscription.value && { ...selectedSubscription.value },
     }
     const { file, content, cwd, revision } = sent
@@ -1530,7 +1590,6 @@ async function save(continueAfter = false): Promise<void> {
     }
     check()
     if (incomplete.value || !formReady.value || !writable.value) throw stale()
-    if (sent.known !== knownPaths) throw stale()
     if (content !== rawText.value || !sameList(sent.ids, releaseIds.value)) throw stale()
     const outcome = checkSave(info, sent)
     applyFilesInfo(info)
@@ -1560,7 +1619,10 @@ function onWindowKeydown(event: KeyboardEvent): void {
 }
 
 function invalidate(): void {
-  knownPaths = emptyEvidence()
+  clearDiffTimer()
+  cachedRaw = ''
+  cachedDoc = undefined
+  diffRawText.value = ''
   finishExtraReset(false)
   disposed = true
   requestSerial++
@@ -1608,7 +1670,6 @@ watch(
 watch(
   [connected, () => connection.hello],
   () => {
-    knownPaths = emptyEvidence()
     finishExtraReset(false)
   },
   { flush: 'sync' },
@@ -2001,7 +2062,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
-      <div v-if="edits" class="sub-main">
+      <div v-if="edits && hasResetBaseline" class="sub-main">
         <span v-if="changes" class="sub-pill">
           {{ t('config.editor.subscription.count', { count: changes.length }) }}
         </span>

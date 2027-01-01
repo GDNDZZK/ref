@@ -8,7 +8,6 @@ export interface ConfigNode {
   end: number
   fields?: Map<string, ConfigNode>
   items?: ConfigNode[]
-  numberKey?: string
   memberStart?: number
   comma?: number
 }
@@ -22,7 +21,7 @@ export interface ConfigDocument {
 }
 
 // Compare decimal magnitudes without rounding either side through Number.
-function decimalKey(text: string): string {
+export function decimalKey(text: string): string {
   const [mantissa, exponent] = text.toLowerCase().split('e')
   const [integer = '', fraction = ''] = mantissa!.replace(/^-/, '').split('.')
   const digits = (integer + fraction).replace(/^0+/, '')
@@ -78,8 +77,9 @@ export function readConfig(raw: string, onToken?: (token: string) => void): Conf
       const value: unknown = JSON.parse(text)
       const node: ConfigNode = { start, end: cursor, value }
       if (typeof value === 'number') {
-        node.numberKey = decimalKey(text)
-        if (node.numberKey !== decimalKey(String(value)) || Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+        if (Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+          visualSafe = false
+        } else if (text !== String(value) && decimalKey(text) !== decimalKey(String(value))) {
           visualSafe = false
         }
       }
