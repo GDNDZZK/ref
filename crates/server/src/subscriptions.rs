@@ -2,7 +2,7 @@
 
 use crate::api::ApiError;
 use crate::config_files::{
-    ACTIVE_FILE, effective_home, require_editable, resolve_profile, with_store,
+    active_profile, effective_home, require_editable, resolve_profile, with_store,
 };
 use crate::http::subscription_client;
 use crate::hub::Hub;
@@ -664,8 +664,8 @@ pub(crate) async fn refresh_active_if_subscribed(
         if tables.manifest.subscriptions.is_empty() {
             return Ok(None);
         }
-        let file = tables.manifest.active.as_deref().unwrap_or(ACTIVE_FILE);
-        let snap = store::snapshot_with(dir, home, &tables, file)?;
+        let active = active_profile(dir, home, &tables.manifest)?;
+        let snap = store::snapshot_with(dir, home, &tables, &active.display_file)?;
         let eligible = match snap.status {
             Some(EditStatus::Ready) => true,
             Some(EditStatus::BaselineMissing) => store::migrate(&snap).is_ok(),

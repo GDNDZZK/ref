@@ -357,7 +357,7 @@ fn discover_root_profiles(dir: &Path) -> Result<Vec<ResolvedProfile>, ApiError> 
     Ok(out)
 }
 
-fn active_profile(
+pub(crate) fn active_profile(
     config_dir: &Path,
     home: Option<&Path>,
     manifest: &ProfileManifest,

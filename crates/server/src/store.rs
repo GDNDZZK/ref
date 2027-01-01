@@ -1871,7 +1871,46 @@ fn commit_save(
             ])?;
         }
     } else {
-        let updated = if let Some(stashed_resume) = stash {
+        let fts_unchanged = cached.is_some_and(|c| {
+            c.info.cwd == i.cwd
+                && c.info.title == i.title
+                && c.info.name == i.name
+                && c.info.parent == i.parent
+        });
+        let updated = if fts_unchanged {
+            if let Some(stashed_resume) = stash {
+                tx.prepare_cached(
+                    "UPDATE sessions
+                     SET info=?2,created_at=?3,updated_at=?4,extra=?5,pinned_at=?6,closed_at=?7,stashed_resume=?8
+                     WHERE id=?1",
+                )?
+                .execute(params![
+                    &i.id,
+                    &info_json,
+                    i.created_at,
+                    i.updated_at,
+                    &extra_json,
+                    i.pinned_at,
+                    i.closed_at,
+                    stashed_resume
+                ])?
+            } else {
+                tx.prepare_cached(
+                    "UPDATE sessions
+                     SET info=?2,created_at=?3,updated_at=?4,extra=?5,pinned_at=?6,closed_at=?7
+                     WHERE id=?1",
+                )?
+                .execute(params![
+                    &i.id,
+                    &info_json,
+                    i.created_at,
+                    i.updated_at,
+                    &extra_json,
+                    i.pinned_at,
+                    i.closed_at
+                ])?
+            }
+        } else if let Some(stashed_resume) = stash {
             tx.prepare_cached(
                 "UPDATE sessions
                  SET info=?2,cwd=?3,title=?4,name=?5,created_at=?6,updated_at=?7,extra=?8,parent=?9,pinned_at=?10,closed_at=?11,stashed_resume=?12
