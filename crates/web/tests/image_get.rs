@@ -422,7 +422,9 @@ async fn cookie_auth_security_and_role_isolation() {
     assert_eq!(reused, owner_cookie);
 
     // Switching role (owner -> observer) revokes the old owner cookie immediately.
-    let obs_link_2 = observer.link(3, STORED, GIF, false, Some("observer-v1")).await;
+    let obs_link_2 = observer
+        .link(3, STORED, GIF, false, Some("observer-v1"))
+        .await;
     let switched = web
         .http
         .post(web.url("/api/image/v1/bind"))

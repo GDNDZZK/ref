@@ -678,7 +678,8 @@ pub(crate) fn enqueue_checked_locked(
     };
     snapshot.force_persist |= force;
     in_time()?;
-    hub.store.save_checked(snapshot, st.text_base.clone(), StashColumn::Keep)
+    hub.store
+        .save_checked(snapshot, st.text_base.clone(), StashColumn::Keep)
 }
 
 /// Abort, persist and unload a live session; clients learn of the new history entry.

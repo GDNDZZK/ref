@@ -2633,7 +2633,10 @@ mod tests {
 
         let restored = usize::from(hub_a.session("ses_race").is_some())
             + usize::from(hub_b.session("ses_race").is_some());
-        assert_eq!(restored, 1, "exactly one startup may claim and replay resume");
+        assert_eq!(
+            restored, 1,
+            "exactly one startup may claim and replay resume"
+        );
         assert!(!resume_path(&state_dir).exists());
 
         crate::ops::shutdown_all(&hub_a).await;

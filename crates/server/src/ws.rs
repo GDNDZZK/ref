@@ -3504,7 +3504,7 @@ mod tests {
                 cwd: None,
                 limit: Some(10),
                 offset: None,
-                exclude_live: false,
+                exclude_live: Some(false),
                 creator: None,
                 query: None,
             };

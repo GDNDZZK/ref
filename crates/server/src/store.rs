@@ -154,7 +154,12 @@ enum Cmd {
     Save(Box<Persisted>),
     Load(String, Reply<Persisted>),
     SaveLive(Box<Persisted>, Arc<TextBase>),
-    SaveChecked(Box<Persisted>, Arc<TextBase>, StashColumn, Reply<SaveResult>),
+    SaveChecked(
+        Box<Persisted>,
+        Arc<TextBase>,
+        StashColumn,
+        Reply<SaveResult>,
+    ),
     LoadForLive(String, Reply<LiveLoad>),
     LoadMessagesRangeStrict(String, u64, u64, Reply<StrictRange>),
     LoadDisplayRange(String, u64, u64, u64, Reply<Vec<Message>>),
@@ -4062,7 +4067,7 @@ mod tests {
                 &mut total,
                 p.clone(),
                 Some(&base),
-                None,
+                &StashColumn::Keep,
             )
             .unwrap(),
             SaveResult::Committed
@@ -4079,7 +4084,7 @@ mod tests {
                 &mut total,
                 p.clone(),
                 Some(&base),
-                None,
+                &StashColumn::Keep,
             )
             .unwrap(),
             SaveResult::Committed
@@ -4097,7 +4102,7 @@ mod tests {
                 &mut total,
                 p.clone(),
                 Some(&base),
-                None,
+                &StashColumn::Keep,
             )
             .unwrap(),
             SaveResult::Committed
@@ -4109,7 +4114,15 @@ mod tests {
         p.messages.truncate(45);
         let before_trunc = db.total_changes();
         assert_eq!(
-            commit_save(&mut db, &mut cache, &mut total, p, Some(&base), None).unwrap(),
+            commit_save(
+                &mut db,
+                &mut cache,
+                &mut total,
+                p,
+                Some(&base),
+                &StashColumn::Keep,
+            )
+            .unwrap(),
             SaveResult::Committed
         );
         assert_eq!(db.total_changes() - before_trunc, 6);
@@ -4151,7 +4164,7 @@ mod tests {
                     vec![msg("a1", "1"), msg("a2", "2"), msg("a3", "3")],
                 )),
                 base_a.clone(),
-                None,
+                StashColumn::Keep,
                 tx,
             ),
         ];

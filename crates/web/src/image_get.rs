@@ -707,7 +707,9 @@ pub(crate) async fn logout(State(state): State<Arc<AppState>>, req: Request) -> 
         return denied();
     }
     let digests = all_credential_digests(req.headers());
-    state.images.revoke_cookies(&digests, &origin, Instant::now());
+    state
+        .images
+        .revoke_cookies(&digests, &origin, Instant::now());
     let cookie = set_cookie_header("", 0, tls);
     (
         StatusCode::NO_CONTENT,
