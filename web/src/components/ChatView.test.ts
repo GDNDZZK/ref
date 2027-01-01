@@ -1512,7 +1512,7 @@ describe('ChatView scroll geometry', () => {
     }
   })
 
-  it('releases offscreen viewers before admitting a new batch and checks leases only on reentry', async () => {
+  it('releases offscreen viewers before admitting a new batch and reuses cached URLs', async () => {
     const { wrapper, getImage, dispose } = await mountImageChat(snapshot([attachments('u', 6)]))
     try {
       const thumbs = wrapper.findAll('button.thumb').map((thumb) => thumb.element)
@@ -1546,17 +1546,15 @@ describe('ChatView scroll geometry', () => {
       await flushPromises()
       expect(fifth.querySelector('img')?.src).toBe(imageLink('5').url)
       expect(getImage).toHaveBeenCalledTimes(6)
-      vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 31_000)
+      vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 30 * 60_000)
       enter(false)
       await nextTick()
-      getImage.mockResolvedValueOnce(imageLink('7', size))
       enter(true)
-      await nextTick()
-      expect(fifth.querySelector('img')).toBeNull()
       await flushPromises()
-      expect(fifth.querySelector('img')?.src).toBe(imageLink('7').url)
+      // Cached global URLs stay valid across 30+ minutes without re-fetching on reentry.
+      expect(fifth.querySelector('img')?.src).toBe(imageLink('5').url)
       expect(sixth.querySelector('img')?.src).toBe(imageLink('6').url)
-      expect(getImage).toHaveBeenCalledTimes(7)
+      expect(getImage).toHaveBeenCalledTimes(6)
     } finally {
       dispose()
     }

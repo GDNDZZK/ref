@@ -943,15 +943,21 @@ pub(super) mod tests {
                 .is_err()
         );
 
-        // completed() silently reaps timed-out 50 and returns 51.
+        // completed() silently reaps timed-out 50 without a second reply, then returns 51.
+        release_slow.send(()).unwrap();
+        assert!(left_slow.await.unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while b.converting.contains_key(&50) {
+            assert!(Instant::now() < deadline, "timed-out 50 was not reaped");
+            let waited = tokio::time::timeout(Duration::from_millis(10), b.completed()).await;
+            assert!(waited.is_err(), "timed-out 50 emitted a second reply");
+        }
         forward(&mut b, request(51, "fast:0:0"));
         let fast_wire = UpMessage::binary(serde_json::to_vec(&answer(51)).unwrap());
         assert!(matches!(
             b.begin_response(fast_wire),
             Ok(Dispatch::Done(None))
         ));
-        release_slow.send(()).unwrap();
-        assert!(left_slow.await.unwrap());
         let next = read(b.completed().await.unwrap());
         assert_eq!(next["id"], 51);
         assert_eq!(next["ok"], true);

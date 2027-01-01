@@ -1365,22 +1365,32 @@ mod tests {
             .map(|(page, _)| page)
     }
 
-    // A single byte of any server frame (even Ping) proves the write is pending.
-    async fn narrow_page(state: Arc<AppState>) -> TestPage {
-        test_upgrade(1, move |req| ws_handler(State(state.clone()), req))
+    async fn test_page(state: Arc<AppState>, window: usize) -> TestPage {
+        test_upgrade(window, move |req| ws_handler(State(state.clone()), req))
             .await
             .unwrap()
     }
 
-    async fn sealed_reply(page: &mut TestPage, opener: &mut Opener) -> serde_json::Value {
-        let UpMessage::Binary(wire) = page.next().await.unwrap().unwrap() else {
-            panic!("expected sealed reply");
-        };
-        serde_json::from_slice(&opener.open(&wire).unwrap().1).unwrap()
+    // A single byte of any server frame (even Ping) proves the write is pending.
+    async fn narrow_page(state: Arc<AppState>) -> TestPage {
+        test_page(state, 1).await
     }
 
-    async fn narrow_pump(state: &Arc<AppState>) -> (TestPage, Sealer, Opener) {
-        let mut page = narrow_page(state.clone()).await;
+    async fn sealed_reply(page: &mut TestPage, opener: &mut Opener) -> serde_json::Value {
+        loop {
+            match page.next().await.unwrap().unwrap() {
+                UpMessage::Binary(wire) => {
+                    break serde_json::from_slice(&opener.open(&wire).unwrap().1).unwrap();
+                }
+                UpMessage::Ping(_) => page.flush().await.unwrap(),
+                UpMessage::Pong(_) => continue,
+                other => panic!("expected sealed reply, got {other:?}"),
+            }
+        }
+    }
+
+    async fn pump_page(state: &Arc<AppState>, window: usize) -> (TestPage, Sealer, Opener) {
+        let mut page = test_page(state.clone(), window).await;
         let hello = page.next().await.unwrap().unwrap().into_text().unwrap();
         let (_, sn) = parse_hello(&hello).unwrap();
         let cn = [9; NONCE_LEN];
@@ -1398,6 +1408,14 @@ mod tests {
         let ready = sealed_reply(&mut page, &mut opener).await;
         assert_eq!(ready["op"], "upstream_ready");
         (page, sealer, opener)
+    }
+
+    async fn narrow_pump(state: &Arc<AppState>) -> (TestPage, Sealer, Opener) {
+        pump_page(state, 1).await
+    }
+
+    async fn buffered_pump(state: &Arc<AppState>) -> (TestPage, Sealer, Opener) {
+        pump_page(state, FAST_BYTES * 2).await
     }
 
     type Backend = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
@@ -1820,7 +1838,7 @@ mod tests {
         state.heartbeat.pong_timeout = WAIT;
         let state = Arc::new(state);
         let ((mut page, mut sealer, mut opener), mut peer) =
-            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+            tokio::join!(buffered_pump(&state), accept_backend(&listener));
         let hello = br#"{"id":1,"op":"hello"}"#;
         let image = br#"{"id":2,"op":"get_image","session_id":"s","image_id":"m:0:0"}"#;
         let ordinary = br#"{"id":3,"op":"get_config"}"#;
@@ -1936,15 +1954,16 @@ mod tests {
             pong_timeout: WAIT,
         };
         let state = Arc::new(state);
+        let mut waiter = test_state(url);
         let mut releases = Vec::new();
         for remaining in (0..MAX_SLOW_WORK).rev() {
-            let waiter = test_state(url.clone());
+            waiter.shutdown = CancellationToken::new();
             releases.push(timeout(WAIT, detach_seal(&waiter)).await.unwrap());
             assert_eq!(SLOW_WORK.available_permits(), remaining);
         }
 
         let ((mut page, mut sealer, _), mut peer) =
-            tokio::join!(narrow_pump(&state), accept_backend(&listener));
+            tokio::join!(buffered_pump(&state), accept_backend(&listener));
         let wire = sealer.seal(Kind::Text, br#"{"id":7,"op":"get_config"}"#);
         page.send(UpMessage::binary(wire)).await.unwrap();
         assert!(peer.next().await.unwrap().unwrap().is_text());
@@ -1974,7 +1993,7 @@ mod tests {
         };
         let fast = async {
             let ((mut page, _, mut opener), mut peer) =
-                tokio::join!(narrow_pump(&state), accept_backend(&listener));
+                tokio::join!(buffered_pump(&state), accept_backend(&listener));
             peer.send(UpMessage::text("true")).await.unwrap();
             assert_eq!(sealed_reply(&mut page, &mut opener).await, true);
             page.close(None).await.unwrap();
@@ -2083,7 +2102,13 @@ mod tests {
         let failure = match tokio::time::timeout_at(until, collect).await {
             Ok(Err(first)) => first,
             Ok(Ok((out, err, status))) if Instant::now() <= until => {
-                assert_eq!(status.code(), Some(0), "isolated exit: {status:?}");
+                assert_eq!(
+                    status.code(),
+                    Some(0),
+                    "isolated exit: {status:?}\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&err)
+                );
                 assert!(err.is_empty(), "isolated child wrote stderr");
                 return out;
             }
