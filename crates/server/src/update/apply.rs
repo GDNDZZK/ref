@@ -790,7 +790,7 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     #[cfg(not(windows))]
     if let Err(err) = swap_result {
         let err_msg = format!("{err:#}");
-        let _ = write_result(
+        if let Err(e) = write_result(
             &plan.state_dir,
             &UpdateResultFile {
                 created_at_ms: ref_proto::now_ms(),
@@ -798,7 +798,12 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
                 to_version: plan.to_version.clone(),
                 error: err_msg.clone(),
             },
-        );
+        ) {
+            eprintln!(
+                "ref-server --apply-update: {err_msg}; cannot write {}: {e:#}",
+                crate::update::resume::result_path(&plan.state_dir).display()
+            );
+        }
         cleanup_plan_dirs(&plan, plan_path);
         relaunch_processes(&plan, true);
         cleanup_self_binary();
@@ -806,7 +811,7 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
     }
 
     #[cfg(windows)]
-    finish_portable_swap(&plan, cleanup_plan_dirs(&plan, plan_path))?;
+    finish_portable_swap(cleanup_plan_dirs(&plan, plan_path));
     #[cfg(not(windows))]
     cleanup_plan_dirs(&plan, plan_path);
     relaunch_after_swap(&plan);
@@ -816,7 +821,8 @@ pub fn run_apply_update(plan_path: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn report_portable_failure(plan: &UpdatePlan, message: String) -> Result<()> {
-    write_result(
+    let path = crate::update::resume::result_path(&plan.state_dir);
+    if let Err(e) = write_result(
         &plan.state_dir,
         &UpdateResultFile {
             created_at_ms: ref_proto::now_ms(),
@@ -824,22 +830,26 @@ fn report_portable_failure(plan: &UpdatePlan, message: String) -> Result<()> {
             to_version: plan.to_version.clone(),
             error: message.clone(),
         },
-    )
-    .with_context(|| format!("{message}; cannot publish failure"))?;
+    ) {
+        eprintln!(
+            "ref-server --apply-update: {message}; cannot write {}: {e:#}",
+            path.display()
+        );
+        return Err(e.context(format!(
+            "{message}; cannot publish failure to {}",
+            path.display()
+        )));
+    }
     bail!("{message}")
 }
 
 #[cfg(windows)]
-fn finish_portable_swap(plan: &UpdatePlan, cleanup: Result<()>) -> Result<()> {
+fn finish_portable_swap(cleanup: Result<()>) {
     if let Err(err) = cleanup {
-        return report_portable_failure(
-            plan,
-            format!(
-                "Swap succeeded but cleanup failed; preserve remaining artifacts and inspect before restart: {err:#}"
-            ),
+        eprintln!(
+            "ref-server --apply-update: warning: swap succeeded but cleanup failed: {err:#}"
         );
     }
-    Ok(())
 }
 
 fn wait_for_processes_to_exit(plan: &UpdatePlan) -> Result<()> {
@@ -976,27 +986,30 @@ fn swap_staged_files(plan: &UpdatePlan) -> Result<()> {
 
     if let Err(err) = step {
         // Rollback installed entries first, then restore backed-up entries.
+        // Attempt every entry and collect all rollback errors without aborting early.
+        let mut rollback_errors = Vec::new();
         for name in installed.iter().rev() {
             let dst = plan.install_dir.join(name);
             let src = plan.staging_root.join(name);
-            #[cfg(windows)]
-            rename_with_retry(&dst, &src)
-                .with_context(|| format!("{err:#}; cannot revert {}", dst.display()))?;
-            #[cfg(not(windows))]
-            if rename_with_retry(&dst, &src).is_err() {
-                let _ = remove_path_any(&dst);
+            if let Err(e) = rename_with_retry(&dst, &src) {
+                #[cfg(not(windows))]
+                if remove_path_any(&dst).is_ok() {
+                    continue;
+                }
+                rollback_errors.push(format!("cannot revert {}: {e}", dst.display()));
             }
         }
         for name in backed_up.iter().rev() {
             let bak = plan.backup_dir.join(name);
             let dst = plan.install_dir.join(name);
-            #[cfg(windows)]
-            rename_with_retry(&bak, &dst)
-                .with_context(|| format!("{err:#}; cannot restore {}", bak.display()))?;
-            #[cfg(not(windows))]
-            let _ = rename_with_retry(&bak, &dst);
+            if let Err(e) = rename_with_retry(&bak, &dst) {
+                rollback_errors.push(format!("cannot restore {}: {e}", bak.display()));
+            }
         }
-        return Err(err);
+        if rollback_errors.is_empty() {
+            return Err(err);
+        }
+        return Err(err.context(format!("rollback errors: {}", rollback_errors.join("; "))));
     }
 
     Ok(())
@@ -1216,7 +1229,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn swapped_with_failed_cleanup_reports_before_manual_restart() {
+    fn swapped_with_failed_cleanup_warns_without_blocking_restart() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -1231,10 +1244,9 @@ mod tests {
             .open(&path)
             .unwrap();
         let cleanup = std::fs::remove_file(&path).map_err(anyhow::Error::from);
-        assert!(finish_portable_swap(&plan, cleanup).is_err());
-        let result = crate::update::resume::consume_result(&plan.state_dir).unwrap();
-        assert!(result.error.contains("Swap succeeded but cleanup failed"));
-        assert_eq!(result.to_version, plan.to_version);
+        assert!(cleanup.is_err());
+        finish_portable_swap(cleanup);
+        assert!(crate::update::resume::consume_result(&plan.state_dir).is_none());
         assert_eq!(std::fs::read(&plan.server_exe).unwrap(), b"new");
         assert_eq!(
             std::fs::read(plan.backup_dir.join("ref-server.exe")).unwrap(),
@@ -1242,12 +1254,19 @@ mod tests {
         );
         assert!(path.exists());
         drop(lock);
-        std::fs::write(plan.backup_dir.join(".ref-setup"), b"keep").unwrap();
-        let cleanup = cleanup_plan_dirs(&plan, &path);
-        assert!(finish_portable_swap(&plan, cleanup).is_err());
-        assert!(crate::update::resume::consume_result(&plan.state_dir).is_some());
-        assert!(path.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn portable_plan_allows_git_ancestor_but_rejects_git_entry() {
+        let root = temp_dir("git-ancestor").join("Git").join("tools");
+        std::fs::create_dir_all(&root).unwrap();
+        let plan = portable_fixture(&root);
+        validate_portable_plan(&plan).unwrap();
+        std::fs::create_dir(plan.staging_root.join("git")).unwrap();
+        assert!(validate_portable_plan(&plan).is_err());
+        std::fs::remove_dir_all(root.parent().unwrap().parent().unwrap()).unwrap();
     }
 
     #[cfg(windows)]

@@ -20,13 +20,6 @@ fn plain(path: &Path, directory: bool, optional: bool) -> Result<()> {
         "unsafe legacy update path {}",
         path.display()
     );
-    let real = dunce::canonicalize(path)?;
-    ensure!(
-        real.as_os_str()
-            .eq_ignore_ascii_case(dunce::simplified(path).as_os_str()),
-        "aliased legacy update path {}",
-        path.display()
-    );
     Ok(())
 }
 
@@ -53,12 +46,7 @@ pub(crate) fn portable_root(app: &Path) -> Result<()> {
         app.is_absolute() && app.parent().is_some(),
         "invalid install root"
     );
-    for parent in app.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if let Some(name) = parent.file_name() {
-            safe_name(name)?;
-        }
-        plain(parent, true, false)?;
-    }
+    plain(app, true, false)?;
     ensure!(
         matches!(classify(app, windows_target()), Scope::Portable),
         "not a portable installation; check .ref-setup before updating"
@@ -190,12 +178,9 @@ pub(super) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     // No REPLACE_EXISTING or COPY_ALLOWED, including during rollback.
+    // Return Ok immediately once the OS move succeeds so callers record it right away.
     if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } == 0 {
         return Err(Error::last_os_error());
-    }
-    check_portable_tree(to).map_err(Error::other)?;
-    if check_portable_slot(from).map_err(Error::other)? {
-        return Err(Error::other("portable source reappeared during rename"));
     }
     Ok(())
 }

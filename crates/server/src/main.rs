@@ -269,10 +269,7 @@ async fn serve(
         eprintln!("ref-server: cannot open log file {}: {e}", log.display());
     }
     #[cfg(windows)]
-    {
-        ref_server::update::cleanup_stale_artifacts(expected)?;
-        ref_server::update::install::ensure_server_ready(expected)?;
-    }
+    ref_server::update::cleanup_stale_artifacts(expected)?;
     let allow = allowed_hosts(&cli);
     let bind = bind_address(&cli, &allow);
     let port = pick_or_given_port(&cli, &bind)?;
@@ -301,7 +298,13 @@ async fn serve(
     opts.server_args = std::env::args().skip(1).collect();
     opts.server_cwd = std::env::current_dir().ok();
     opts.is_mock = false;
-    opts.state_dir = ref_proto::state_dir().ok();
+    opts.state_dir = match ref_proto::state_dir() {
+        Ok(dir) => Some(dir),
+        Err(e) => {
+            tracing::warn!("cannot resolve state directory: {e}");
+            None
+        }
+    };
     #[cfg(not(windows))]
     ref_server::update::cleanup_stale_artifacts();
     let running = ref_server::start(opts, &bind, port, auth).await?;
