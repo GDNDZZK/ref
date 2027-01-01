@@ -32,6 +32,7 @@ pub(super) struct ManagedStage {
     sha: Digest,
     updater: PathBuf,
     work: Option<txn::Workspace>,
+    published: bool,
     armed: bool,
 }
 
@@ -45,6 +46,7 @@ impl ManagedStage {
             sha: spec.archive_sha256,
             updater: PathBuf::new(),
             work: Some(work),
+            published: false,
             armed: true,
         })
     }
@@ -53,16 +55,25 @@ impl ManagedStage {
         if !std::mem::take(&mut self.armed) {
             return Ok(());
         }
-        let result = match self.work.take() {
-            Some(work) if !work.cached => txn::discard(&self.root, work),
-            other => {
-                drop(other);
-                txn::abort(&self.root, self.tx)
+        if let Some(work) = self.work.take() {
+            if let Err(e) = txn::discard(&self.root, work) {
+                tracing::warn!(
+                    tx = %self.tx,
+                    error = %e,
+                    "cannot discard unpublished update workspace; leaving scratch"
+                );
             }
-        };
-        result.map(drop).with_context(|| format!(
-            "cannot settle update {}; preserve .ref-setup and run verified ref-maint.exe recover", self.tx
-        ))
+            return Ok(());
+        }
+        if !self.published {
+            return Ok(());
+        }
+        txn::abort(&self.root, self.tx).map(drop).with_context(|| {
+            format!(
+                "cannot settle update {}; preserve .ref-setup and run verified ref-maint.exe recover",
+                self.tx
+            )
+        })
     }
 
     fn fail<T>(&mut self, error: anyhow::Error) -> Result<T> {
@@ -75,15 +86,19 @@ impl ManagedStage {
     fn finish(mut self, cache_only: bool) -> Result<Option<Self>> {
         let work = self.work.take().context("missing update workspace")?;
         if cache_only {
-            if let Err(e) = txn::cache(&self.root, work) {
-                return self.fail(e.into());
-            }
             self.armed = false;
+            txn::cache(&self.root, work)?;
             return Ok(None);
         }
         self.updater = match txn::prepare(&self.root, work) {
-            Ok(path) => path,
-            Err(e) => return self.fail(e.into()),
+            Ok(path) => {
+                self.published = true;
+                path
+            }
+            Err(e) => {
+                self.armed = false;
+                return Err(e.into());
+            }
         };
         if let Err(e) = txn::validate(&self.root, self.tx, self.generation, self.sha) {
             return self.fail(e.into());
@@ -786,6 +801,7 @@ mod tests {
         assert!(ref_win_install::lock(&owner, false).is_err_and(|e| e.writer_busy()));
         release.send(()).unwrap();
         settled.await?;
+        let initial_last = txn::last(&owner)?.unwrap();
         for cache_only in [true, false] {
             for count in [0, bytes.len() / 2, bytes.len()] {
                 let mut stage = begin()?;
@@ -813,9 +829,15 @@ mod tests {
                 drop(pending);
                 assert!(!stage.armed && stage.work.is_none());
                 drop(stage);
-                let last = txn::last(&owner)?.unwrap();
-                assert_eq!(last.tx_id, tx);
-                assert_eq!(last.decision, Decision::Cancelled);
+                assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
+                assert!(
+                    !owner
+                        .app
+                        .join(".ref-setup")
+                        .join("work")
+                        .join(tx.to_string())
+                        .exists()
+                );
                 let expected = if cache_only {
                     UpdatePhase::Idle
                 } else {
@@ -835,10 +857,20 @@ mod tests {
         rx.await?;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
 
         let stage = begin()?;
         let queued = move || stage.finish(false);
         drop(queued);
+        assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
+
+        for cache_only in [true, false] {
+            let mut bad = begin()?;
+            bad.work.as_mut().unwrap().archive.write_all(b"corrupt")?;
+            assert!(bad.finish(cache_only).is_err());
+            assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
+        }
+
         let mut stage = begin()?;
         stage.work.as_mut().unwrap().archive.write_all(&bytes)?;
         phase(&hub, UpdatePhase::Verifying);
@@ -859,11 +891,26 @@ mod tests {
         assert_eq!(lock(&hub.update.state).phase, UpdatePhase::Error);
         release.send(()).unwrap();
         settled.await?;
+        assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
+
         let mut cached = begin()?;
         assert!(cached.work.as_ref().unwrap().cached);
         assert!(cached.fail::<()>(anyhow!("explicit failure")).is_err());
         assert!(!cached.armed);
         drop(cached);
+        assert_eq!(txn::last(&owner)?.unwrap(), initial_last);
+
+        let prepared = begin()?;
+        assert!(prepared.work.as_ref().unwrap().cached);
+        let mut prepared = prepared.finish(false)?.unwrap();
+        assert!(prepared.published);
+        let prepared_tx = prepared.tx;
+        assert!(prepared.fail::<()>(anyhow!("post-prepare failure")).is_err());
+        assert!(!prepared.armed);
+        drop(prepared);
+        let last = txn::last(&owner)?.unwrap();
+        assert_eq!(last.tx_id, prepared_tx);
+        assert_eq!(last.decision, Decision::Cancelled);
         let root = ref_win_install::lock(&owner, true)?;
         assert_eq!(txn::recover(&root)?.decision, Decision::Cancelled);
         assert!(txn::collect(&root)?.is_empty());
