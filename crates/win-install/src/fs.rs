@@ -498,6 +498,38 @@ pub(crate) fn open(path: &Path, mode: Mode) -> R<Option<Node>> {
     }))
 }
 
+fn probe_control(control: &Path, extra_flags: u32) -> R<bool> {
+    let file = match open_handle(
+        control,
+        READ,
+        SHARE_ALL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | extra_flags,
+    ) {
+        Ok(file) => file,
+        Err(err)
+            if matches!(
+                err.raw_os_error().map(|c| c as u32),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let meta = info!(&file, FileStandardInfo, FILE_STANDARD_INFO);
+    if !meta.Directory {
+        // Re-check file read access without FILE_FLAG_BACKUP_SEMANTICS so elevated
+        // processes with SeBackupPrivilege do not bypass a deny-read ACE.
+        let handle = unsafe { ReOpenFile(file.as_raw_handle(), READ, SHARE_ALL, extra_flags) };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error().into());
+        }
+        drop(unsafe { File::from_raw_handle(handle) });
+    }
+    Ok(true)
+}
+
 /// Presence of `.ref-setup` selects managed mode; absence selects portable mode.
 pub(crate) fn marker(app: &Path) -> R<bool> {
     if !app.is_absolute() {
@@ -507,25 +539,7 @@ pub(crate) fn marker(app: &Path) -> R<bool> {
     if !meta.is_dir() {
         return Err(conflict("marker ancestor"));
     }
-    let control = app.join(CONTROL);
-    match open_handle(
-        &control,
-        READ,
-        SHARE_ALL,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-    ) {
-        Ok(_) => Ok(true),
-        Err(err)
-            if matches!(
-                err.raw_os_error().map(|c| c as u32),
-                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(err.into()),
-    }
+    probe_control(&app.join(CONTROL), 0)
 }
 
 pub(crate) fn create(parent: &Node, name: &str, dir: bool) -> R<Node> {
@@ -808,25 +822,7 @@ fn check_portable_limit(count: usize, rel: &Path, full: &Path) -> R<()> {
 }
 
 fn has_control_child(dir: &Path) -> R<bool> {
-    let control = dir.join(CONTROL);
-    match open_handle(
-        &control,
-        READ,
-        SHARE_ALL,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-    ) {
-        Ok(_) => Ok(true),
-        Err(err)
-            if matches!(
-                err.raw_os_error().map(|c| c as u32),
-                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(err.into()),
-    }
+    probe_control(&dir.join(CONTROL), FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 /// Root first, then descendants in parent-first order. Missing target yields [].
