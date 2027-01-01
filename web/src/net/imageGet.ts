@@ -6,6 +6,7 @@ export interface ImageLink {
   mime: string
   size: number
   expiresAt: number // performance.now() deadline, including a margin for starting the GET
+  revoke?: () => void
 }
 
 const HEX = /^[0-9a-f]{64}$/
@@ -101,4 +102,32 @@ export async function acceptLink(
   await bind(info, scope, code, retry)
   if (performance.now() >= expiresAt) throw unavailable()
   return { url: base(scope) + object, mime, size, expiresAt }
+}
+
+export function acceptDirectImage(value: unknown): ImageLink {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw unavailable()
+  const { mime, data } = value as Record<string, unknown>
+  if (typeof mime !== 'string' || !MIMES.has(mime)) {
+    throw new RefError('Invalid image', 'preview_invalid_image')
+  }
+  if (typeof data !== 'string' || data.length === 0) throw unavailable()
+  let binary: string
+  try {
+    binary = atob(data)
+  } catch {
+    throw unavailable()
+  }
+  const size = binary.length
+  if (size === 0) throw unavailable()
+  if (size > MAX_BYTES) throw new RefError('Image too large', 'preview_limit')
+  const bytes = new Uint8Array(size)
+  for (let i = 0; i < size; i++) bytes[i] = binary.charCodeAt(i)
+  const url = URL.createObjectURL(new Blob([bytes], { type: mime }))
+  return {
+    url,
+    mime,
+    size,
+    expiresAt: Number.POSITIVE_INFINITY,
+    revoke: () => URL.revokeObjectURL(url),
+  }
 }

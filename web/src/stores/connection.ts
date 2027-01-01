@@ -155,7 +155,7 @@ export const useConnectionStore = defineStore('connection', () => {
       giveUp: giveUpWithoutKey,
     })
     connection = created
-    api = new RefApi(created)
+    api = new RefApi(created, { direct: target.direct })
 
     created.onState((next, why) => {
       if (created !== connection) return

@@ -545,6 +545,51 @@ describe('connection store through ref-web', () => {
     expect(connection.bridgeIssue).toBeUndefined()
   })
 
+  it('decodes raw get_image replies over direct development connections', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+    const connection = useConnectionStore()
+    connection.start('ws://direct-image/ws', '/work', { direct: true })
+    await until(() => FakeRefWeb.opened.at(-1)?.hello !== undefined)
+    const socket = FakeRefWeb.opened.at(-1)!
+    socket.onmessage?.({
+      data: JSON.stringify({
+        kind: 'response',
+        id: socket.hello!.id,
+        ok: true,
+        result: { server_version: '0.2.1', protocol: PROTOCOL_VERSION, cwd: CWD },
+      }),
+    })
+    await until(() => connection.state === 'open')
+
+    const sent: Record<string, unknown>[] = []
+    vi.spyOn(socket, 'send').mockImplementation((data) => {
+      const frame = JSON.parse(String(data)) as Record<string, unknown>
+      sent.push(frame)
+      if (frame.op === 'get_image') {
+        socket.onmessage?.({
+          data: JSON.stringify({
+            kind: 'response',
+            id: frame.id,
+            ok: true,
+            result: { image: { mime: 'image/png', data: 'iVBORw0KGgo=' } },
+          }),
+        })
+      }
+    })
+
+    const link = await connection.getApi().getImage('ses_1', 'u:1:0')
+    expect(sent).toEqual([
+      expect.objectContaining({ op: 'get_image', session_id: 'ses_1', image_id: 'u:1:0' }),
+    ])
+    expect(sent[0]).not.toHaveProperty('web_retry')
+    expect(link.url.startsWith('blob:')).toBe(true)
+    expect(link.mime).toBe('image/png')
+    expect(link.size).toBe(8)
+    link.revoke?.()
+    expect(revoke).toHaveBeenCalledWith(link.url)
+    revoke.mockRestore()
+  })
+
   it('signs in from the stored root alone', async () => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ salt: fixture.salt, root: fixture.root }))
     const connection = useConnectionStore()

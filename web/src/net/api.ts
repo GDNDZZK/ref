@@ -26,7 +26,7 @@ import type {
 } from '../proto/generated'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import { RefError, type RefConnection } from './connection.ts'
-import { acceptLink, type ImageLink } from './imageGet.ts'
+import { acceptDirectImage, acceptLink, type ImageLink } from './imageGet.ts'
 
 export type ShellCompletionItem = { value: string; description?: string }
 export interface MessagesPage {
@@ -55,9 +55,11 @@ export interface RestoreAnswer {
 }
 export class RefApi {
   private readonly connection: RefConnection
+  private readonly direct: boolean
 
-  constructor(connection: RefConnection) {
+  constructor(connection: RefConnection, options: { direct?: boolean } = {}) {
     this.connection = connection
+    this.direct = options.direct === true
   }
 
   async getConfig(cwd?: string): Promise<ServerConfigInfo> {
@@ -418,10 +420,10 @@ export class RefApi {
       limit: limit ?? null,
     })
   }
-  // Only ref-web can replace the upstream image bytes with a same-origin lease.
+  // ref-web replaces upstream image bytes with a same-origin lease; dev direct mode decodes locally.
   async getImage(sessionId: string, imageId: string, retry = false): Promise<ImageLink> {
     const info = this.connection.transportInfo
-    if (info?.image_get_v1 !== true) {
+    if (!this.direct && info?.image_get_v1 !== true) {
       throw new RefError('Image bridge required', 'image_bridge_required')
     }
     const checkTransport = () => {
@@ -434,13 +436,15 @@ export class RefApi {
       session_id: sessionId,
       image_id: imageId,
     }
-    if (retry) request.web_retry = true
+    if (retry && !this.direct) request.web_retry = true
     checkTransport()
     const result = await this.callWhole<{ image?: unknown }>(request).catch((error: unknown) => {
       if (error instanceof RefError && error.code) throw error
       throw new RefError('Image unavailable', 'preview_unavailable')
     })
     checkTransport()
+    if (this.direct) return acceptDirectImage(result?.image)
+    if (!info) throw new RefError('Image bridge required', 'image_bridge_required')
     const received = performance.now()
     const link = await acceptLink(info, result?.image, received, retry)
     checkTransport()

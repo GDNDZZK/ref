@@ -3,7 +3,7 @@ import { ImagePreviews } from '../model/imagePreviews.ts'
 import { RefApi } from './api.ts'
 import { RefError } from './connection.ts'
 import type { RefConnection } from './connection.ts'
-import { acceptLink } from './imageGet.ts'
+import { acceptDirectImage, acceptLink } from './imageGet.ts'
 import type { ServerInfo } from './transport.ts'
 
 const image = {
@@ -191,5 +191,38 @@ describe('image GET', () => {
     })
     await expect(api.getImage('s', 'a', true)).rejects.toMatchObject({ code: 'preview_unavailable' })
     expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('decodes raw get_image replies into revocable blob URLs in direct dev mode', async () => {
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+    const { fetch, connection } = setup()
+    connection.transportInfo = undefined
+    connection.request.mockResolvedValue({ image: { mime: 'image/png', data: 'iVBORw0KGgo=' } })
+    const directApi = new RefApi(connection as unknown as RefConnection, { direct: true })
+
+    const link = await directApi.getImage('s', 'a', true)
+    expect(connection.request).toHaveBeenLastCalledWith({ op: 'get_image', session_id: 's', image_id: 'a' })
+    expect(fetch).not.toHaveBeenCalled()
+    expect(link.url.startsWith('blob:')).toBe(true)
+    expect(link.mime).toBe('image/png')
+    expect(link.size).toBe(8)
+    expect(link.expiresAt).toBe(Number.POSITIVE_INFINITY)
+    link.revoke?.()
+    expect(revoke).toHaveBeenCalledWith(link.url)
+
+    const cache = new ImagePreviews('stored')
+    const cachedUrl = await cache.load(directApi, 's', 'a', false)
+    expect(cachedUrl.startsWith('blob:')).toBe(true)
+    cache.drop('a')
+    expect(revoke).toHaveBeenCalledWith(cachedUrl)
+
+    const secondUrl = await cache.load(directApi, 's', 'b', false)
+    cache.clear()
+    expect(revoke).toHaveBeenCalledWith(secondUrl)
+
+    expect(() => acceptDirectImage({ mime: 'image/svg+xml', data: 'AAAA' })).toThrow('Invalid image')
+    for (const bad of [null, [], { mime: 'image/png', data: '' }, { mime: 'image/png', data: '!!!' }]) {
+      expect(() => acceptDirectImage(bad)).toThrow('Image unavailable')
+    }
   })
 })

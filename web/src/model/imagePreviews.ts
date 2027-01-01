@@ -133,8 +133,11 @@ export class ImagePreviews {
   }
 
   private removeLink(id: string): void {
-    this.bytes -= this.links.get(id)?.size ?? 0
+    const link = this.links.get(id)
+    if (!link) return
+    this.bytes -= link.size
     this.links.delete(id)
+    link.revoke?.()
   }
 
   private store(id: string, link: ImageLink): void {
@@ -148,6 +151,7 @@ export class ImagePreviews {
     if (this.bytes + link.size > this.capacity) {
       throw new RefError('Preview cache full', 'preview_limit')
     }
+    if (this.links.has(id)) this.removeLink(id)
     this.bytes += link.size
     this.links.set(id, link)
   }
@@ -164,6 +168,7 @@ export class ImagePreviews {
     for (const job of this.pending.values()) job.controller.abort()
     this.pending.clear()
     this.active.clear()
+    for (const link of this.links.values()) link.revoke?.()
     this.links.clear()
     this.failures.clear()
     this.bytes = 0
@@ -220,8 +225,16 @@ export class ImagePreviews {
     const promise = queue
       .run(load, signal)
       .then((link) => {
-        signal.throwIfAborted()
-        this.store(id, link)
+        if (signal.aborted) {
+          link.revoke?.()
+          signal.throwIfAborted()
+        }
+        try {
+          this.store(id, link)
+        } catch (error) {
+          link.revoke?.()
+          throw error
+        }
         this.pending.delete(id)
         return link
       })
