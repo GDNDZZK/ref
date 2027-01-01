@@ -27,8 +27,6 @@ use crate::util::lock;
 pub use apply::{cleanup_stale_artifacts, run_apply_update};
 #[cfg(windows)]
 pub use managed::run_managed;
-#[cfg(windows)]
-pub(crate) use managed::{check_private, user_dacl};
 pub use resume::restore_after_update;
 
 #[cfg(all(test, windows, ref_setup_fixture))]
