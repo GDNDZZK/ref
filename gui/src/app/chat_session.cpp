@@ -12,6 +12,7 @@
 #include <QUuid>
 #include <QVariantMap>
 
+#include <atomic>
 #include <optional>
 #include <utility>
 
@@ -24,11 +25,13 @@ namespace
 const QString NoPendingQuestion = u"No pending question with that id."_s;
 // What the backend says to an answer for a permission request that is no longer pending.
 const QString NoPendingPermission = u"No pending permission request with that id."_s;
+std::atomic_int NextImageGeneration{1};
 } // namespace
 
 ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfig& config, QString sessionId, QObject* parent, const refgui::workspace::SessionDirectory* directory)
 	: QObject(parent)
 	, m_sessionId(std::move(sessionId))
+	, m_imageGeneration(NextImageGeneration.fetch_add(1, std::memory_order_relaxed))
 	, m_controller(backend)
 	, m_composer(config, m_controller, refgui::composer::sharedPromptHistory(), nullptr, directory)
 	, m_directory(directory)
@@ -79,7 +82,13 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	connect(&m_controller, &refgui::session::SessionController::trimmedHead, this, &ChatSession::trimmedHead);
 	connect(&m_controller, &refgui::session::SessionController::aboutToPrependPage, this, &ChatSession::aboutToPrependPage);
 	connect(&m_controller, &refgui::session::SessionController::prependedPage, this, &ChatSession::prependedPage);
-	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, &ChatSession::messagesEvicted);
+	connect(&m_controller, &refgui::session::SessionController::messagesEvicted, this, [this](const QStringList& messageIds) {
+		for(const QString& messageId : messageIds)
+		{
+			m_messageImageEpochs[messageId] += 1;
+		}
+		emit messagesEvicted(messageIds);
+	});
 	connect(&m_controller, &refgui::session::SessionController::previewPartsEvicted, this, &ChatSession::previewPartsEvicted);
 	connect(&m_controller, &refgui::session::SessionController::jumpScrollRequested, this, [this](int seq) {
 		if(m_activeTargetJumpSerial.has_value())
@@ -105,6 +114,15 @@ ChatSession::ChatSession(Backend& backend, const refgui::workspace::BackendConfi
 	        [this](const QString& callId, const QList<QStringList>& answers) { sendQuestionReply(callId, answers); });
 	connect(&m_question, &refgui::session::QuestionPrompt::dismissRequested, this,
 	        [this](const QString& callId) { sendQuestionReply(callId, std::nullopt); });
+}
+
+int ChatSession::messageImageEpoch(const QString& imageId) const
+{
+	if(imageId.isEmpty())
+	{
+		return 0;
+	}
+	return m_messageImageEpochs.value(imageId.section(u':', 0, -3), 0);
 }
 
 QCoro::Task<refgui::client::Result<void>> ChatSession::attach(bool foreground,

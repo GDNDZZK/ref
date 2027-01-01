@@ -53,6 +53,7 @@ class Workspace : public QObject
 	Q_PROPERTY(QString effectiveCwd READ effectiveCwd NOTIFY effectiveCwdChanged)
 	Q_PROPERTY(QStringList visibleSessionIds READ visibleSessionIds NOTIFY visibleSessionIdsChanged)
 	Q_PROPERTY(bool windowActive READ isWindowActive WRITE setWindowActive NOTIFY windowActiveChanged)
+	Q_PROPERTY(int imageCacheGeneration READ imageCacheGeneration NOTIFY imageCacheGenerationChanged)
 	// What the backend offers and the session lists.
 	Q_PROPERTY(refgui::workspace::Settings* settings READ settings CONSTANT)
 	Q_PROPERTY(double startupUiScale READ startupUiScale CONSTANT)
@@ -154,6 +155,8 @@ public:
 	// The window is in the foreground. Set by the window; the notification logic needs it with the above.
 	bool isWindowActive() const { return m_windowActive; }
 	void setWindowActive(bool active);
+	int imageCacheGeneration() const { return m_imageCacheGeneration; }
+	Q_INVOKABLE int snapshotImageCacheGeneration() const { return m_imageCacheGeneration; }
 
 	refgui::workspace::Settings* settings() { return &m_settings; }
 	double startupUiScale() const { return m_startupUiScale; }
@@ -327,6 +330,7 @@ signals:
 	void sessionPreviewPartsEvicted(const QString& sessionId, const QStringList& parts);
 	void clearPreviewsRequested(const QString& sessionId);
 	void clearImageCacheRequested();
+	void imageCacheGenerationChanged();
 	void zoomedChanged();
 	void floatingModeChanged();
 	void dialogChanged();
@@ -570,4 +574,5 @@ private:
 	int m_releaseDetailGen = 0;
 	std::optional<UpdateViewSnapshot> m_pendingUpdateViewRestore;
 	bool m_readOnly = false;
+	int m_imageCacheGeneration = 1;
 };

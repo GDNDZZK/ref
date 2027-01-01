@@ -61,6 +61,7 @@
 #include <QTextLayout>
 #include <QWheelEvent>
 #include <QtTest>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <algorithm>
@@ -1366,6 +1367,7 @@ private slots:
 	void attachmentEvictionInvalidatesOldFlight_data();
 	void attachmentEvictionInvalidatesOldFlight();
 	void missingAttachmentKeepsOtherImages();
+	void thumbnailCachesAcrossSessionSwitchAndInvalidatesOnCacheClear();
 	void lightboxNavigatesZoomsAndResets();
 	void markdownPreviewOpensLightbox();
 	void markdownPreviewQueue();
@@ -16061,6 +16063,107 @@ void TestMainWindow::restoreCardListsTheOfferUnderRunningAndEndsWhenIgnored()
 	QTRY_COMPARE(card->height(), 0.0);
 	QTRY_VERIFY(qFuzzyCompare(runningList->y(), runningHeader->y() + runningHeader->height()));
 	QVERIFY2(warningSpy.isEmpty(), "The restore card emitted QML warnings");
+}
+
+void TestMainWindow::thumbnailCachesAcrossSessionSwitchAndInvalidatesOnCacheClear()
+{
+	class CountingChatImageProvider : public ChatImageProvider
+	{
+	public:
+		using ChatImageProvider::ChatImageProvider;
+		std::atomic_int providerRequests{0};
+		QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override
+		{
+			providerRequests.fetch_add(1, std::memory_order_relaxed);
+			return ChatImageProvider::requestImageResponse(id, requestedSize);
+		}
+	};
+
+	MainFixture f;
+	f.stub.deferImages = true;
+	const QString a = u"ses_a"_s;
+	const QString b = u"ses_b"_s;
+	const QString mid = u"user:cached"_s;
+	const QString imgId = mid + u":1:0"_s;
+	const QJsonObject prompt{{u"type"_s, u"text"_s}, {u"text"_s, u"See [Image 1]"_s}};
+	const QJsonObject pic{{u"type"_s, u"image"_s}, {u"id"_s, imgId}, {u"mime"_s, u"image/png"_s},
+	                      {u"data"_s, QString()}, {u"size"_s, 1024}, {u"name"_s, u"photo.png"_s}};
+	f.stub.setMessages(a, {QJsonObject{{u"id"_s, mid}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+	                                  {u"parts"_s, QJsonArray{prompt, pic}}}});
+	f.stub.setMessages(b, {QJsonObject{{u"id"_s, u"other"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 2},
+	                                  {u"parts"_s, QJsonArray{QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Other session"_s}}}}}});
+	f.workspace->openSession(b);
+	QTRY_COMPARE(f.workspace->currentId(), b);
+	f.workspace->openSession(a);
+	QTRY_COMPARE(f.workspace->currentId(), a);
+
+	const QString pngBlue = solidPng(QSize(64, 48), Qt::blue);
+	const QString pngGreen = solidPng(QSize(64, 48), Qt::green);
+	QVERIFY(!pngBlue.isEmpty() && !pngGreen.isEmpty());
+
+	QQmlEngine engine;
+	QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	auto* provider = new CountingChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, provider);
+	wireImageEvictions(*f.workspace, *provider);
+	const auto unwire = qScopeGuard([&] { QObject::disconnect(f.workspace.get(), nullptr, provider->cacheHost(), nullptr); });
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window && QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	const auto thumb = [&](const QString& sid, const QString& id) {
+		return findItem(window->contentItem(), [&](QQuickItem* item) {
+			return item->isVisible() && item->property("failureText").isValid() && item->property("sessionId").toString() == sid
+			       && engine.toScriptValue(item->property("image")).property(u"id"_s).toString() == id;
+		});
+	};
+
+	const auto& calls = f.stub.imageRequests;
+	QTRY_COMPARE(calls.size(), 1);
+	QCOMPARE(provider->providerRequests.load(), 1);
+	f.stub.answerImage(calls.last(), pngBlue);
+	QTRY_VERIFY(thumb(a, imgId) && thumb(a, imgId)->property("ready").toBool());
+
+	// Switching A -> B -> A must reuse Qt's image cache with zero extra provider requests or RPCs.
+	f.workspace->openSession(b);
+	QTRY_COMPARE(f.workspace->currentId(), b);
+	QTRY_VERIFY(!thumb(a, imgId));
+	f.workspace->openSession(a);
+	QTRY_COMPARE(f.workspace->currentId(), a);
+	QTRY_VERIFY(thumb(a, imgId) && thumb(a, imgId)->property("ready").toBool());
+	QCOMPARE(provider->providerRequests.load(), 1);
+	QCOMPARE(calls.size(), 1);
+
+	// Explicit cache invalidation must bypass Qt's image cache and reload fresh from the backend.
+	emit f.workspace->clearImageCacheRequested();
+	QTRY_COMPARE(calls.size(), 2);
+	QCOMPARE(provider->providerRequests.load(), 2);
+	f.stub.answerImage(calls.last(), pngGreen);
+	QTRY_VERIFY(thumb(a, imgId) && thumb(a, imgId)->property("ready").toBool());
+
+	// Dropping and recreating the same session ID creates a new session imageGeneration and reloads fresh.
+	QSignalSpy dropped(f.workspace.get(), &Workspace::sessionDropped);
+	f.stub.setSession(a, sessionInfoJson(a, {.live = false}));
+	f.stub.broadcastSessions();
+	QTRY_COMPARE(dropped.size(), 1);
+	QVERIFY(!f.workspace->session(a));
+	f.stub.add(a, 3);
+	f.stub.broadcastSessions();
+	f.workspace->openSession(a);
+	QTRY_COMPARE(f.workspace->currentId(), a);
+	QTRY_COMPARE(calls.size(), 3);
+	QCOMPARE(provider->providerRequests.load(), 3);
+	f.stub.answerImage(calls.last(), pngGreen);
+	QTRY_VERIFY(thumb(a, imgId) && thumb(a, imgId)->property("ready").toBool());
+	QVERIFY2(warnings.isEmpty(), "Thumbnail cache test emitted QML warnings");
 }
 
 QTEST_MAIN(TestMainWindow)

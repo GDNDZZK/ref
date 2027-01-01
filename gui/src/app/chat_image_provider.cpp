@@ -84,6 +84,22 @@ bool matches(const QString& key, const QString& prefix, const QSet<QString>& ids
 	return ids.isEmpty() || ids.contains(key.section(u':', 0, previewsOnly ? -2 : -3).mid(prefix.size()));
 }
 
+QString stripRecognizedQuery(QString key)
+{
+	const qsizetype slash = key.indexOf(u'/');
+	const qsizetype query = key.lastIndexOf(u'?');
+	if(slash <= 0 || query <= slash)
+	{
+		return key;
+	}
+	const QUrlQuery params(key.mid(query + 1));
+	if(params.hasQueryItem(u"retry"_s) || !params.queryItemValue(u"view"_s).isEmpty() || params.hasQueryItem(u"refresh"_s))
+	{
+		key.truncate(query);
+	}
+	return key;
+}
+
 // One delivery channel per consumer, including before registration and after decoding.
 class Ticket : public QObject
 {
@@ -556,8 +572,9 @@ QQuickImageResponse* ChatImageProvider::requestImageResponse(const QString& id, 
 	const TicketPtr ticket(new Ticket(requestedSize), [](Ticket* entry) { entry->deleteLater(); });
 	auto* response = new Response(ticket);
 	QObject::connect(ticket.get(), &Ticket::fetched, response, &Response::onFetched, Qt::QueuedConnection);
-	QObject::connect(m_host, &Host::invalidating, response, [id, ticket](const QString& prefix, const QSet<QString>& ids, bool previewsOnly) {
-		if(matches(id, prefix, ids, previewsOnly))
+	const QString normalizedId = stripRecognizedQuery(id);
+	QObject::connect(m_host, &Host::invalidating, response, [normalizedId, ticket](const QString& prefix, const QSet<QString>& ids, bool previewsOnly) {
+		if(matches(normalizedId, prefix, ids, previewsOnly))
 		{
 			ticket->invalidated = true;
 		}

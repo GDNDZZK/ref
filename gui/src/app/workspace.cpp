@@ -82,6 +82,10 @@ Workspace::Workspace(refgui::cli::LaunchOptions options, QString settingsPath, Q
 	m_resolveBatchTimer.setSingleShot(true);
 	m_resolveBatchTimer.setInterval(0);
 	connect(&m_resolveBatchTimer, &QTimer::timeout, this, &Workspace::flushSessionResolution);
+	connect(this, &Workspace::clearImageCacheRequested, this, [this] {
+		++m_imageCacheGeneration;
+		QMetaObject::invokeMethod(this, &Workspace::imageCacheGenerationChanged, Qt::QueuedConnection);
+	});
 	connect(&m_connection, &refgui::workspace::Connection::stateChanged, this, [this] {
 		setReadOnly(m_connection.isReadOnly());
 		if(!m_connection.isConnected())

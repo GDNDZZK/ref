@@ -11,6 +11,7 @@
 #include "session/session_controller.h"
 
 #include <QCoroTask>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QQuickItem>
@@ -34,6 +35,7 @@ class ChatSession : public QObject
 	QML_ELEMENT
 	QML_UNCREATABLE("Created by Workspace.")
 	Q_PROPERTY(QString sessionId READ sessionId CONSTANT)
+	Q_PROPERTY(int imageGeneration READ imageGeneration CONSTANT)
 	Q_PROPERTY(QAbstractItemModel* blocks READ blocks CONSTANT)
 	Q_PROPERTY(bool busy READ isBusy NOTIFY busyChanged)
 	Q_PROPERTY(bool activelyWorking READ isActivelyWorking NOTIFY activelyWorkingChanged)
@@ -100,6 +102,8 @@ public:
 	            const refgui::workspace::SessionDirectory* directory = nullptr);
 
 	const QString& sessionId() const { return m_sessionId; }
+	int imageGeneration() const { return m_imageGeneration; }
+	Q_INVOKABLE int messageImageEpoch(const QString& imageId) const;
 	QString cwd() const { return m_controller.info().cwd; }
 	bool isAttached() const { return m_controller.isAttached(); }
 	bool isForeground() const { return m_controller.isForeground(); }
@@ -294,6 +298,8 @@ private:
 
 	const refgui::proto::SessionInfo& effectiveInfo() const;
 	QString m_sessionId;
+	int m_imageGeneration = 0;
+	QHash<QString, int> m_messageImageEpochs;
 	refgui::session::SessionController m_controller;
 	struct SelectedPreview
 	{

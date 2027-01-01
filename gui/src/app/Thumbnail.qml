@@ -32,19 +32,50 @@ Item {
 		// The standalone tool-card module has no workspace or ChatSession type.
 		readonly property var session: sessionId && imageId && typeof Workspace !== "undefined"
 			? Workspace.findSession(sessionId) : null
+		function currentCacheGeneration() {
+			return typeof Workspace !== "undefined" ? Workspace.snapshotImageCacheGeneration() : 0
+		}
+		function currentMessageGeneration() {
+			return session && imageId ? session.messageImageEpoch(imageId) : 0
+		}
 		property string errorCode: ""
-		onSessionIdChanged: errorCode = ""
-		onImageIdChanged: errorCode = ""
+		property int cacheGeneration: currentCacheGeneration()
+		readonly property int sessionGeneration: session ? session.imageGeneration : 0
+		property int messageGeneration: currentMessageGeneration()
+		property int retryGeneration: 0
+		readonly property string cacheTag: cacheGeneration + "-" + sessionGeneration + "-" + messageGeneration + "-" + retryGeneration
+		onSessionIdChanged: {
+			errorCode = ""
+			retryGeneration = 0
+			cacheGeneration = currentCacheGeneration()
+			messageGeneration = currentMessageGeneration()
+		}
+		onImageIdChanged: {
+			errorCode = ""
+			retryGeneration = 0
+			cacheGeneration = currentCacheGeneration()
+			messageGeneration = currentMessageGeneration()
+		}
+		onSessionChanged: {
+			cacheGeneration = currentCacheGeneration()
+			messageGeneration = currentMessageGeneration()
+		}
 		property Connections results: Connections {
 			target: result.session
 			function onAttachmentResult(imageId, code) {
-				if (imageId === result.imageId)
-					result.errorCode = code
+				if (imageId !== result.imageId)
+					return
+				const wasFailed = result.errorCode !== ""
+				result.errorCode = code
+				if (code === "" && wasFailed)
+					result.retryGeneration += 1
 			}
 			function onMessagesEvicted(ids) {
 				// Ordinary IDs end in :part:index; the message itself may contain colons.
-				if (ids.indexOf(result.imageId.split(":").slice(0, -2).join(":")) >= 0)
+				if (ids.indexOf(result.imageId.split(":").slice(0, -2).join(":")) >= 0) {
+					result.messageGeneration = result.currentMessageGeneration()
 					result.errorCode = "attachment_unavailable"
+				}
 			}
 		}
 		property Connections invalidation: Connections {
@@ -52,6 +83,12 @@ Item {
 			function onClearImageCacheRequested() {
 				if (result.loading || result.errorCode)
 					result.errorCode = "attachment_unavailable"
+			}
+			function onImageCacheGenerationChanged() {
+				if (typeof Workspace === "undefined")
+					return
+				if (!result.loading && !result.errorCode && Workspace.connectionState === "connected")
+					result.cacheGeneration = Workspace.imageCacheGeneration
 			}
 			function onSessionDropped(session) {
 				if (session === result.session)
@@ -106,8 +143,11 @@ Item {
 		asynchronous: true
 		fillMode: Image.PreserveAspectFit
 		sourceSize: Qt.size(thumbnail.scaledPx(thumbnail.maxWidth), thumbnail.scaledPx(thumbnail.maxHeight))
-		cache: false
-		source: attachment.imageId && !attachment.errorCode ? "image://chatimage/" + attachment.sessionId + "/" + attachment.imageId : ""
+		cache: true
+		source: attachment.imageId && !attachment.errorCode
+			? "image://chatimage/" + attachment.sessionId + "/" + attachment.imageId
+			  + "?refresh=" + attachment.cacheTag + "-" + (thumbnail.image.size ?? 0)
+			: ""
 	}
 
 	// Rounds the corners of the picture and draws its border over it.
