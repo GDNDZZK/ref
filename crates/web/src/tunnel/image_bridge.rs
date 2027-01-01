@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,10 +19,9 @@ use crate::image_get::{Generation, ImageStore, Link, ResourceVariant, Scope};
 
 const MAX_SESSIONS: usize = 4096;
 const MAX_QUEUE: usize = 8192;
-const TRACKING_BYTES: usize = 8 << 20;
-const MAX_PENDING: usize = 32;
-const MAX_CONVERSIONS: usize = 2;
-static GLOBAL_CONVERSIONS: Semaphore = Semaphore::const_new(4);
+const MAX_PENDING: usize = 64;
+const MAX_CONVERSIONS: usize = 4;
+static GLOBAL_CONVERSIONS: Semaphore = Semaphore::const_new(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const UNBOUND: &str = "preview_unbound";
 const BUSY: &str = "preview_busy";
@@ -45,16 +45,20 @@ pub(super) enum Direction {
     Browser(UpMessage),
 }
 
-// Use projections instead of materialising prompts, snapshots, tool payloads and deltas.
+// Borrow identifying fields from client frames instead of materialising prompts or payloads.
 // Serde still decodes escaped field names and rejects duplicate identifying fields.
 #[derive(Deserialize)]
-struct Client {
+struct Client<'a> {
     id: Option<u64>,
-    op: Option<String>,
+    #[serde(borrow)]
+    op: Option<Cow<'a, str>>,
     token: Option<IgnoredAny>,
-    session_id: Option<String>,
-    message_id: Option<String>,
-    image_id: Option<String>,
+    #[serde(borrow)]
+    session_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    message_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    image_id: Option<Cow<'a, str>>,
     web_retry: Option<bool>,
     enabled: Option<bool>,
 }
@@ -69,7 +73,25 @@ pub(super) enum Dispatch {
 
 pub(super) struct Inspected {
     message: UpMessage,
-    projection: Option<Projection>,
+    envelope: Option<Envelope>,
+}
+
+enum Envelope {
+    Response {
+        id: Option<u64>,
+        ok: Option<bool>,
+        code: Option<String>,
+        result: Option<Range<usize>>,
+        has_image: bool,
+    },
+    ConfigChanged,
+    Sessions(Option<Range<usize>>),
+    Event {
+        session_id: Option<String>,
+        event: Option<Range<usize>>,
+    },
+    HistoryChanged(Option<Range<usize>>),
+    Pass,
 }
 
 #[derive(Debug)]
@@ -94,12 +116,6 @@ impl From<serde_json::Error> for InspectError {
 // allocating from an untrusted size_hint or copying an overlong string.
 pub(crate) struct CappedStr<const L: usize>(pub(crate) Option<String>);
 
-impl<const L: usize> CappedStr<L> {
-    fn checked(self) -> Result<String, InspectError> {
-        self.0.ok_or(InspectError::Limit)
-    }
-}
-
 impl<'de, const L: usize> Deserialize<'de> for CappedStr<L> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Text<const N: usize>;
@@ -118,129 +134,62 @@ impl<'de, const L: usize> Deserialize<'de> for CappedStr<L> {
     }
 }
 
-struct CappedVec<T, const L: usize>(Option<Vec<T>>);
+struct BorrowedStr<'a>(Cow<'a, str>);
 
-impl<'de, T: Deserialize<'de>, const L: usize> Deserialize<'de> for CappedVec<T, L> {
+impl<'de: 'a, 'a> Deserialize<'de> for BorrowedStr<'a> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct List<T, const N: usize>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for List<T, N> {
-            type Value = CappedVec<T, N>;
+        struct Text<'a>(std::marker::PhantomData<&'a str>);
+        impl<'de: 'a, 'a> Visitor<'de> for Text<'a> {
+            type Value = BorrowedStr<'a>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("an array")
+                f.write_str("a string")
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::new();
-                while items.len() < N {
-                    let Some(item) = seq.next_element()? else {
-                        return Ok(CappedVec(Some(items)));
-                    };
-                    items.push(item);
-                }
-                if seq.next_element::<IgnoredAny>()?.is_some() {
-                    while seq.next_element::<IgnoredAny>()?.is_some() {}
-                    return Ok(CappedVec(None));
-                }
-                Ok(CappedVec(Some(items)))
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                value: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedStr(Cow::Owned(value.to_owned())))
             }
         }
-        d.deserialize_seq(List::<T, L>(std::marker::PhantomData))
+        d.deserialize_str(Text(std::marker::PhantomData))
     }
 }
 
-impl<T, const L: usize> CappedVec<T, L> {
-    fn checked<U>(
-        self,
-        check: impl Fn(T) -> Result<U, InspectError>,
-    ) -> Result<Vec<U>, InspectError> {
-        self.0
-            .ok_or(InspectError::Limit)?
-            .into_iter()
-            .map(check)
-            .collect()
+fn cap_err<'a>(
+    value: Option<BorrowedStr<'a>>,
+    max: usize,
+) -> Result<Option<Cow<'a, str>>, InspectError> {
+    match value {
+        Some(s) if s.0.len() > max => Err(InspectError::Limit),
+        Some(s) => Ok(Some(s.0)),
+        None => Ok(None),
     }
 }
-
-type Sessions = CappedVec<WireInfo, MAX_SESSIONS>;
-type Queue = CappedVec<WireId, MAX_QUEUE>;
 
 #[derive(Deserialize)]
 struct Server<'a> {
-    kind: Option<CappedStr<256>>,
+    #[serde(borrow)]
+    kind: Option<BorrowedStr<'a>>,
     id: Option<u64>,
     ok: Option<bool>,
+    #[serde(borrow)]
+    code: Option<BorrowedStr<'a>>,
+    #[serde(borrow)]
+    session_id: Option<BorrowedStr<'a>>,
     #[serde(borrow)]
     result: Option<&'a RawValue>,
-    code: Option<CappedStr<256>>,
-    session_id: Option<CappedStr<1024>>,
     #[serde(borrow)]
-    event: Option<Event<'a>>,
-    sessions: Option<Sessions>,
-    change: Option<HistoryChange>,
-}
-
-struct Projection {
-    kind: Option<String>,
-    id: Option<u64>,
-    ok: Option<bool>,
-    result: Option<Reply>,
-    code: Option<String>,
-    session_id: Option<String>,
-    event: Option<ProjectedEvent>,
-    sessions: Option<Vec<Info>>,
-    change: Option<ProjectedChange>,
-}
-
-#[derive(Deserialize)]
-struct WireReply {
-    image: Option<IgnoredAny>,
-    readonly: Option<bool>,
-    removed: Option<bool>,
-    session: Option<WireInfo>,
-    snapshot: Option<WireSnapshot>,
-    sessions: Option<Sessions>,
-}
-
-struct Reply {
-    image: Option<IgnoredAny>,
-    readonly: Option<bool>,
-    removed: Option<bool>,
-    session: Option<Info>,
-    snapshot: Option<Snapshot>,
-    sessions: Option<Vec<Info>>,
-}
-
-#[derive(Deserialize)]
-struct HistoryChange {
-    kind: CappedStr<256>,
-    session_id: Option<CappedStr<1024>>,
-    session: Option<WireInfo>,
-}
-
-struct ProjectedChange {
-    kind: String,
-    session_id: Option<String>,
-    session: Option<Info>,
-}
-
-#[derive(Deserialize)]
-struct WireInfo {
-    id: CappedStr<1024>,
-    agent: CappedStr<8192>,
-    cwd: CappedStr<8192>,
-    live: bool,
-}
-
-impl WireInfo {
-    fn checked(self) -> Result<Info, InspectError> {
-        Ok(Info {
-            id: self.id.checked()?,
-            agent: self.agent.checked()?,
-            cwd: self.cwd.checked()?,
-            live: self.live,
-        })
-    }
+    event: Option<&'a RawValue>,
+    #[serde(borrow)]
+    sessions: Option<&'a RawValue>,
+    #[serde(borrow)]
+    change: Option<&'a RawValue>,
 }
 
 #[derive(PartialEq)]
@@ -251,114 +200,129 @@ struct Info {
     live: bool,
 }
 
-#[derive(Deserialize)]
-struct WireSnapshot {
-    info: WireInfo,
-    #[serde(default = "empty_queue")]
-    queued: Queue,
+fn span(base: &str, raw: &RawValue) -> Range<usize> {
+    let s = raw.get();
+    let start = s.as_ptr() as usize - base.as_ptr() as usize;
+    start..start + s.len()
 }
 
-fn empty_queue() -> Queue {
-    CappedVec(Some(Vec::new()))
+fn slice_str(message: &UpMessage, range: Range<usize>) -> Result<&str, InspectError> {
+    std::str::from_utf8(payload(message).get(range).ok_or(BadFrame)?).map_err(|_| BadFrame.into())
 }
 
-struct Snapshot {
-    info: Info,
-    queued: Vec<MessageId>,
-}
-
-#[derive(Deserialize)]
-struct WireId {
-    id: CappedStr<1024>,
-}
-
-impl WireId {
-    fn checked(self) -> Result<MessageId, InspectError> {
-        Ok(MessageId {
-            id: self.id.checked()?,
-        })
+fn parse_info(raw: &str) -> Result<Option<Info>, InspectError> {
+    #[derive(Deserialize)]
+    struct WireInfo<'a> {
+        #[serde(borrow)]
+        id: Cow<'a, str>,
+        #[serde(borrow)]
+        agent: Cow<'a, str>,
+        #[serde(borrow)]
+        cwd: Cow<'a, str>,
+        live: bool,
     }
-}
-
-struct MessageId {
-    id: String,
-}
-
-fn queue_ids(messages: &[MessageId]) -> HashSet<&str> {
-    messages.iter().map(|m| m.id.as_str()).collect()
-}
-
-#[derive(Deserialize)]
-struct Event<'a> {
-    r#type: CappedStr<256>,
-    info: Option<WireInfo>,
-    message: Option<WireId>,
-    message_id: Option<CappedStr<1024>>,
-    index: Option<usize>,
-    #[serde(borrow)]
-    messages: Option<&'a RawValue>,
-}
-
-struct ProjectedEvent {
-    r#type: String,
-    info: Option<Info>,
-    message: Option<MessageId>,
-    message_id: Option<String>,
-    index: Option<usize>,
-    queue: Option<Vec<MessageId>>,
-}
-
-fn project_event(event: Event<'_>) -> Result<ProjectedEvent, InspectError> {
-    let kind = event.r#type.checked()?;
-    let queue = if kind == "queue" {
-        let items: Queue = serde_json::from_str(event.messages.ok_or(BadFrame)?.get())?;
-        Some(items.checked(WireId::checked)?)
-    } else {
-        None
-    };
-    Ok(ProjectedEvent {
-        r#type: kind,
-        info: event.info.map(WireInfo::checked).transpose()?,
-        message: event.message.map(WireId::checked).transpose()?,
-        message_id: event.message_id.map(CappedStr::checked).transpose()?,
-        index: event.index,
-        queue,
-    })
-}
-
-fn project_sessions(list: Sessions) -> Result<Vec<Info>, InspectError> {
-    let sessions = list.checked(WireInfo::checked)?;
-    let mut seen = HashSet::new();
-    if sessions.iter().any(|info| !seen.insert(&info.id)) {
+    if !raw.starts_with('{') {
         return Err(InspectError::BadFrame);
     }
-    Ok(sessions)
+    let info: WireInfo<'_> = serde_json::from_str(raw)?;
+    if info.id.len() > 1024 || info.agent.len() > 8192 || info.cwd.len() > 8192 {
+        return Ok(None);
+    }
+    Ok(Some(Info {
+        id: info.id.into_owned(),
+        agent: info.agent.into_owned(),
+        cwd: info.cwd.into_owned(),
+        live: info.live,
+    }))
 }
 
-fn project_reply(raw: &RawValue) -> Result<Reply, InspectError> {
-    // A derived struct would also accept positional arrays.
-    if !raw.get().starts_with('{') {
-        return Err(InspectError::BadFrame);
+fn parse_list(raw: &str, max: usize) -> Result<Option<Vec<&RawValue>>, InspectError> {
+    struct List(usize);
+    impl<'de> Visitor<'de> for List {
+        type Value = Option<Vec<&'de RawValue>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while items.len() < self.0 {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(Some(items));
+                };
+                items.push(item);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(None);
+            }
+            Ok(Some(items))
+        }
     }
-    let reply: WireReply = serde_json::from_str(raw.get())?;
-    let snapshot = match reply.snapshot {
-        Some(snapshot) => Some(Snapshot {
-            info: snapshot.info.checked()?,
-            queued: snapshot.queued.checked(WireId::checked)?,
-        }),
-        None => None,
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let result = de.deserialize_seq(List(max))?;
+    de.end()?;
+    Ok(result)
+}
+
+fn parse_sessions(raw: &str) -> Result<Option<Vec<Info>>, InspectError> {
+    let Some(items) = parse_list(raw, MAX_SESSIONS)? else {
+        return Ok(None);
     };
-    Ok(Reply {
-        image: reply.image,
-        readonly: reply.readonly,
-        removed: reply.removed,
-        session: reply.session.map(WireInfo::checked).transpose()?,
-        snapshot,
-        sessions: reply.sessions.map(project_sessions).transpose()?,
-    })
+    let mut sessions = Vec::with_capacity(items.len());
+    let mut seen = HashSet::with_capacity(items.len());
+    let mut overflow = false;
+    for item in items {
+        let Some(info) = parse_info(item.get())? else {
+            overflow = true;
+            continue;
+        };
+        if !seen.insert(info.id.clone()) {
+            return Err(InspectError::BadFrame);
+        }
+        sessions.push(info);
+    }
+    Ok((!overflow).then_some(sessions))
+}
+
+fn parse_queue(raw: &str) -> Result<Option<Vec<String>>, InspectError> {
+    #[derive(Deserialize)]
+    struct WireId<'a> {
+        #[serde(borrow)]
+        id: Cow<'a, str>,
+    }
+    let Some(items) = parse_list(raw, MAX_QUEUE)? else {
+        return Ok(None);
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.get().starts_with('{') {
+            return Err(InspectError::BadFrame);
+        }
+        let wire: WireId<'_> = serde_json::from_str(item.get())?;
+        if wire.id.len() > 1024 {
+            return Ok(None);
+        }
+        ids.push(wire.id.into_owned());
+    }
+    Ok(Some(ids))
+}
+
+fn queue_ids(messages: &[String]) -> HashSet<&str> {
+    messages.iter().map(String::as_str).collect()
 }
 
 pub(super) fn inspect(message: UpMessage, observer_hello: bool) -> Result<Inspected, InspectError> {
+    #[derive(Deserialize)]
+    struct HasImage {
+        image: Option<IgnoredAny>,
+    }
+    #[derive(Deserialize)]
+    struct EventType<'a> {
+        #[serde(borrow)]
+        r#type: Cow<'a, str>,
+    }
     if !object(&message) {
         // TextDecoder may remove a leading BOM before the page parses the RPC.
         if observer_hello || payload(&message).starts_with(b"\xef\xbb\xbf") {
@@ -366,33 +330,75 @@ pub(super) fn inspect(message: UpMessage, observer_hello: bool) -> Result<Inspec
         }
         return Ok(Inspected {
             message,
-            projection: None,
+            envelope: None,
         });
     }
     let text = std::str::from_utf8(payload(&message)).map_err(|_| BadFrame)?;
     let frame: Server<'_> = serde_json::from_str(text)?;
-    let change = match frame.change {
-        Some(change) => Some(ProjectedChange {
-            kind: change.kind.checked()?,
-            session_id: change.session_id.map(CappedStr::checked).transpose()?,
-            session: change.session.map(WireInfo::checked).transpose()?,
-        }),
-        None => None,
+    let kind = cap_err(frame.kind, 256)?;
+    let code = cap_err(frame.code, 256)?;
+    let session_id = cap_err(frame.session_id, 1024)?;
+    let (result_span, has_image) = match frame.result {
+        Some(raw) => {
+            if !raw.get().starts_with('{') {
+                return Err(InspectError::BadFrame);
+            }
+            let probe: HasImage = serde_json::from_str(raw.get())?;
+            (Some(span(text, raw)), probe.image.is_some())
+        }
+        None => (None, false),
     };
-    let projection = Projection {
-        kind: frame.kind.map(CappedStr::checked).transpose()?,
-        id: frame.id,
-        ok: frame.ok,
-        result: frame.result.map(project_reply).transpose()?,
-        code: frame.code.map(CappedStr::checked).transpose()?,
-        session_id: frame.session_id.map(CappedStr::checked).transpose()?,
-        event: frame.event.map(project_event).transpose()?,
-        sessions: frame.sessions.map(project_sessions).transpose()?,
-        change,
+    let envelope = match kind.as_deref() {
+        Some("response") => Envelope::Response {
+            id: frame.id,
+            ok: frame.ok,
+            code: code.map(Cow::into_owned),
+            result: result_span,
+            has_image,
+        },
+        _ if has_image || observer_hello => return Err(InspectError::BadFrame),
+        Some("config_changed") => Envelope::ConfigChanged,
+        Some("sessions") => Envelope::Sessions(frame.sessions.map(|raw| span(text, raw))),
+        Some("history_changed") => {
+            Envelope::HistoryChanged(frame.change.map(|raw| span(text, raw)))
+        }
+        Some("event") => {
+            let event_span = match frame.event {
+                Some(raw) => {
+                    if !raw.get().starts_with('{') {
+                        return Err(InspectError::BadFrame);
+                    }
+                    let head: EventType<'_> = serde_json::from_str(raw.get())?;
+                    if head.r#type.len() > 256 {
+                        return Err(InspectError::Limit);
+                    }
+                    // Streaming deltas and non-mutating events bypass image inspection completely.
+                    if !matches!(
+                        head.r#type.as_ref(),
+                        "info" | "closed" | "reset" | "removed" | "message" | "part" | "queue"
+                    ) {
+                        if session_id.is_none() {
+                            return Err(InspectError::BadFrame);
+                        }
+                        return Ok(Inspected {
+                            message,
+                            envelope: Some(Envelope::Pass),
+                        });
+                    }
+                    Some(span(text, raw))
+                }
+                None => None,
+            };
+            Envelope::Event {
+                session_id: session_id.map(Cow::into_owned),
+                event: event_span,
+            }
+        }
+        _ => Envelope::Pass,
     };
     Ok(Inspected {
         message,
-        projection: Some(projection),
+        envelope: Some(envelope),
     })
 }
 
@@ -400,47 +406,7 @@ pub(super) fn inspect(message: UpMessage, observer_hello: bool) -> Result<Inspec
 struct Session {
     info: Option<Info>,
     attached: bool,
-    queued: Option<Vec<MessageId>>,
-}
-
-#[derive(Default, Clone, Copy)]
-struct Tracking {
-    bytes: usize,
-    ids: usize,
-}
-
-impl Tracking {
-    fn measure(sid: &str, info: Option<&Info>, queue: Option<&[MessageId]>) -> Self {
-        let queue = queue.unwrap_or_default();
-        // The key and Info.id are distinct allocations.
-        let info_bytes = info.map_or(0, |i| i.id.len() + i.agent.len() + i.cwd.len());
-        Self {
-            bytes: sid.len() + info_bytes + queue.iter().map(|m| m.id.len()).sum::<usize>(),
-            ids: queue.len(),
-        }
-    }
-
-    fn subtract(&mut self, sid: &str, old: &Session) {
-        let old = Self::measure(sid, old.info.as_ref(), old.queued.as_deref());
-        self.bytes -= old.bytes;
-        self.ids -= old.ids;
-    }
-
-    fn forget_queue(&mut self, session: &mut Session) {
-        if let Some(queue) = session.queued.take() {
-            self.ids -= queue.len();
-            self.bytes -= queue.iter().map(|m| m.id.len()).sum::<usize>();
-        }
-    }
-
-    fn add(&mut self, cost: Self) -> Result<(), InspectError> {
-        if self.bytes + cost.bytes > TRACKING_BYTES || self.ids + cost.ids > MAX_QUEUE {
-            return Err(InspectError::Limit);
-        }
-        self.bytes += cost.bytes;
-        self.ids += cost.ids;
-        Ok(())
-    }
+    queued: Option<Vec<String>>,
 }
 
 #[derive(PartialEq)]
@@ -451,6 +417,7 @@ enum Rpc {
     Undo(String),
     RemoveQueued { sid: String, mid: String },
     Close(String),
+    SessionInfo,
     Handled,
     LiveList,
     Other,
@@ -464,7 +431,10 @@ pub(super) struct ImageBridge {
     readonly: bool,
     scope: Option<Scope>,
     sessions: HashMap<String, Session>,
-    tracking: Tracking,
+    queued_ids: usize,
+    /// Tracks `(session_id, message_id)` pairs that have requested images in this scope,
+    /// so ordinary non-image `message`/`part` events never touch `ImageStore`.
+    image_mids: HashMap<String, HashSet<String>>,
     watch_all: bool,
     watch_confirmed: bool,
     // Reserve *all* in-flight ids, including ordinary RPCs that could otherwise be
@@ -472,7 +442,9 @@ pub(super) struct ImageBridge {
     ordinary: HashMap<u64, Rpc>,
     pending: HashMap<u64, PendingImage>,
     discarded: HashMap<u64, Generation>,
-    converting: HashMap<u64, Instant>,
+    /// `Some(deadline)` while converting before timeout; `None` once `preview_timeout`
+    /// has been emitted and we are only waiting for the worker to exit and free its permit.
+    converting: HashMap<u64, Option<Instant>>,
     jobs: JoinSet<Conversion>,
 }
 
@@ -495,7 +467,8 @@ impl ImageBridge {
             readonly,
             scope: None,
             sessions: HashMap::new(),
-            tracking: Tracking::default(),
+            queued_ids: 0,
+            image_mids: HashMap::new(),
             watch_all: false,
             watch_confirmed: false,
             ordinary: HashMap::new(),
@@ -519,6 +492,18 @@ impl ImageBridge {
         !self.ordinary.is_empty()
     }
 
+    fn forget_queue(queued_ids: &mut usize, session: &mut Session) {
+        if let Some(queue) = session.queued.take() {
+            *queued_ids -= queue.len();
+        }
+    }
+
+    fn remove_session(&mut self, sid: &str) {
+        if let Some(mut old) = self.sessions.remove(sid) {
+            Self::forget_queue(&mut self.queued_ids, &mut old);
+        }
+    }
+
     pub(super) fn request(&mut self, message: UpMessage) -> Result<Direction, BadFrame> {
         if !object(&message) {
             if self.awaiting_observer_hello() {
@@ -528,7 +513,7 @@ impl ImageBridge {
         }
         // ref-server parses binary messages with from_utf8_lossy too.
         let text = String::from_utf8_lossy(payload(&message));
-        let client: Client = serde_json::from_str(&text).map_err(|_| BadFrame)?;
+        let client: Client<'_> = serde_json::from_str(&text).map_err(|_| BadFrame)?;
         if let Some(id) = client.id
             && (self.ordinary.contains_key(&id)
                 || self.pending.contains_key(&id)
@@ -558,7 +543,7 @@ impl ImageBridge {
                 }
                 Rpc::Hello
             }
-            "get_image" => return self.image_request(client, message),
+            "get_image" => return self.image_request(&client, message),
             "list_sessions" => Rpc::LiveList,
             "attach" => Rpc::Attach {
                 sid: tracked_id(sid)?,
@@ -574,13 +559,17 @@ impl ImageBridge {
                 }
                 if self.watch_all && !enabled {
                     self.watch_confirmed = false;
-                    if let Some(scope) = &self.scope {
+                    if let Some(scope) = &self.scope
+                        && !self.image_mids.is_empty()
+                    {
                         self.store.invalidate_if(scope, |sid, _, _| {
                             self.sessions.get(sid).is_some_and(|s| !s.attached)
                         });
+                        self.image_mids
+                            .retain(|sid, _| !self.sessions.get(sid).is_some_and(|s| !s.attached));
                     }
                     for session in self.sessions.values_mut().filter(|s| !s.attached) {
-                        self.tracking.forget_queue(session);
+                        Self::forget_queue(&mut self.queued_ids, session);
                     }
                 }
                 self.watch_all = enabled;
@@ -602,12 +591,14 @@ impl ImageBridge {
                 if let Some(session) = self.sessions.get_mut(sid) {
                     session.attached = false;
                     if !self.watch_confirmed {
-                        self.tracking.forget_queue(session);
+                        Self::forget_queue(&mut self.queued_ids, session);
                     }
                 }
                 self.disarm(|rpc| matches!(rpc, Rpc::Attach { sid: id, .. } if id == sid));
                 Rpc::Other
             }
+            "set_cwd" | "set_agent" | "create_session" | "set_model" | "set_variant" | "rename"
+            | "set_title" | "set_goal" | "set_pinned" => Rpc::SessionInfo,
             _ => Rpc::Other,
         };
         if let Some(id) = client.id {
@@ -619,7 +610,11 @@ impl ImageBridge {
         Ok(Direction::Upstream(message))
     }
 
-    fn image_request(&mut self, client: Client, message: UpMessage) -> Result<Direction, BadFrame> {
+    fn image_request(
+        &mut self,
+        client: &Client<'_>,
+        message: UpMessage,
+    ) -> Result<Direction, BadFrame> {
         let id = client.id.ok_or(BadFrame)?;
         let reject = |code| Ok(Direction::Browser(error(id, code)));
         let Some(scope) = &self.scope else {
@@ -671,7 +666,9 @@ impl ImageBridge {
         {
             return reject(UNBOUND);
         }
-        if self.pending.len() + self.jobs.len() >= MAX_PENDING {
+        // Include discarded tombstones in the admission budget so pending timeouts
+        // never overflow discarded or kill the tunnel.
+        if self.pending.len() + self.jobs.len() + self.discarded.len() >= MAX_PENDING {
             return reject(BUSY);
         }
         let generation = match self
@@ -684,16 +681,15 @@ impl ImageBridge {
         // An owner can request stored images before seeing a sessions list. Remember
         // the sid so that even a first list omitting it invalidates in-flight work.
         if !self.sessions.contains_key(sid) {
-            if self.sessions.len() >= MAX_SESSIONS
-                || self
-                    .tracking
-                    .add(Tracking::measure(sid, None, None))
-                    .is_err()
-            {
+            if self.sessions.len() >= MAX_SESSIONS {
                 return reject(BUSY);
             }
             self.sessions.insert(sid.to_owned(), Session::default());
         }
+        self.image_mids
+            .entry(sid.to_owned())
+            .or_default()
+            .insert(mid.to_owned());
         let request = PendingImage {
             id,
             scope: scope.clone(),
@@ -734,75 +730,130 @@ impl ImageBridge {
         &mut self,
         inspected: Inspected,
     ) -> Result<Option<UpMessage>, InspectError> {
-        let Inspected {
-            message,
-            projection,
-        } = inspected;
-        let Some(frame) = projection else {
+        let Inspected { message, envelope } = inspected;
+        let Some(envelope) = envelope else {
             return Ok(Some(message));
         };
-        let has_image = frame.result.as_ref().is_some_and(|r| r.image.is_some());
-        if self.awaiting_observer_hello()
-            && (frame.kind.as_deref() != Some("response")
-                || frame.ok != Some(true)
-                || self.ordinary.get(&frame.id.ok_or(BadFrame)?) != Some(&Rpc::Hello)
-                || has_image)
-        {
-            return Err(InspectError::BadFrame);
-        }
-        if frame.kind.as_deref() != Some("response") {
-            if has_image {
+        if self.awaiting_observer_hello() {
+            let Envelope::Response {
+                id: Some(id),
+                ok: Some(true),
+                has_image: false,
+                ..
+            } = &envelope
+            else {
+                return Err(InspectError::BadFrame);
+            };
+            if self.ordinary.get(id) != Some(&Rpc::Hello) {
                 return Err(InspectError::BadFrame);
             }
-            self.observe(frame)?;
-            return Ok(Some(message));
         }
-        let id = frame.id.ok_or(BadFrame)?;
-        // Missing attachments can also yield an uncoded upstream failure.
-        // Local timeouts and explicit busy/timeout codes never revoke grants.
-        let uncoded = frame.ok == Some(false) && frame.code.is_none();
-        let denied = frame.ok == Some(false)
-            && matches!(
-                frame.code.as_deref(),
-                Some("preview_permission" | UNBOUND | ERR_READ_ONLY | MISSING | DAMAGED)
-            );
-        if let Some(generation) = self.discarded.remove(&id) {
-            if denied {
-                self.store.deny(&generation);
-            } else if uncoded {
-                self.store.deny_resource(&generation);
+        match envelope {
+            Envelope::Pass => Ok(Some(message)),
+            Envelope::ConfigChanged => {
+                self.invalidate(None, None, None);
+                Ok(Some(message))
             }
-            return Ok(None);
-        }
-        if let Some(request) = self.pending.remove(&id) {
-            if frame.ok == Some(true) {
-                return Ok(self.convert(request, message));
+            Envelope::Sessions(span) => {
+                let raw = slice_str(&message, span.ok_or(BadFrame)?)?;
+                let sessions = parse_sessions(raw)?;
+                self.live_list(sessions);
+                Ok(Some(message))
             }
-            if uncoded {
-                self.store.deny_resource(&request.generation);
+            Envelope::HistoryChanged(span) => {
+                if let Some(span) = span {
+                    let raw = slice_str(&message, span)?;
+                    if !raw.starts_with('{') {
+                        return Err(InspectError::BadFrame);
+                    }
+                    #[derive(Deserialize)]
+                    struct Change<'a> {
+                        #[serde(borrow)]
+                        kind: Cow<'a, str>,
+                        #[serde(borrow)]
+                        session_id: Option<Cow<'a, str>>,
+                        #[serde(borrow)]
+                        session: Option<&'a RawValue>,
+                    }
+                    let change: Change<'_> = serde_json::from_str(raw)?;
+                    if change.kind == "deleted" {
+                        let sid = change.session_id.ok_or(BadFrame)?;
+                        if sid.len() <= 1024 {
+                            self.closed(&sid);
+                        } else {
+                            self.invalidate(None, None, None);
+                        }
+                    } else if let Some(raw_info) = change.session {
+                        match parse_info(raw_info.get())? {
+                            Some(info) => self.info(info, None),
+                            None => self.invalidate(None, None, None),
+                        }
+                    }
+                }
+                Ok(Some(message))
             }
-            let code = if frame.ok == Some(false) {
-                image_code(frame.code.as_deref())
-            } else {
-                UNAVAILABLE
-            };
-            let code = if !denied {
-                self.stale(&request).unwrap_or(code)
-            } else if self.store.deny(&request.generation) {
-                code
-            } else {
-                UNBOUND
-            };
-            return Ok(Some(error(id, code)));
+            Envelope::Event { session_id, event } => {
+                let sid = session_id.as_deref().ok_or(BadFrame)?;
+                let raw = slice_str(&message, event.ok_or(BadFrame)?)?;
+                self.event(sid, raw)?;
+                Ok(Some(message))
+            }
+            Envelope::Response {
+                id,
+                ok,
+                code,
+                result,
+                has_image,
+            } => {
+                let id = id.ok_or(BadFrame)?;
+                // Missing attachments can also yield an uncoded upstream failure.
+                // Local timeouts and explicit busy/timeout codes never revoke grants.
+                let uncoded = ok == Some(false) && code.is_none();
+                let denied = ok == Some(false)
+                    && matches!(
+                        code.as_deref(),
+                        Some("preview_permission" | UNBOUND | ERR_READ_ONLY | MISSING | DAMAGED)
+                    );
+                if let Some(generation) = self.discarded.remove(&id) {
+                    if denied {
+                        self.store.deny(&generation);
+                    } else if uncoded {
+                        self.store.deny_resource(&generation);
+                    }
+                    return Ok(None);
+                }
+                if let Some(request) = self.pending.remove(&id) {
+                    if ok == Some(true) {
+                        return Ok(self.convert(request, message));
+                    }
+                    if uncoded {
+                        self.store.deny_resource(&request.generation);
+                    }
+                    let code = if ok == Some(false) {
+                        image_code(code.as_deref())
+                    } else {
+                        UNAVAILABLE
+                    };
+                    let code = if !denied {
+                        self.stale(&request).unwrap_or(code)
+                    } else if self.store.deny(&request.generation) {
+                        code
+                    } else {
+                        UNBOUND
+                    };
+                    return Ok(Some(error(id, code)));
+                }
+                if has_image || self.converting.contains_key(&id) {
+                    return Err(InspectError::BadFrame);
+                }
+                let rpc = self.ordinary.remove(&id);
+                if ok == Some(true) {
+                    let raw = slice_str(&message, result.ok_or(BadFrame)?)?;
+                    self.observe_reply(rpc, raw)?;
+                }
+                Ok(Some(message))
+            }
         }
-        if has_image || self.converting.contains_key(&id) {
-            return Err(InspectError::BadFrame);
-        }
-        let rpc = self.ordinary.remove(&id);
-        if frame.ok == Some(true) {
-            self.observe_reply(rpc, frame.result.ok_or(BadFrame)?)?;
-        }
-        Ok(Some(message))
     }
 
     #[cfg(test)]
@@ -850,7 +901,7 @@ impl ImageBridge {
         let Ok(permit) = GLOBAL_CONVERSIONS.try_acquire() else {
             return Some(error(id, BUSY));
         };
-        self.converting.insert(id, request.deadline);
+        self.converting.insert(id, Some(request.deadline));
         let store = self.store.clone();
         self.jobs.spawn_blocking(move || {
             let _permit = permit;
@@ -865,60 +916,97 @@ impl ImageBridge {
         None
     }
 
-    pub(super) fn nearest_deadline(&self) -> Option<(Instant, u64)> {
+    fn nearest_deadline(&self) -> Option<(Instant, u64)> {
         self.pending
             .values()
             .map(|r| (r.deadline, r.id))
             .chain(
                 self.converting
                     .iter()
-                    .map(|(&id, &deadline)| (deadline, id)),
+                    .filter_map(|(&id, deadline)| deadline.map(|d| (d, id))),
             )
             .min()
     }
 
-    // Cancellation-safe in select!: only remove an id when returning a reply.
+    // Cancellation-safe in select!: pending timeouts move to discarded, converting timeouts
+    // emit preview_timeout once and silently reap the late worker when it finishes.
     pub(super) async fn completed(&mut self) -> Result<UpMessage, BadFrame> {
-        let nearest = self.nearest_deadline();
-        let expiry = async {
-            let Some((deadline, id)) = nearest else {
-                return std::future::pending().await;
+        loop {
+            let nearest = self.nearest_deadline();
+            let expiry = async {
+                let Some((deadline, id)) = nearest else {
+                    return std::future::pending().await;
+                };
+                tokio::time::sleep_until(deadline.into()).await;
+                id
             };
-            tokio::time::sleep_until(deadline.into()).await;
-            id
-        };
-        tokio::select! {
-            id = expiry => {
-                // A wedged blocking worker cannot be cancelled safely; close the tunnel
-                // and revoke its scope rather than freeing that id for a second request.
-                let request = self.pending.remove(&id).ok_or(BadFrame)?;
-                if self.discarded.len() >= MAX_PENDING {
-                    return Err(BadFrame);
+            tokio::select! {
+                id = expiry => {
+                    if let Some(request) = self.pending.remove(&id) {
+                        let code = self.stale(&request).unwrap_or(TIMEOUT);
+                        self.discarded.insert(id, request.generation);
+                        return Ok(error(id, code));
+                    }
+                    if let Some(deadline) = self.converting.get_mut(&id)
+                        && deadline.take().is_some()
+                    {
+                        return Ok(error(id, TIMEOUT));
+                    }
                 }
-                let code = self.stale(&request).unwrap_or(TIMEOUT);
-                self.discarded.insert(id, request.generation);
-                Ok(error(id, code))
-            }
-            done = self.jobs.join_next(), if !self.jobs.is_empty() => {
-                let (request, result) = done.ok_or(BadFrame)?.map_err(|_| BadFrame)?;
-                let id = request.id;
-                self.converting.remove(&id);
-                if let Some(code) = self.stale(&request) {
-                    return Ok(error(id, code));
+                done = self.jobs.join_next(), if !self.jobs.is_empty() => {
+                    let (request, result) = done.ok_or(BadFrame)?.map_err(|_| BadFrame)?;
+                    let id = request.id;
+                    let timed_out = matches!(self.converting.remove(&id), Some(None));
+                    if timed_out {
+                        continue;
+                    }
+                    if let Some(code) = self.stale(&request) {
+                        return Ok(error(id, code));
+                    }
+                    return Ok(match result {
+                        Ok(link) => UpMessage::text(serde_json::json!({
+                            "kind": "response", "id": id, "ok": true, "result": { "image": link },
+                        }).to_string()),
+                        Err(code) => error(id, code),
+                    });
                 }
-                Ok(match result {
-                    Ok(link) => UpMessage::text(serde_json::json!({
-                        "kind": "response", "id": id, "ok": true, "result": { "image": link },
-                    }).to_string()),
-                    Err(code) => error(id, code),
-                })
             }
         }
     }
 
-    fn invalidate(&self, sid: Option<&str>, mid: Option<&str>, part: Option<usize>) {
-        if let Some(scope) = &self.scope {
-            self.store.invalidate(scope, sid, mid, part);
+    fn invalidate(&mut self, sid: Option<&str>, mid: Option<&str>, part: Option<usize>) {
+        let Some(scope) = &self.scope else {
+            return;
+        };
+        let hit = match (sid, mid) {
+            (None, None) => !self.image_mids.is_empty(),
+            (Some(s), None) => self.image_mids.contains_key(s),
+            (Some(s), Some(m)) => self.image_mids.get(s).is_some_and(|mids| mids.contains(m)),
+            (None, Some(m)) => self.image_mids.values().any(|mids| mids.contains(m)),
+        };
+        if !hit {
+            return;
+        }
+        self.store.invalidate(scope, sid, mid, part);
+        if part.is_none() {
+            match (sid, mid) {
+                (None, None) => self.image_mids.clear(),
+                (Some(s), None) => {
+                    self.image_mids.remove(s);
+                }
+                (Some(s), Some(m)) => {
+                    if let Some(mids) = self.image_mids.get_mut(s) {
+                        mids.remove(m);
+                        if mids.is_empty() {
+                            self.image_mids.remove(s);
+                        }
+                    }
+                }
+                (None, Some(m)) => self.image_mids.retain(|_, mids| {
+                    mids.remove(m);
+                    !mids.is_empty()
+                }),
+            }
         }
     }
 
@@ -932,97 +1020,150 @@ impl ImageBridge {
         }
     }
 
-    fn observe_reply(&mut self, rpc: Option<Rpc>, reply: Reply) -> Result<(), InspectError> {
+    fn observe_reply(&mut self, rpc: Option<Rpc>, raw: &str) -> Result<(), InspectError> {
         match rpc {
             Some(Rpc::Hello) => {
+                #[derive(Deserialize)]
+                struct HelloReply {
+                    readonly: Option<bool>,
+                }
+                let reply: HelloReply = serde_json::from_str(raw)?;
                 if self.readonly && reply.readonly != Some(true) {
                     return Err(InspectError::BadFrame);
                 }
                 self.readonly |= reply.readonly.unwrap_or(false);
                 self.scope = Some(self.store.open(self.origin.clone(), self.readonly));
             }
-            Some(Rpc::LiveList) => self.live_list(reply.sessions.ok_or(BadFrame)?)?,
-            Some(Rpc::WatchOn) => {
-                self.live_list(reply.sessions.ok_or(BadFrame)?)?;
-                self.watch_confirmed = true;
+            Some(Rpc::LiveList | Rpc::WatchOn) => {
+                #[derive(Deserialize)]
+                struct SessionsReply<'a> {
+                    #[serde(borrow)]
+                    sessions: &'a RawValue,
+                }
+                let reply: SessionsReply<'_> = serde_json::from_str(raw)?;
+                let sessions = parse_sessions(reply.sessions.get())?;
+                self.live_list(sessions);
+                if rpc == Some(Rpc::WatchOn) {
+                    self.watch_confirmed = true;
+                }
             }
             Some(Rpc::Attach { sid, queue_raced }) => {
-                let snapshot = reply.snapshot.ok_or(BadFrame)?;
-                if snapshot.info.id != sid {
+                #[derive(Deserialize)]
+                struct AttachReply<'a> {
+                    #[serde(borrow)]
+                    snapshot: &'a RawValue,
+                }
+                #[derive(Deserialize)]
+                struct SnapshotHead<'a> {
+                    #[serde(borrow)]
+                    info: &'a RawValue,
+                    #[serde(borrow)]
+                    queued: Option<&'a RawValue>,
+                }
+                let reply: AttachReply<'_> = serde_json::from_str(raw)?;
+                if !reply.snapshot.get().starts_with('{') {
                     return Err(InspectError::BadFrame);
                 }
+                let snapshot: SnapshotHead<'_> = serde_json::from_str(reply.snapshot.get())?;
+                let Some(info) = parse_info(snapshot.info.get())? else {
+                    self.invalidate(Some(&sid), None, None);
+                    self.remove_session(&sid);
+                    return Ok(());
+                };
+                if info.id != sid {
+                    return Err(InspectError::BadFrame);
+                }
+                let queued = match snapshot.queued {
+                    Some(raw_queue) => parse_queue(raw_queue.get())?,
+                    None => Some(Vec::new()),
+                };
                 if queue_raced {
                     // The snapshot may predate an event already applied here.
-                    self.project_tracking(&sid, Some(&snapshot.info), Some(&snapshot.queued))?;
-                    self.info(snapshot.info, None)?;
+                    self.info(info, None);
                     if let Some(session) = self.sessions.get_mut(&sid) {
                         session.attached = true;
                     }
+                } else if let Some(queued) = queued {
+                    self.info(info, Some(queued));
                 } else {
-                    self.info(snapshot.info, Some(snapshot.queued))?;
+                    self.invalidate(Some(&sid), None, None);
+                    self.info(info, None);
+                    if let Some(session) = self.sessions.get_mut(&sid) {
+                        Self::forget_queue(&mut self.queued_ids, session);
+                        session.attached = true;
+                    }
                 }
             }
             Some(Rpc::Handled) => {}
             Some(Rpc::Undo(sid)) => self.invalidate(Some(&sid), None, None),
             Some(Rpc::Close(sid)) => self.closed(&sid),
             Some(Rpc::RemoveQueued { sid, mid }) => {
+                #[derive(Deserialize)]
+                struct RemovedReply {
+                    removed: Option<bool>,
+                }
+                let reply: RemovedReply = serde_json::from_str(raw)?;
                 if reply.removed == Some(true) {
                     self.invalidate(Some(&sid), Some(&mid), None);
                     if let Some(queue) = self.sessions.get_mut(&sid).and_then(|s| s.queued.as_mut())
                     {
-                        queue.retain(|m| {
-                            if m.id != mid {
-                                return true;
-                            }
-                            self.tracking.ids -= 1;
-                            self.tracking.bytes -= m.id.len();
-                            false
-                        });
+                        let before = queue.len();
+                        queue.retain(|m| m != &mid);
+                        self.queued_ids -= before - queue.len();
                     }
                 }
             }
-            // set_agent and set_cwd may succeed without changing anything.
-            _ => {
-                if let Some(info) = reply.session {
-                    self.info(info, None)?;
+            // set_agent, set_cwd, etc. may succeed without changing anything.
+            Some(Rpc::SessionInfo) => {
+                #[derive(Deserialize)]
+                struct SessionReply<'a> {
+                    #[serde(borrow)]
+                    session: Option<&'a RawValue>,
+                }
+                let reply: SessionReply<'_> = serde_json::from_str(raw)?;
+                if let Some(raw_info) = reply.session {
+                    match parse_info(raw_info.get())? {
+                        Some(info) => self.info(info, None),
+                        None => self.invalidate(None, None, None),
+                    }
                 }
             }
+            Some(Rpc::Other) | None => {}
         }
         Ok(())
     }
 
-    fn observe(&mut self, frame: Projection) -> Result<(), InspectError> {
-        match frame.kind.as_deref() {
-            Some("config_changed") => self.invalidate(None, None, None),
-            Some("sessions") => self.live_list(frame.sessions.ok_or(BadFrame)?)?,
-            Some("event") => {
-                self.event(
-                    frame.session_id.as_deref().ok_or(BadFrame)?,
-                    frame.event.ok_or(BadFrame)?,
-                )?;
-            }
-            Some("history_changed") => {
-                if let Some(change) = frame.change {
-                    if change.kind == "deleted" {
-                        self.closed(&change.session_id.ok_or(BadFrame)?);
-                    } else if let Some(info) = change.session {
-                        self.info(info, None)?;
-                    }
-                }
-            }
-            _ => {}
+    fn event(&mut self, sid: &str, raw: &str) -> Result<(), InspectError> {
+        #[derive(Deserialize)]
+        struct WireEvent<'a> {
+            #[serde(borrow)]
+            r#type: Cow<'a, str>,
+            #[serde(borrow)]
+            info: Option<&'a RawValue>,
+            #[serde(borrow)]
+            message: Option<&'a RawValue>,
+            #[serde(borrow)]
+            message_id: Option<Cow<'a, str>>,
+            index: Option<usize>,
+            #[serde(borrow)]
+            messages: Option<&'a RawValue>,
         }
-        Ok(())
-    }
-
-    fn event(&mut self, sid: &str, event: ProjectedEvent) -> Result<(), InspectError> {
-        match event.r#type.as_str() {
+        let event: WireEvent<'_> = serde_json::from_str(raw)?;
+        match event.r#type.as_ref() {
             "info" => {
-                let info = event.info.ok_or(BadFrame)?;
-                if info.id != sid {
-                    return Err(InspectError::BadFrame);
+                let raw_info = event.info.ok_or(BadFrame)?;
+                match parse_info(raw_info.get())? {
+                    Some(info) => {
+                        if info.id != sid {
+                            return Err(InspectError::BadFrame);
+                        }
+                        self.info(info, None);
+                    }
+                    None => {
+                        self.invalidate(Some(sid), None, None);
+                        self.remove_session(sid);
+                    }
                 }
-                self.info(info, None)?;
             }
             "closed" => self.closed(sid),
             "reset" => {
@@ -1030,26 +1171,46 @@ impl ImageBridge {
                 self.disarm(|rpc| matches!(rpc, Rpc::Undo(id) if id == sid));
             }
             "removed" => {
-                let removed = event.message_id.as_deref().ok_or(BadFrame)?;
+                let removed = event.message_id.ok_or(BadFrame)?;
+                if removed.len() > 1024 {
+                    self.invalidate(Some(sid), None, None);
+                    return Ok(());
+                }
+                let removed = removed.as_ref();
                 self.invalidate(Some(sid), Some(removed), None);
                 self.disarm(|rpc| {
                     matches!(rpc, Rpc::RemoveQueued { sid: id, mid } if id == sid && mid == removed)
                 });
             }
             "message" => {
-                let message = event.message.ok_or(BadFrame)?;
-                self.invalidate(Some(sid), Some(&message.id), None);
-            }
-            "part" => self.invalidate(Some(sid), event.message_id.as_deref(), event.index),
-            "queue" => {
-                let queue = event.queue.ok_or(BadFrame)?;
-                let attached = self.sessions.get(sid).is_some_and(|s| s.attached);
-                let covered = attached || self.watch_confirmed;
-                if covered {
-                    self.check_tracking(sid, None, Some(&queue))?;
-                } else {
-                    self.project_tracking(sid, None, Some(&queue))?;
+                let raw_msg = event.message.ok_or(BadFrame)?;
+                if !self.image_mids.contains_key(sid) {
+                    return Ok(());
                 }
+                if !raw_msg.get().starts_with('{') {
+                    return Err(InspectError::BadFrame);
+                }
+                #[derive(Deserialize)]
+                struct WireId<'a> {
+                    #[serde(borrow)]
+                    id: Cow<'a, str>,
+                }
+                let msg: WireId<'_> = serde_json::from_str(raw_msg.get())?;
+                if msg.id.len() <= 1024 {
+                    self.invalidate(Some(sid), Some(&msg.id), None);
+                } else {
+                    self.invalidate(Some(sid), None, None);
+                }
+            }
+            "part" => {
+                if !self.image_mids.contains_key(sid) {
+                    return Ok(());
+                }
+                let mid = event.message_id.as_deref().filter(|s| s.len() <= 1024);
+                self.invalidate(Some(sid), mid, event.index);
+            }
+            "queue" => {
+                let raw_msgs = event.messages.ok_or(BadFrame)?;
                 for rpc in self.ordinary.values_mut() {
                     if let Rpc::Attach {
                         sid: id,
@@ -1060,9 +1221,33 @@ impl ImageBridge {
                         *queue_raced = true;
                     }
                 }
+                let attached = self.sessions.get(sid).is_some_and(|s| s.attached);
+                let covered = attached || self.watch_confirmed;
+                let Some(queue) = parse_queue(raw_msgs.get())? else {
+                    self.invalidate(Some(sid), None, None);
+                    if let Some(session) = self.sessions.get_mut(sid) {
+                        Self::forget_queue(&mut self.queued_ids, session);
+                    }
+                    return Ok(());
+                };
                 if !covered {
                     // A trailing event cannot establish a baseline or cover a new removal.
                     self.invalidate(Some(sid), None, None);
+                    return Ok(());
+                }
+                let old_len = self
+                    .sessions
+                    .get(sid)
+                    .and_then(|s| s.queued.as_ref())
+                    .map_or(0, Vec::len);
+                let new_session = !self.sessions.contains_key(sid);
+                if (new_session && self.sessions.len() >= MAX_SESSIONS)
+                    || self.queued_ids - old_len + queue.len() > MAX_QUEUE
+                {
+                    self.invalidate(Some(sid), None, None);
+                    if let Some(session) = self.sessions.get_mut(sid) {
+                        Self::forget_queue(&mut self.queued_ids, session);
+                    }
                     return Ok(());
                 }
                 let session = self.sessions.entry(sid.to_owned()).or_default();
@@ -1079,15 +1264,30 @@ impl ImageBridge {
                         *rpc = Rpc::Handled;
                     }
                 }
-                if let Some(scope) = &self.scope {
+                if let Some(scope) = &self.scope
+                    && self.image_mids.contains_key(sid)
+                {
                     // Watch-all may not have seen the previous queue.
                     self.store.invalidate_if(scope, |s, mid, _| {
                         sid == s && before.as_ref().is_none_or(|q| q.contains(mid))
                     });
+                    match &before {
+                        None => {
+                            self.image_mids.remove(sid);
+                        }
+                        Some(q) => {
+                            if let Some(mids) = self.image_mids.get_mut(sid) {
+                                mids.retain(|mid| !q.contains(mid.as_str()));
+                                if mids.is_empty() {
+                                    self.image_mids.remove(sid);
+                                }
+                            }
+                        }
+                    }
                 }
+                self.queued_ids = self.queued_ids - old_len + queue.len();
                 session.queued = Some(queue);
             }
-            // Streaming deltas cannot replace an image or a completed Markdown part.
             _ => {}
         }
         Ok(())
@@ -1095,69 +1295,56 @@ impl ImageBridge {
 
     fn closed(&mut self, sid: &str) {
         self.invalidate(Some(sid), None, None);
-        if let Some(old) = self.sessions.remove(sid) {
-            self.tracking.subtract(sid, &old);
-        }
+        self.remove_session(sid);
         self.disarm(|rpc| matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if id == sid));
     }
 
-    // Check at the mutation site, after correlation. Unchanged columns carry
-    // over; replacing an attached session's info and queue is a single delta.
-    fn check_tracking(
-        &mut self,
-        sid: &str,
-        info: Option<&Info>,
-        queue: Option<&[MessageId]>,
-    ) -> Result<(), InspectError> {
-        self.tracking = self.project_tracking(sid, info, queue)?;
-        Ok(())
-    }
-
-    fn project_tracking(
-        &self,
-        sid: &str,
-        info: Option<&Info>,
-        queue: Option<&[MessageId]>,
-    ) -> Result<Tracking, InspectError> {
-        let old = self.sessions.get(sid);
-        let mut next = self.tracking;
-        if let Some(old) = old {
-            next.subtract(sid, old);
-        } else if self.sessions.len() >= MAX_SESSIONS {
-            return Err(InspectError::Limit);
-        }
-        let info = info.or_else(|| old.and_then(|s| s.info.as_ref()));
-        let queue = queue.or_else(|| old.and_then(|s| s.queued.as_deref()));
-        next.add(Tracking::measure(sid, info, queue))?;
-        Ok(next)
-    }
-
-    fn info(&mut self, info: Info, queue: Option<Vec<MessageId>>) -> Result<(), InspectError> {
+    fn info(&mut self, info: Info, queue: Option<Vec<String>>) {
         let sid = &info.id;
         if !info.live {
             self.closed(sid);
-            return Ok(());
+            return;
         }
-        self.check_tracking(sid, Some(&info), queue.as_deref())?;
+        let existing = self.sessions.contains_key(sid);
+        if !existing && self.sessions.len() >= MAX_SESSIONS {
+            self.invalidate(Some(sid), None, None);
+            return;
+        }
+        let old_len = self
+            .sessions
+            .get(sid)
+            .and_then(|s| s.queued.as_ref())
+            .map_or(0, Vec::len);
+        let queue_overflow = queue
+            .as_ref()
+            .is_some_and(|q| self.queued_ids - old_len + q.len() > MAX_QUEUE);
         if let Some(session) = self.sessions.get(sid)
-            && (session.info.as_ref() != Some(&info)
+            && (queue_overflow
+                || session.info.as_ref() != Some(&info)
                 || (queue.is_some() && session.queued.is_none()))
         {
             self.invalidate(Some(sid), None, None);
         }
-        let session = self.sessions.entry(sid.clone()).or_default();
+        let session = self.sessions.entry(info.id.clone()).or_default();
         session.info = Some(info);
         if let Some(queue) = queue {
             session.attached = true;
-            session.queued = Some(queue);
+            if queue_overflow {
+                Self::forget_queue(&mut self.queued_ids, session);
+            } else {
+                self.queued_ids = self.queued_ids - old_len + queue.len();
+                session.queued = Some(queue);
+            }
         }
-        Ok(())
     }
 
-    fn live_list(&mut self, sessions: Vec<Info>) -> Result<(), InspectError> {
-        // Duplicates and length were checked by project_sessions. Charge the
-        // final set, never the union of two consecutive full lists.
-        let mut next = Tracking::default();
+    fn live_list(&mut self, sessions: Option<Vec<Info>>) {
+        let Some(sessions) = sessions else {
+            self.invalidate(None, None, None);
+            self.sessions.clear();
+            self.queued_ids = 0;
+            return;
+        };
         let mut absent: HashSet<_> = self.sessions.keys().cloned().collect();
         let mut changed = HashSet::new();
         for info in &sessions {
@@ -1166,28 +1353,34 @@ impl ImageBridge {
                 continue;
             }
             absent.remove(&info.id);
-            let old = self.sessions.get(&info.id);
-            if old.is_some_and(|s| s.info.as_ref() != Some(info)) {
+            if self
+                .sessions
+                .get(&info.id)
+                .is_some_and(|s| s.info.as_ref() != Some(info))
+            {
                 changed.insert(info.id.clone());
             }
-            let queue = old.and_then(|s| s.queued.as_deref());
-            next.add(Tracking::measure(&info.id, Some(info), queue))?;
         }
-        if let Some(scope) = &self.scope {
+        if let Some(scope) = &self.scope
+            && (!absent.is_empty() || !changed.is_empty())
+            && !self.image_mids.is_empty()
+        {
             self.store.invalidate_if(scope, |sid, _, _| {
                 absent.contains(sid) || changed.contains(sid)
             });
+            self.image_mids
+                .retain(|sid, _| !absent.contains(sid) && !changed.contains(sid));
         }
         self.disarm(|rpc| {
             matches!(rpc, Rpc::Attach { sid: id, .. } | Rpc::Close(id) if absent.contains(id))
         });
-        self.sessions.retain(|id, _| !absent.contains(id));
+        for id in &absent {
+            self.remove_session(id);
+        }
         for info in sessions.into_iter().filter(|i| i.live) {
             let session = self.sessions.entry(info.id.clone()).or_default();
             session.info = Some(info);
         }
-        self.tracking = next;
-        Ok(())
     }
 }
 
@@ -1384,8 +1577,17 @@ pub(super) mod tests {
         read(bridge.response(msg).unwrap().unwrap())
     }
 
+    fn check_queued(b: &ImageBridge) {
+        let total: usize = b
+            .sessions
+            .values()
+            .map(|s| s.queued.as_ref().map_or(0, Vec::len))
+            .sum();
+        assert_eq!(b.queued_ids, total);
+    }
+
     #[test]
-    fn projection_and_borrow_boundaries() {
+    fn borrow_boundaries_large_history_and_tracking_fallback() {
         let text = answer(2).to_string();
         let plain = UpMessage::text(text.clone());
         let borrowed = parse_image(2, &plain).unwrap();
@@ -1437,57 +1639,67 @@ pub(super) mod tests {
                 Err(InspectError::BadFrame)
             ));
         }
-        let frame = |value: Value| inspect(UpMessage::text(value.to_string()), false);
-        let info = json!({"id":"s","agent":"a","cwd":"/","live":true});
-        assert!(matches!(
-            frame(json!({"kind":"sessions","sessions":[info,info]})),
-            Err(InspectError::BadFrame)
-        ));
-        let items = vec![info; MAX_SESSIONS + 1];
-        assert!(matches!(
-            frame(json!({"result":{"sessions":items}})),
-            Err(InspectError::Limit)
-        ));
-        let events = |sid: &str, count: usize| {
-            let items = vec![json!({"id":"m"}); count];
-            frame(json!({
-                "kind":"event","session_id":sid,"event":{"type":"queue","messages":items}
-            }))
-        };
-        assert!(matches!(
-            events("s", MAX_QUEUE + 1),
-            Err(InspectError::Limit)
-        ));
+
+        // Ordinary list_history RPCs with large session arrays pass through untouched
+        // (both text and binary) and never overwrite or cap live session tracking.
         let mut b = bridge(false, false);
+        let live_grant = grant(&mut b, "m:0:0");
+        let info = json!({"id":"s","agent":"a","cwd":"/","live":true});
+        receive(&mut b, json!({"kind":"sessions", "sessions":[info]}));
+        let large_history: Vec<_> = (0..MAX_SESSIONS + 5)
+            .map(|i| json!({"id":format!("h{i}"), "agent":"a", "cwd":"/", "live":false}))
+            .collect();
+        for (id, binary) in [(10, false), (11, true)] {
+            forward(&mut b, json!({"id":id, "op":"list_history"}));
+            let reply = success(
+                id,
+                json!({"sessions":large_history, "total":MAX_SESSIONS + 5}),
+            );
+            let wire = if binary {
+                UpMessage::binary(serde_json::to_vec(&reply).unwrap())
+            } else {
+                UpMessage::text(reply.to_string())
+            };
+            let forwarded = b.response(wire.clone()).unwrap().unwrap();
+            assert!(payload(&forwarded) == payload(&wire));
+            assert!(b.store.current(&live_grant));
+            assert_eq!(b.sessions.len(), 1);
+        }
+
+        // Duplicate session ids in a real live sessions frame are still malformed.
+        let dup = json!({"kind":"sessions","sessions":[info, info]}).to_string();
+        assert!(b.response(UpMessage::text(dup)).is_err());
+
+        // Overflowing tracking caps invalidates affected images instead of killing ordinary RPCs.
         confirm_watch(&mut b);
-        b.apply(events("s", MAX_QUEUE).unwrap()).unwrap();
-        assert!(matches!(
-            b.apply(events("t", 1).unwrap()),
-            Err(InspectError::Limit)
-        ));
-        b.apply(events("s", 0).unwrap()).unwrap();
-        assert_eq!(b.tracking.ids, 0);
-        let sessions = |prefix: char| {
-            (0..MAX_SESSIONS)
-                .map(|i| Info {
-                    id: format!("{prefix}{i:04}"),
-                    agent: String::new(),
-                    cwd: "x".repeat(2038),
-                    live: true,
-                })
-                .collect::<Vec<_>>()
-        };
-        b.live_list(sessions('a')).unwrap();
-        b.live_list(sessions('b')).unwrap();
-        assert_eq!(b.tracking.bytes, TRACKING_BYTES);
-        reject(&mut b, request(2, "m:0:0"), BUSY);
-        assert!(matches!(
-            b.apply(events("b0000", 1).unwrap()),
-            Err(InspectError::Limit)
-        ));
-        b.closed("b0001");
-        b.apply(events("b0000", 1).unwrap()).unwrap();
-        assert_eq!(b.tracking.bytes, TRACKING_BYTES - 2048 + 1);
+        let held = grant(&mut b, "m:0:0");
+        let big_queue = queue_event("s", json!(vec![json!({"id":"m"}); MAX_QUEUE + 1]));
+        assert_eq!(receive(&mut b, big_queue.clone()), big_queue);
+        assert!(!b.store.current(&held));
+        check_queued(&b);
+
+        let held = grant(&mut b, "m:0:0");
+        let big_list: Vec<_> = (0..MAX_SESSIONS + 1)
+            .map(|i| live_info(&format!("x{i}")))
+            .collect();
+        forward(&mut b, json!({"id":12, "op":"list_sessions"}));
+        let list_reply = success(12, json!({"sessions":big_list}));
+        assert_eq!(receive(&mut b, list_reply.clone()), list_reply);
+        assert!(!b.store.current(&held));
+        assert!(b.sessions.is_empty());
+        check_queued(&b);
+
+        // Non-image delta, part, and message events for other messages leave live grants intact.
+        let kept = grant(&mut b, "m:0:0");
+        for event in [
+            json!({"type":"delta", "message_id":"m", "index":0, "delta":{"type":"text"}}),
+            json!({"type":"part", "message_id":"other", "index":0, "part":{"type":"text"}}),
+            json!({"type":"message", "message":{"id":"other"}}),
+        ] {
+            let frame = json!({"kind":"event", "session_id":"s", "event":event});
+            assert_eq!(receive(&mut b, frame.clone()), frame);
+            assert!(b.store.current(&kept));
+        }
     }
 
     // Hold a successful conversion between store commit and delivery to the pump.
@@ -1499,7 +1711,7 @@ pub(super) mod tests {
             .store
             .prepare_data(&pending, &image.mime, &image.data, image.resource)
             .unwrap();
-        b.converting.insert(id, pending.deadline);
+        b.converting.insert(id, Some(pending.deadline));
         b.jobs.spawn(async move { (pending, Ok(link)) });
     }
 
@@ -1619,23 +1831,25 @@ pub(super) mod tests {
             assert_eq!(GLOBAL_CONVERSIONS.available_permits(), 1);
         };
 
-        // C-local: a third fresh response loses with two global slots idle.
-        assert_eq!(MAX_CONVERSIONS, 2);
-        assert_eq!(GLOBAL_CONVERSIONS.available_permits(), 4);
+        // C-local: a fifth fresh response loses with four global slots idle.
+        assert_eq!(MAX_CONVERSIONS, 4);
+        assert_eq!(GLOBAL_CONVERSIONS.available_permits(), 8);
         let (mut a, mut b, mut d) = (open(), open(), open());
         let (a1, send_a1, left_a1) = park_conversion(&mut a, 11, "a1:0:0").await;
-        ledger(&a, &[11], 3);
         let (a2, send_a2, left_a2) = park_conversion(&mut a, 12, "a2:0:0").await;
-        ledger(&a, &[11, 12], 2);
-        busy(&mut a, 13, "a3:0:0");
-        ledger(&a, &[11, 12], 2);
+        let (a3, send_a3, left_a3) = park_conversion(&mut a, 13, "a3:0:0").await;
+        let (a4, send_a4, left_a4) = park_conversion(&mut a, 14, "a4:0:0").await;
+        ledger(&a, &[11, 12, 13, 14], 4);
+        busy(&mut a, 15, "a5:0:0");
+        ledger(&a, &[11, 12, 13, 14], 4);
 
         // C-global: an idle third bridge cannot convert, but correlation,
         // revocation and the envelope check still precede admission.
         let (b1, send_b1, left_b1) = park_conversion(&mut b, 21, "b1:0:0").await;
-        ledger(&b, &[21], 1);
         let (b2, send_b2, left_b2) = park_conversion(&mut b, 22, "b2:0:0").await;
-        ledger(&b, &[21, 22], 0);
+        let (b3, send_b3, left_b3) = park_conversion(&mut b, 23, "b3:0:0").await;
+        let (b4, send_b4, left_b4) = park_conversion(&mut b, 24, "b4:0:0").await;
+        ledger(&b, &[21, 22, 23, 24], 0);
         ledger(&d, &[], 0);
         busy(&mut d, 31, "d1:0:0");
         ledger(&d, &[], 0);
@@ -1666,11 +1880,18 @@ pub(super) mod tests {
         failed(read(reply), 34, "preview_limit");
         ledger(&d, &[], 0);
 
-        // C-abort: closing A revokes both generations, but the two already
-        // running workers keep their permits until individually released.
-        assert!(store.current(&a1) && store.current(&a2));
+        // C-abort: closing A revokes its generations, while running workers hold permits
+        // until individually released.
+        assert!(
+            store.current(&a1) && store.current(&a2) && store.current(&a3) && store.current(&a4)
+        );
         drop(a);
-        assert!(!store.current(&a1) && !store.current(&a2));
+        assert!(
+            !store.current(&a1)
+                && !store.current(&a2)
+                && !store.current(&a3)
+                && !store.current(&a4)
+        );
         ledger(&d, &[], 0);
         busy(&mut d, 35, "d5:0:0");
         ledger(&d, &[], 0);
@@ -1681,29 +1902,36 @@ pub(super) mod tests {
         busy(&mut d, 37, "d7:0:0");
         ledger(&d, &[36], 0);
 
-        // C-unclaimed: one global slot is free while both local jobs are
-        // still registered. Only B1 can be ready at the first completed().
-        assert!(store.current(&b1) && store.current(&b2));
-        forward(&mut b, request(23, "b1:0:0"));
-        let refusal = receive(&mut b, denied(23, "preview_permission"));
-        failed(refusal, 23, "preview_permission");
+        // C-unclaimed: one global slot is free while all four local jobs are still registered.
+        assert!(
+            store.current(&b1) && store.current(&b2) && store.current(&b3) && store.current(&b4)
+        );
+        forward(&mut b, request(25, "b1:0:0"));
+        let refusal = receive(&mut b, denied(25, "preview_permission"));
+        failed(refusal, 25, "preview_permission");
         assert!(!store.current(&b1) && store.current(&b2));
-        ledger(&b, &[21, 22], 0);
+        ledger(&b, &[21, 22, 23, 24], 0);
         release(send_b1, left_b1).await;
         one_back().await;
-        ledger(&b, &[21, 22], 1);
-        busy(&mut b, 24, "b4:0:0");
-        ledger(&b, &[21, 22], 1);
+        ledger(&b, &[21, 22, 23, 24], 1);
+        busy(&mut b, 26, "b6:0:0");
+        ledger(&b, &[21, 22, 23, 24], 1);
         failed(read(b.completed().await.unwrap()), 21, "preview_unbound");
-        ledger(&b, &[22], 1);
+        ledger(&b, &[22, 23, 24], 1);
         release(send_b2, left_b2).await;
         link(b.completed().await.unwrap(), 22);
-        ledger(&b, &[], 2);
+        release(send_b3, left_b3).await;
+        let _ = read(b.completed().await.unwrap());
+        release(send_b4, left_b4).await;
+        let _ = read(b.completed().await.unwrap());
+        ledger(&b, &[], 4);
         release(send_d6, left_d6).await;
         link(d.completed().await.unwrap(), 36);
-        ledger(&d, &[], 3);
-        release(send_a2, left_a2).await;
-        let all = GLOBAL_CONVERSIONS.acquire_many(4).await.unwrap();
+        ledger(&d, &[], 5);
+        for (send, left) in [(send_a2, left_a2), (send_a3, left_a3), (send_a4, left_a4)] {
+            release(send, left).await;
+        }
+        let all = GLOBAL_CONVERSIONS.acquire_many(8).await.unwrap();
         assert!(GLOBAL_CONVERSIONS.try_acquire().is_err());
         drop(all);
         assert!(store.current(&b2) && store.current(&d6));
@@ -1711,7 +1939,7 @@ pub(super) mod tests {
         assert!(!store.current(&b2) && !store.current(&d6));
 
         let mut fresh = open();
-        ledger(&fresh, &[], 4);
+        ledger(&fresh, &[], 8);
         forward(&mut fresh, request(41, "fresh:0:0"));
         let reply = UpMessage::binary(serde_json::to_vec(&answer(41)).unwrap());
         assert!(matches!(
@@ -1719,7 +1947,60 @@ pub(super) mod tests {
             Ok(Dispatch::Done(None))
         ));
         link(fresh.completed().await.unwrap(), 41);
-        ledger(&fresh, &[], 4);
+        ledger(&fresh, &[], 8);
+    }
+
+    #[tokio::test]
+    async fn pending_and_converting_timeouts_emit_once_and_keep_tunnel_alive() {
+        let mut b = bridge(false, false);
+        let original = grant(&mut b, "m:0:0");
+
+        // Converting timeout emits preview_timeout once, removes id from deadlines,
+        // keeps scope alive, and silently discards the late worker result when it exits.
+        let (_gen, release_slow, left_slow) = park_conversion(&mut b, 50, "slow:0:0").await;
+        b.converting.insert(50, Some(Instant::now()));
+        let timed_out = read(b.completed().await.unwrap());
+        assert_eq!(timed_out["id"], 50);
+        assert_eq!(timed_out["ok"], false);
+        assert_eq!(timed_out["code"], TIMEOUT);
+        assert!(b.nearest_deadline().is_none());
+        assert!(b.converting.contains_key(&50));
+        assert!(b.store.current(&original));
+        assert!(
+            b.request(UpMessage::text(r#"{"id":50,"op":"ping"}"#))
+                .is_err()
+        );
+
+        // completed() must silently reap 50 and return only 51 without a second reply for 50.
+        forward(&mut b, request(51, "fast:0:0"));
+        hold_completion(&mut b, 51);
+        release_slow.send(()).unwrap();
+        assert!(left_slow.await.unwrap());
+        let next = read(b.completed().await.unwrap());
+        assert_eq!(next["id"], 51);
+        assert_eq!(next["ok"], true);
+        assert!(!b.converting.contains_key(&50));
+        assert!(b.converting.is_empty());
+
+        // Fill all MAX_PENDING slots, expire them into discarded: new requests get preview_busy
+        // and completed() never errors with BadFrame.
+        for id in 200..200 + MAX_PENDING as u64 {
+            forward(&mut b, request(id, "m:1:0"));
+        }
+        reject(&mut b, request(500, "m:2:0"), BUSY);
+        for id in 200..200 + MAX_PENDING as u64 {
+            b.pending.get_mut(&id).unwrap().deadline = Instant::now();
+            let reply = read(b.completed().await.unwrap());
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["code"], TIMEOUT);
+        }
+        assert_eq!(b.discarded.len(), MAX_PENDING);
+        reject(&mut b, request(501, "m:2:0"), BUSY);
+        let late = UpMessage::text(answer(200).to_string());
+        assert!(b.response(late).unwrap().is_none());
+        assert_eq!(b.discarded.len(), MAX_PENDING - 1);
+        forward(&mut b, request(501, "m:2:0"));
+        assert!(b.store.current(&original));
     }
 
     #[tokio::test]
@@ -1803,323 +2084,6 @@ pub(super) mod tests {
         json!({"kind":"event", "session_id":sid, "event":{"type":"queue", "messages":messages}})
     }
 
-    fn check_cost(b: &ImageBridge) {
-        let mut total = Tracking::default();
-        for (sid, s) in &b.sessions {
-            let cost = Tracking::measure(sid, s.info.as_ref(), s.queued.as_deref());
-            total.add(cost).unwrap();
-        }
-        assert_eq!(b.tracking.bytes, total.bytes);
-        assert_eq!(b.tracking.ids, total.ids);
-    }
-
-    fn apply_metadata(b: &mut ImageBridge, frame: Value) -> Result<(), InspectError> {
-        let wire = UpMessage::text(frame.to_string());
-        let result = inspect(wire.clone(), false).and_then(|frame| b.apply(frame));
-        check_cost(b);
-        let forwarded = result?.unwrap();
-        assert!(payload(&forwarded) == payload(&wire));
-        Ok(())
-    }
-
-    fn metadata_limit(b: &mut ImageBridge, frame: Value) {
-        let before = (b.sessions.len(), b.tracking.ids, b.tracking.bytes);
-        assert!(matches!(apply_metadata(b, frame), Err(InspectError::Limit)));
-        assert_eq!((b.sessions.len(), b.tracking.ids, b.tracking.bytes), before);
-    }
-
-    fn projection_fields() {
-        // UTF-8 and a JSON escape: neither character count nor wire length is the cap.
-        let field = |bytes: usize| format!("x\n{}", "é".repeat(bytes / 2 - 1));
-        let short = field(256);
-        let id = field(1024);
-        let path = field(8192);
-        let info = json!({"id":id, "agent":path, "cwd":path, "live":true});
-        let frame = json!({
-            "kind":short, "code":short, "session_id":id, "sessions":[info],
-            "change":{"kind":short, "session_id":id, "session":info},
-            "event":{"type":short, "info":info, "message":{"id":id}, "message_id":id},
-            "result":{"session":info, "sessions":[info],
-                      "snapshot":{"info":info, "queued":[{"id":id}]}}
-        });
-        let project = |v: &Value| inspect(UpMessage::text(v.to_string()), false);
-        project(&frame).unwrap();
-        let overflow = |pointer: &str| {
-            let mut next = frame.clone();
-            let value = next.pointer_mut(pointer).unwrap();
-            *value = format!("{}x", value.as_str().unwrap()).into();
-            assert!(
-                matches!(project(&next), Err(InspectError::Limit)),
-                "{pointer}"
-            );
-        };
-        for pointer in [
-            "/kind",
-            "/code",
-            "/session_id",
-            "/change/kind",
-            "/change/session_id",
-            "/event/type",
-            "/event/message/id",
-            "/event/message_id",
-            "/result/snapshot/queued/0/id",
-        ] {
-            overflow(pointer);
-        }
-        for info in [
-            "/sessions/0",
-            "/change/session",
-            "/event/info",
-            "/result/session",
-            "/result/sessions/0",
-            "/result/snapshot/info",
-        ] {
-            for name in ["id", "agent", "cwd"] {
-                overflow(&format!("{info}/{name}"));
-            }
-        }
-
-        let mut b = bridge(false, false);
-        confirm_watch(&mut b);
-        apply_metadata(&mut b, queue_event("s", json!([{"id":id}]))).unwrap();
-        metadata_limit(&mut b, queue_event("s", json!([{"id":format!("{id}x")}])));
-        assert!(b.sessions["s"].queued.as_ref().unwrap()[0].id == id);
-        let remove = |sid: &str, mid: &str| json!({"op":"remove_queued", "id":2, "session_id":sid, "message_id":mid});
-        let extra = format!("{id}x");
-        for invalid in [remove(&extra, &id), remove(&id, &extra)] {
-            assert!(b.request(UpMessage::text(invalid.to_string())).is_err());
-        }
-        forward(&mut b, remove(&id, &id));
-        let image = |sid: &str, mid: &str, digits: usize| {
-            let mut image = request(3, &format!("{mid}:0:{}", "0".repeat(digits)));
-            image["session_id"] = sid.into();
-            image
-        };
-        let digits = 2048 - id.len() - ":0:".len();
-        for invalid in [
-            image(&extra, &id, 1),
-            image(&id, &extra, 1),
-            image(&id, &id, digits + 1),
-        ] {
-            reject(&mut b, invalid, "preview_limit");
-        }
-        forward(&mut b, image(&id, &id, digits));
-        assert!(b.sessions.contains_key(&id));
-        check_cost(&b);
-    }
-
-    fn session_capacity() {
-        let mut b = bridge(false, false);
-        let list = |prefix: char, count: usize| {
-            (0..count)
-                .map(|i| live_info(&format!("{prefix}{i}")))
-                .collect::<Vec<_>>()
-        };
-        let top = |items: Vec<Value>| json!({"kind":"sessions", "sessions":items});
-        let result = |items: Vec<Value>| success(2, json!({"sessions":items}));
-        apply_metadata(&mut b, top(list('a', MAX_SESSIONS))).unwrap();
-        metadata_limit(&mut b, top(list('a', MAX_SESSIONS + 1)));
-        forward(&mut b, json!({"op":"list_sessions", "id":2}));
-        metadata_limit(&mut b, result(list('b', MAX_SESSIONS + 1)));
-        let duplicates = result(vec![live_info("s"), live_info("s")]);
-        assert!(matches!(
-            apply_metadata(&mut b, duplicates),
-            Err(InspectError::BadFrame)
-        ));
-        assert!(b.sessions.contains_key("a0"));
-        apply_metadata(&mut b, result(list('b', MAX_SESSIONS))).unwrap();
-        assert!(!b.sessions.contains_key("a0"));
-        assert_eq!(b.sessions.len(), MAX_SESSIONS);
-
-        let add = json!({
-            "kind":"history_changed", "change":{"kind":"updated", "session":live_info("t")}
-        });
-        metadata_limit(&mut b, add.clone());
-        reject(&mut b, request(3, "m:0:0"), BUSY);
-        apply_metadata(
-            &mut b,
-            json!({
-                "kind":"history_changed", "change":{"kind":"deleted", "session_id":"b0"}
-            }),
-        )
-        .unwrap();
-        forward(&mut b, request(3, "m:0:0"));
-        assert_eq!(b.sessions.len(), MAX_SESSIONS);
-        check_cost(&b);
-        for op in ["close", "delete"] {
-            forward(&mut b, json!({"id":4, "op":op, "session_id":"s"}));
-            apply_metadata(&mut b, success(4, json!({}))).unwrap();
-            assert!(!b.sessions.contains_key("s"));
-            if op == "close" {
-                apply_metadata(&mut b, success(5, json!({"session":live_info("s")}))).unwrap();
-            }
-        }
-        assert!(!b.store.current(&b.pending[&3].generation));
-        apply_metadata(&mut b, add).unwrap();
-        assert_eq!(b.sessions.len(), MAX_SESSIONS);
-    }
-
-    fn queue_and_byte_capacity() {
-        let mut b = bridge(false, false);
-        confirm_watch(&mut b);
-        let attach = |b: &mut ImageBridge, sid: &str| {
-            forward(b, json!({"op":"attach", "session_id":sid, "id":2}));
-        };
-        let snapshot = |info: Value, queued: Vec<Value>| {
-            success(2, json!({"snapshot":{"info":info, "queued":queued}}))
-        };
-        let messages = |count| vec![json!({"id":"m"}); count];
-        attach(&mut b, "s");
-        metadata_limit(&mut b, snapshot(live_info("s"), messages(MAX_QUEUE + 1)));
-        apply_metadata(&mut b, snapshot(live_info("s"), messages(MAX_QUEUE))).unwrap();
-        assert_eq!(b.tracking.ids, MAX_QUEUE);
-        let event = |n| queue_event("s", Value::Array(messages(n)));
-        apply_metadata(&mut b, event(MAX_QUEUE)).unwrap();
-        metadata_limit(&mut b, event(MAX_QUEUE + 1));
-        metadata_limit(&mut b, queue_event("t", json!([{"id":"n"}])));
-        attach(&mut b, "t");
-        metadata_limit(&mut b, snapshot(live_info("t"), messages(1)));
-        assert!(!b.sessions["t"].attached);
-        forward(
-            &mut b,
-            json!({
-                "op":"remove_queued", "id":3, "session_id":"s", "message_id":"m"
-            }),
-        );
-        apply_metadata(&mut b, success(3, json!({"removed":true}))).unwrap();
-        assert_eq!((b.tracking.ids, b.tracking.bytes), (0, 8));
-
-        // Leave one id and 1024 bytes minus both sid keys and their info records.
-        let full = vec![json!({"id":"x".repeat(1024)}); MAX_QUEUE - 1];
-        apply_metadata(&mut b, queue_event("s", Value::Array(full))).unwrap();
-        let last = |size| json!({"id":"y".repeat(size)});
-        let left = 1024 - 8;
-        metadata_limit(&mut b, queue_event("t", json!([last(left + 1)])));
-        apply_metadata(&mut b, queue_event("t", json!([last(left)]))).unwrap();
-        assert_eq!(
-            (b.tracking.ids, b.tracking.bytes),
-            (MAX_QUEUE, TRACKING_BYTES)
-        );
-        let mut unknown = request(4, "m:0:0");
-        unknown["session_id"] = "u".into();
-        reject(&mut b, unknown.clone(), BUSY);
-        assert!(!b.sessions.contains_key("u"));
-        let mut existing = request(7, "m:0:0");
-        existing["session_id"] = "t".into();
-        forward(&mut b, existing);
-        let unchanged = live_info("t");
-        apply_metadata(
-            &mut b,
-            json!({
-                "kind":"event", "session_id":"t", "event":{"type":"info", "info":unchanged}
-            }),
-        )
-        .unwrap();
-        apply_metadata(
-            &mut b,
-            json!({
-                "kind":"history_changed", "change":{"kind":"updated", "session":unchanged}
-            }),
-        )
-        .unwrap();
-        apply_metadata(&mut b, success(5, json!({"session":unchanged}))).unwrap();
-        let mut info = live_info("t");
-        info["cwd"] = "//".into();
-        metadata_limit(
-            &mut b,
-            json!({
-                "kind":"event", "session_id":"t", "event":{"type":"info", "info":info}
-            }),
-        );
-        metadata_limit(
-            &mut b,
-            json!({
-                "kind":"history_changed", "change":{"kind":"updated", "session":info}
-            }),
-        );
-        metadata_limit(&mut b, success(5, json!({"session":info})));
-        metadata_limit(
-            &mut b,
-            json!({"kind":"sessions", "sessions":[info, live_info("s")]}),
-        );
-        forward(&mut b, json!({"op":"list_sessions", "id":6}));
-        metadata_limit(
-            &mut b,
-            success(6, json!({"sessions":[info, live_info("s")]})),
-        );
-        assert_eq!(b.sessions["t"].info.as_ref().unwrap().cwd, "/");
-        attach(&mut b, "t");
-        metadata_limit(&mut b, snapshot(info.clone(), vec![last(left)]));
-        assert!(b.store.current(&b.pending[&7].generation));
-        attach(&mut b, "t");
-        apply_metadata(&mut b, snapshot(info, vec![last(left - 1)])).unwrap();
-        assert!(b.sessions["t"].attached);
-        assert!(!b.store.current(&b.pending[&7].generation));
-        assert_eq!(
-            (b.tracking.ids, b.tracking.bytes),
-            (MAX_QUEUE, TRACKING_BYTES)
-        );
-        apply_metadata(
-            &mut b,
-            json!({
-                "kind":"event", "session_id":"s", "event":{"type":"closed"}
-            }),
-        )
-        .unwrap();
-        assert_eq!((b.tracking.ids, b.tracking.bytes), (1, 1024 - 4));
-        forward(&mut b, unknown);
-        check_cost(&b);
-        assert_eq!(b.tracking.bytes, 1024 - 3);
-    }
-
-    #[tokio::test]
-    async fn tracking_and_projection_at_real_caps() {
-        assert_eq!(
-            (MAX_SESSIONS, MAX_QUEUE, TRACKING_BYTES),
-            (4096, 8192, 8 << 20)
-        );
-        assert_eq!(MAX_PENDING, 32);
-        projection_fields();
-        session_capacity();
-        queue_and_byte_capacity();
-
-        let mut b = bridge(false, false);
-        let ordinary = |id: u64| json!({"op":"get_config", "id":id});
-        for id in 1..=4096 {
-            forward(&mut b, ordinary(id));
-        }
-        assert!(
-            b.request(UpMessage::text(ordinary(4097).to_string()))
-                .is_err()
-        );
-        assert_eq!(b.ordinary.len(), 4096);
-        receive(&mut b, denied(1, BUSY));
-        forward(&mut b, ordinary(4097));
-
-        // Hold one committed job without touching the process-wide conversion pool.
-        let first = 4098;
-        for id in first..first + 32 {
-            forward(&mut b, request(id, "m:0:0"));
-        }
-        hold_completion(&mut b, first);
-        assert_eq!((b.pending.len(), b.jobs.len()), (31, 1));
-        let next = first + 32;
-        reject(&mut b, request(next, "m:0:0"), BUSY);
-        assert_eq!(read(b.completed().await.unwrap())["ok"], true);
-        forward(&mut b, request(next, "m:0:0"));
-        for id in first + 1..=next {
-            b.pending.get_mut(&id).unwrap().deadline = Instant::now();
-            let timeout = read(b.completed().await.unwrap());
-            assert_eq!(timeout["id"], id);
-            assert_eq!(timeout["code"], TIMEOUT);
-        }
-        assert_eq!((b.ordinary.len(), b.discarded.len()), (4096, 32));
-        forward(&mut b, request(next + 1, "m:0:0"));
-        b.pending.get_mut(&(next + 1)).unwrap().deadline = Instant::now();
-        assert!(b.completed().await.is_err());
-        assert_eq!(b.discarded.len(), 32);
-    }
-
     #[tokio::test]
     async fn queue_baseline_requires_continuous_coverage() {
         let on = |id: u64| json!({"op":"watch_all", "enabled":true, "id":id});
@@ -2133,20 +2097,20 @@ pub(super) mod tests {
         forward(&mut b, attach.clone());
         receive(&mut b, snapshot.clone());
         receive(&mut b, next.clone());
-        check_cost(&b);
-        assert_eq!(b.tracking.ids, 2);
+        check_queued(&b);
+        assert_eq!(b.queued_ids, 2);
         forward(&mut b, on(3));
         for _ in 0..2 {
             forward(&mut b, detach.clone());
             assert!(b.sessions["s"].queued.is_none());
-            check_cost(&b);
+            check_queued(&b);
         }
         forward(&mut b, off.clone());
         receive(&mut b, watch_ack(3));
         assert!(!b.watch_confirmed);
         assert_eq!(receive(&mut b, next.clone()), next);
         assert!(b.sessions["s"].queued.is_none());
-        check_cost(&b);
+        check_queued(&b);
 
         forward(&mut b, on(4));
         forward(&mut b, on(5));
@@ -2174,7 +2138,7 @@ pub(super) mod tests {
         let removed = grant(&mut b, "m:0:0");
         receive(&mut b, success(9, json!({"removed":true})));
         assert!(!b.store.current(&removed)); // trailing queue did not disarm remove
-        check_cost(&b);
+        check_queued(&b);
 
         forward(&mut b, request(10, "m:0:0"));
         hold_completion(&mut b, 10);
@@ -2193,9 +2157,9 @@ pub(super) mod tests {
         receive(&mut b, watch_ack(12));
         receive(&mut b, snapshot.clone());
         assert!(b.sessions["s"].attached && b.store.current(&fresh));
-        assert_eq!(b.tracking.ids, 2);
+        assert_eq!(b.queued_ids, 2);
         forward(&mut b, off.clone());
-        check_cost(&b);
+        check_queued(&b);
         let neighbor = grant(&mut b, "n:0:0");
         receive(&mut b, empty.clone());
         assert!(!b.store.current(&fresh) && b.store.current(&neighbor));
@@ -2203,10 +2167,10 @@ pub(super) mod tests {
         receive(&mut b, next.clone());
         forward(&mut b, detach.clone());
         assert!(!b.store.current(&neighbor));
-        assert_eq!(b.tracking.ids, 2);
+        assert_eq!(b.queued_ids, 2);
         forward(&mut b, off);
-        assert_eq!(b.tracking.ids, 0);
-        check_cost(&b);
+        assert_eq!(b.queued_ids, 0);
+        check_queued(&b);
 
         // No continuous observer: neither the event nor the raced snapshot is a baseline.
         forward(&mut b, attach.clone());
@@ -2217,19 +2181,19 @@ pub(super) mod tests {
         let full = queue_event("s", json!(vec![json!({"id":"dup"}); MAX_QUEUE]));
         receive(&mut b, full.clone());
         assert!(!b.store.current(&stale));
-        check_cost(&b);
+        check_queued(&b);
         let tail = queue_event("unknown", json!([{"id":"m"}]));
-        let frame = inspect(UpMessage::text(tail.to_string()), false).unwrap();
-        assert!(matches!(b.apply(frame), Err(InspectError::Limit)));
-        check_cost(&b);
+        assert_eq!(receive(&mut b, tail.clone()), tail);
+        assert!(!b.sessions.contains_key("unknown"));
+        check_queued(&b);
         forward(&mut b, detach.clone());
         assert_eq!(receive(&mut b, tail.clone()), tail);
         assert!(!b.sessions.contains_key("unknown"));
-        check_cost(&b);
+        check_queued(&b);
         confirm_watch(&mut b);
         receive(&mut b, full);
-        assert_eq!(b.tracking.ids, MAX_QUEUE);
-        check_cost(&b);
+        assert_eq!(b.queued_ids, MAX_QUEUE);
+        check_queued(&b);
 
         // A matching attach, not its request or a same-info event, ends the gap.
         let mut b = bridge(false, false);
@@ -2241,7 +2205,7 @@ pub(super) mod tests {
         forward(&mut b, detach);
         receive(&mut b, info.clone());
         assert!(!b.sessions["s"].attached && b.sessions["s"].queued.is_none());
-        check_cost(&b);
+        check_queued(&b);
         // Distinct keys: committing one must not retire another by order alone.
         let signed = grant(&mut b, "m:0:0");
         forward(&mut b, request(3, "pending:0:0"));
@@ -2265,7 +2229,7 @@ pub(super) mod tests {
             assert!(!b.store.current(old));
         }
         assert!(b.sessions["s"].attached && b.sessions["s"].queued.as_ref().unwrap().is_empty());
-        check_cost(&b);
+        check_queued(&b);
         let replacement = grant(&mut b, "pending:0:0");
         let late = receive(&mut b, answer(3));
         assert_eq!(late["id"], 3);
@@ -2277,7 +2241,7 @@ pub(super) mod tests {
         forward(&mut b, attach.clone());
         receive(&mut b, snapshot.clone());
         assert!(b.store.current(&replacement));
-        check_cost(&b);
+        check_queued(&b);
 
         // A first baseline need not follow detach or be empty. A watch ACK
         // supplies info, not the queue that was missed before observation.
@@ -2293,16 +2257,16 @@ pub(super) mod tests {
             let full = json!({"info":live_info("s"), "queued":[{"id":"n"}]});
             receive(&mut b, success(2, json!({"snapshot":full})));
             assert!(!b.store.current(&old));
-            assert_eq!(b.sessions["s"].queued.as_ref().unwrap()[0].id, "n");
-            check_cost(&b);
+            assert_eq!(b.sessions["s"].queued.as_ref().unwrap()[0], "n");
+            check_queued(&b);
 
             forward(&mut b, attach.clone());
             receive(&mut b, next.clone());
             let after_event = grant(&mut b, "m:0:0");
             receive(&mut b, snapshot.clone());
             assert!(b.store.current(&after_event));
-            assert_eq!(b.tracking.ids, 2);
-            check_cost(&b);
+            assert_eq!(b.queued_ids, 2);
+            check_queued(&b);
         }
     }
 
@@ -2505,14 +2469,6 @@ pub(super) mod tests {
         let late = UpMessage::text(denied(4, ERR_READ_ONLY).to_string());
         assert!(bridge.response(late).unwrap().is_none());
         assert!(bridge.store.current(&newer));
-
-        for id in 200..200 + MAX_PENDING as u64 {
-            forward(&mut bridge, request(id, "m:1:0"));
-            bridge.pending.get_mut(&id).unwrap().deadline = Instant::now();
-            assert_eq!(read(bridge.completed().await.unwrap())["id"], id);
-        }
-        bridge.pending.get_mut(&5).unwrap().deadline = Instant::now();
-        assert!(bridge.completed().await.is_err());
     }
 
     async fn marked_reply(b: &mut ImageBridge, id: u64, marker: Value, slow: bool) -> Value {
@@ -2547,12 +2503,14 @@ pub(super) mod tests {
         assert!(bridge.pending[&2].retry);
         forward(&mut bridge, request(3, "m:g:0"));
         forward(&mut bridge, request(4, "n:g:0"));
-        for id in [3, 2] {
+        forward(&mut bridge, request(5, "o:g:0"));
+        forward(&mut bridge, request(6, "p:g:0"));
+        for id in [3, 2, 4, 5] {
             let data = serde_json::to_vec(&answer(id)).unwrap();
             assert_eq!(image_hint(&data), Some(id));
             assert!(bridge.response(UpMessage::binary(data)).unwrap().is_none());
         }
-        assert_eq!(receive(&mut bridge, answer(4))["code"], BUSY);
+        assert_eq!(receive(&mut bridge, answer(6))["code"], BUSY);
         receive(
             &mut bridge,
             json!({
@@ -2561,14 +2519,14 @@ pub(super) mod tests {
             }),
         );
         let mut ids = HashSet::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let frame = read(bridge.completed().await.unwrap());
             let id = frame["id"].as_u64().unwrap();
             assert!(ids.insert(id));
             assert!(!frame.to_string().contains("data"));
             match id {
                 2 => assert_eq!(frame["code"], UNBOUND),
-                3 => assert_eq!(
+                3 | 4 | 5 => assert_eq!(
                     frame["result"]["image"]["scope"].as_str().unwrap().len(),
                     64
                 ),
