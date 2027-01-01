@@ -1,6 +1,7 @@
 //! Global shared LRU cache and Cookie-authenticated HTTP delivery for authorized chat images.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,36 @@ fn stable_object_id(role: AccessRole, mime: &str, data: &[u8]) -> String {
     to_hex(&digest)
 }
 
+struct BudgetedBytes {
+    data: Vec<u8>,
+    charged: usize,
+    live_bytes: Arc<AtomicUsize>,
+}
+
+impl BudgetedBytes {
+    fn new(data: Vec<u8>, live_bytes: Arc<AtomicUsize>) -> Self {
+        let charged = data.len();
+        live_bytes.fetch_add(charged, Ordering::AcqRel);
+        Self {
+            data,
+            charged,
+            live_bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for BudgetedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for BudgetedBytes {
+    fn drop(&mut self) {
+        self.live_bytes.fetch_sub(self.charged, Ordering::AcqRel);
+    }
+}
+
 struct CachedObject {
     bytes: Bytes,
     mime: &'static str,
@@ -137,6 +168,7 @@ struct BindCode {
     origin: String,
     role: AccessRole,
     expires: Instant,
+    closed: CancellationToken,
 }
 
 struct CookieEntry {
@@ -170,7 +202,8 @@ impl StoreInner {
     }
 
     fn prune(&mut self, now: Instant) {
-        self.codes.retain(|_, code| code.expires > now);
+        self.codes
+            .retain(|_, code| code.expires > now && !code.closed.is_cancelled());
         self.cookies.retain(|_, cookie| cookie.expires > now);
         let mut freed = 0;
         self.objects.retain(|_, obj| {
@@ -241,6 +274,7 @@ impl StoreInner {
 
 pub(crate) struct ImageStore {
     inner: Mutex<StoreInner>,
+    live_bytes: Arc<AtomicUsize>,
     max_objects: usize,
     max_bytes: usize,
 }
@@ -253,9 +287,14 @@ impl ImageStore {
     fn with_limits(max_objects: usize, max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(StoreInner::new()),
+            live_bytes: Arc::new(AtomicUsize::new(0)),
             max_objects,
             max_bytes,
         }
+    }
+
+    fn live_bytes(&self) -> usize {
+        self.live_bytes.load(Ordering::Acquire)
     }
 
     fn prune(&self, now: Instant) {
@@ -282,7 +321,7 @@ impl ImageStore {
         encoded: &str,
         resource: Option<ResourceVariant>,
     ) -> Result<Link, ImageError> {
-        if request.deadline <= Instant::now() {
+        if request.deadline <= Instant::now() || request.closed.is_cancelled() {
             return Err(ImageError::Unbound);
         }
         if (request.readonly && request.markdown)
@@ -319,10 +358,13 @@ impl ImageStore {
         let bind = random_hex();
         let bind_digest: [u8; 32] = Sha256::digest(&bind).into();
         let now = Instant::now();
-        if request.deadline <= now {
+        if request.deadline <= now || request.closed.is_cancelled() {
             return Err(ImageError::Unbound);
         }
         let mut inner = self.inner.lock().unwrap();
+        if request.closed.is_cancelled() {
+            return Err(ImageError::Unbound);
+        }
         inner.prune(now);
         let tick = inner.next_tick();
         if let Some(existing) = inner.objects.get_mut(&object) {
@@ -336,17 +378,19 @@ impl ImageStore {
                 return Err(ImageError::Busy);
             }
             while inner.objects.len() >= self.max_objects
-                || inner.total_bytes + size > self.max_bytes
+                || inner.total_bytes.saturating_add(size) > self.max_bytes
+                || self.live_bytes().saturating_add(size) > self.max_bytes
             {
                 if !inner.evict_lru_object() {
                     return Err(ImageError::Busy);
                 }
             }
+            let bytes = Bytes::from_owner(BudgetedBytes::new(data, Arc::clone(&self.live_bytes)));
             inner.total_bytes += size;
             inner.objects.insert(
                 object.clone(),
                 CachedObject {
-                    bytes: Bytes::from(data),
+                    bytes,
                     mime,
                     etag,
                     stable,
@@ -362,6 +406,7 @@ impl ImageStore {
                 origin: request.origin.clone(),
                 role,
                 expires: now + BIND_TTL,
+                closed: request.closed.clone(),
             },
         );
         Ok(Link {
@@ -373,13 +418,37 @@ impl ImageStore {
         })
     }
 
-    fn bind_code(&self, code: &str, origin: &str, now: Instant) -> Option<String> {
+    fn bind_code(
+        &self,
+        code: &str,
+        origin: &str,
+        existing_cookie: Option<&str>,
+        existing_digests: &[[u8; 32]],
+        now: Instant,
+    ) -> Option<String> {
         let digest: [u8; 32] = Sha256::digest(code).into();
         let mut inner = self.inner.lock().unwrap();
         inner.prune(now);
         let entry = inner.codes.remove(&digest)?;
-        if entry.expires <= now || !entry.origin.eq_ignore_ascii_case(origin) {
+        if entry.expires <= now
+            || entry.closed.is_cancelled()
+            || !entry.origin.eq_ignore_ascii_case(origin)
+        {
             return None;
+        }
+        if let Some(current) = existing_cookie {
+            let current_digest: [u8; 32] = Sha256::digest(current).into();
+            if let Some(cookie) = inner.cookies.get_mut(&current_digest)
+                && cookie.expires > now
+                && cookie.origin.eq_ignore_ascii_case(&entry.origin)
+                && cookie.role == entry.role
+            {
+                cookie.expires = now + COOKIE_TTL;
+                return Some(current.to_owned());
+            }
+        }
+        for old_digest in existing_digests {
+            inner.cookies.remove(old_digest);
         }
         let token = random_hex();
         let token_digest: [u8; 32] = Sha256::digest(&token).into();
@@ -392,6 +461,20 @@ impl ImageStore {
             },
         );
         Some(token)
+    }
+
+    fn revoke_cookies(&self, digests: &[[u8; 32]], origin: &str, now: Instant) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.prune(now);
+        for digest in digests {
+            let matches_origin = inner
+                .cookies
+                .get(digest)
+                .is_some_and(|cookie| cookie.origin.eq_ignore_ascii_case(origin));
+            if matches_origin {
+                inner.cookies.remove(digest);
+            }
+        }
     }
 
     fn get(
@@ -474,7 +557,14 @@ fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
-fn address(req: &Request, tls: bool, bind: bool) -> Option<(&str, String)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    Bind,
+    Logout,
+    Serve,
+}
+
+fn address(req: &Request, tls: bool, endpoint: Endpoint) -> Option<(&str, String)> {
     let uri = req.uri();
     if uri.query().is_some() || uri.authority().is_some() {
         return None;
@@ -483,13 +573,18 @@ fn address(req: &Request, tls: bool, bind: bool) -> Option<(&str, String)> {
     if tail.contains('/') {
         return None;
     }
-    let valid_tail = if bind { tail == "bind" } else { hex_id(tail) };
+    let valid_tail = match endpoint {
+        Endpoint::Bind => tail == "bind",
+        Endpoint::Logout => tail == "logout",
+        Endpoint::Serve => hex_id(tail),
+    };
     if !valid_tail {
         return None;
     }
     let headers = req.headers();
     let host = single(headers, "host")?;
-    if bind || headers.contains_key(header::ORIGIN) {
+    let is_post = endpoint != Endpoint::Serve;
+    if is_post || headers.contains_key(header::ORIGIN) {
         let origin = single(headers, "origin")?;
         if !origin_matches_host(origin, host, tls) {
             return None;
@@ -497,8 +592,9 @@ fn address(req: &Request, tls: bool, bind: bool) -> Option<(&str, String)> {
     }
     let allowed =
         |name, expected| !headers.contains_key(name) || single(headers, name) == Some(expected);
+    let expected_dest = if is_post { "empty" } else { "image" };
     if !allowed("sec-fetch-site", "same-origin")
-        || !allowed("sec-fetch-dest", if bind { "empty" } else { "image" })
+        || !allowed("sec-fetch-dest", expected_dest)
         || headers.contains_key(header::RANGE)
         || (headers.contains_key("sec-fetch-mode")
             && single(headers, "sec-fetch-mode")? == "navigate")
@@ -548,9 +644,16 @@ fn is_json_content_type(value: &str) -> bool {
     true
 }
 
+fn set_cookie_header(value: &str, max_age: u64, tls: bool) -> String {
+    let secure = if tls { "; Secure" } else { "" };
+    format!(
+        "{COOKIE_NAME}={value}; Path={PREFIX}; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+    )
+}
+
 pub(crate) async fn bind(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let tls = state.hosts.tls();
-    let Some((_, origin)) = address(&req, tls, true) else {
+    let Some((_, origin)) = address(&req, tls, Endpoint::Bind) else {
         return denied();
     };
     if req.method() != Method::POST
@@ -559,6 +662,8 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, req: Request) -> Re
     {
         return denied();
     }
+    let existing_value = credential_value(req.headers()).map(str::to_owned);
+    let existing_digests = all_credential_digests(req.headers());
     let Ok(Ok(body)) = tokio::time::timeout(BIND_TTL, to_bytes(req.into_body(), 256)).await else {
         return denied();
     };
@@ -572,14 +677,16 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, req: Request) -> Re
     if !hex_id(&body.bind) || state.shutdown.is_cancelled() {
         return denied();
     }
-    let Some(value) = state.images.bind_code(&body.bind, &origin, Instant::now()) else {
+    let Some(value) = state.images.bind_code(
+        &body.bind,
+        &origin,
+        existing_value.as_deref(),
+        &existing_digests,
+        Instant::now(),
+    ) else {
         return denied();
     };
-    let secure = if tls { "; Secure" } else { "" };
-    let cookie = format!(
-        "{COOKIE_NAME}={value}; Path={PREFIX}; HttpOnly; SameSite=Strict; Max-Age={}{secure}",
-        COOKIE_TTL.as_secs()
-    );
+    let cookie = set_cookie_header(&value, COOKIE_TTL.as_secs(), tls);
     (
         StatusCode::NO_CONTENT,
         [
@@ -591,7 +698,29 @@ pub(crate) async fn bind(State(state): State<Arc<AppState>>, req: Request) -> Re
         .into_response()
 }
 
-fn credential(headers: &HeaderMap) -> Option<[u8; 32]> {
+pub(crate) async fn logout(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let tls = state.hosts.tls();
+    let Some((_, origin)) = address(&req, tls, Endpoint::Logout) else {
+        return denied();
+    };
+    if req.method() != Method::POST || state.shutdown.is_cancelled() {
+        return denied();
+    }
+    let digests = all_credential_digests(req.headers());
+    state.images.revoke_cookies(&digests, &origin, Instant::now());
+    let cookie = set_cookie_header("", 0, tls);
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::SET_COOKIE, cookie),
+        ],
+        (),
+    )
+        .into_response()
+}
+
+fn credential_value(headers: &HeaderMap) -> Option<&str> {
     let is_target = |name: &[u8]| name == COOKIE_NAME.as_bytes();
     let mut found = None;
     for header in headers.get_all(header::COOKIE) {
@@ -612,10 +741,37 @@ fn credential(headers: &HeaderMap) -> Option<[u8; 32]> {
             if found.is_some() || !hex_id(value) {
                 return None;
             }
-            found = Some(Sha256::digest(value).into());
+            found = Some(value);
         }
     }
     found
+}
+
+fn all_credential_digests(headers: &HeaderMap) -> Vec<[u8; 32]> {
+    let is_target = |name: &[u8]| name == COOKIE_NAME.as_bytes();
+    let mut digests = Vec::new();
+    for header in headers.get_all(header::COOKIE) {
+        for raw in header.as_bytes().split(|&b| b == b';') {
+            let pair = raw.trim_ascii();
+            let Some(eq) = pair.iter().position(|&b| b == b'=') else {
+                continue;
+            };
+            if !is_target(pair[..eq].trim_ascii()) {
+                continue;
+            }
+            let Ok(value) = std::str::from_utf8(pair[eq + 1..].trim_ascii()) else {
+                continue;
+            };
+            if hex_id(value) {
+                digests.push(Sha256::digest(value).into());
+            }
+        }
+    }
+    digests
+}
+
+fn credential(headers: &HeaderMap) -> Option<[u8; 32]> {
+    credential_value(headers).map(|value| Sha256::digest(value).into())
 }
 
 fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
@@ -633,7 +789,7 @@ pub(crate) async fn serve(State(state): State<Arc<AppState>>, req: Request) -> R
     if req.method() != Method::GET || state.shutdown.is_cancelled() {
         return denied();
     }
-    let Some((object, origin)) = address(&req, state.hosts.tls(), false) else {
+    let Some((object, origin)) = address(&req, state.hosts.tls(), Endpoint::Serve) else {
         return denied();
     };
     let Some(digest) = credential(req.headers()) else {
@@ -692,6 +848,7 @@ mod tests {
             uploaded_slot: !markdown,
             retry,
             deadline: Instant::now() + Duration::from_secs(60),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -814,7 +971,7 @@ mod tests {
             )
             .unwrap();
         let now = Instant::now();
-        let cookie = store.bind_code(&a.bind, ORIGIN, now).unwrap();
+        let cookie = store.bind_code(&a.bind, ORIGIN, None, &[], now).unwrap();
         let digest: [u8; 32] = Sha256::digest(&cookie).into();
 
         // Touch `a` so `b` becomes least recently used.
@@ -840,6 +997,74 @@ mod tests {
         let inner = store.inner.lock().unwrap();
         assert!(inner.objects.is_empty());
         assert_eq!(inner.total_bytes, 0);
+        drop(inner);
+        assert_eq!(store.live_bytes(), 0);
+    }
+
+    #[test]
+    fn in_flight_get_holds_memory_budget_until_dropped() {
+        let store = ImageStore::with_limits(4, PNG_A.len() * 2);
+        let a = store
+            .prepare_data(
+                &pending(false, false, false),
+                "image/png",
+                &STANDARD.encode(PNG_A),
+                None,
+            )
+            .unwrap();
+        let b = store
+            .prepare_data(
+                &pending(false, false, false),
+                "image/png",
+                &STANDARD.encode(PNG_B),
+                None,
+            )
+            .unwrap();
+        let now = Instant::now();
+        let cookie = store.bind_code(&a.bind, ORIGIN, None, &[], now).unwrap();
+        let digest: [u8; 32] = Sha256::digest(&cookie).into();
+
+        // Simulate slow HTTP GET responses retaining cloned Bytes across eviction and expiry.
+        let (_, _, _, held_a) = store.get(&a.object, ORIGIN, &digest, now).unwrap();
+        let (_, _, _, held_b) = store.get(&b.object, ORIGIN, &digest, now).unwrap();
+        assert_eq!(store.live_bytes(), PNG_A.len() * 2);
+
+        // Both entries are live in flight: even after cache eviction, inserting C must fail
+        // rather than exceeding max_bytes.
+        assert!(matches!(
+            store.prepare_data(
+                &pending(false, false, false),
+                "image/png",
+                &STANDARD.encode(PNG_C),
+                None,
+            ),
+            Err(ImageError::Busy)
+        ));
+        assert_eq!(store.inner.lock().unwrap().total_bytes, 0);
+        assert_eq!(store.live_bytes(), PNG_A.len() * 2);
+
+        // Dropping one slow GET frees its budgeted bytes so C can be admitted.
+        drop(held_a);
+        assert_eq!(store.live_bytes(), PNG_B.len());
+        let c = store
+            .prepare_data(
+                &pending(false, false, false),
+                "image/png",
+                &STANDARD.encode(PNG_C),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.live_bytes(), PNG_B.len() + PNG_C.len());
+
+        // Expiring C does not release live_bytes while a GET still holds it.
+        let (_, _, _, held_c) = store.get(&c.object, ORIGIN, &digest, now).unwrap();
+        store.prune(now + IDLE_TTL + Duration::from_secs(1));
+        assert_eq!(store.inner.lock().unwrap().total_bytes, 0);
+        assert_eq!(store.live_bytes(), PNG_B.len() + PNG_C.len());
+
+        drop(held_b);
+        drop(held_c);
+        assert_eq!(store.live_bytes(), 0);
     }
 
     #[test]
@@ -1074,6 +1299,160 @@ mod tests {
             .unwrap();
         assert_eq!(
             serve(State(state.clone()), cross_get).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn cookie_reuse_role_switch_logout_and_closed_tunnel_bind() {
+        let store = Arc::new(ImageStore::new());
+        let state = test_app_state(store.clone());
+        let encoded = STANDARD.encode(PNG_A);
+
+        let owner_a = store
+            .prepare_data(&pending(false, false, false), "image/png", &encoded, None)
+            .unwrap();
+        let owner_b = store
+            .prepare_data(&pending(false, false, false), "image/png", &encoded, None)
+            .unwrap();
+        let obs_a = store
+            .prepare_data(
+                &pending(true, false, false),
+                "image/png",
+                &encoded,
+                Some(ResourceVariant::ObserverV1),
+            )
+            .unwrap();
+
+        let bind_req = |code: &str, cookie: Option<&str>| {
+            let mut builder = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("{PREFIX}bind"))
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder
+                .body(Body::from(format!(r#"{{"bind":"{code}"}}"#)))
+                .unwrap()
+        };
+
+        // Initial owner bind issues a cookie.
+        let first = bind(State(state.clone()), bind_req(&owner_a.bind, None)).await;
+        assert_eq!(first.status(), StatusCode::NO_CONTENT);
+        let owner_cookie = first.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned();
+
+        // Rebinding with the same (origin, role) reuses the exact same cookie value.
+        let req = bind_req(&owner_b.bind, Some(&owner_cookie));
+        let second = bind(State(state.clone()), req).await;
+        assert_eq!(second.status(), StatusCode::NO_CONTENT);
+        let reused_cookie = second.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned();
+        assert_eq!(reused_cookie, owner_cookie);
+
+        // Switching role (owner -> observer) revokes the old owner cookie and issues a new one.
+        let req = bind_req(&obs_a.bind, Some(&owner_cookie));
+        let switched = bind(State(state.clone()), req).await;
+        assert_eq!(switched.status(), StatusCode::NO_CONTENT);
+        let obs_cookie = switched.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split_once(';')
+            .unwrap()
+            .0
+            .to_owned();
+        assert_ne!(obs_cookie, owner_cookie);
+
+        let owner_url = format!("{PREFIX}{}", owner_a.object);
+        let obs_url = format!("{PREFIX}{}", obs_a.object);
+        let get_req = |url: &str, cookie: &str| {
+            axum::http::Request::builder()
+                .uri(url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        let req = get_req(&owner_url, &owner_cookie);
+        assert_eq!(
+            serve(State(state.clone()), req).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let req = get_req(&obs_url, &obs_cookie);
+        assert_eq!(
+            serve(State(state.clone()), req).await.status(),
+            StatusCode::OK
+        );
+
+        // A bind code from a closed tunnel is rejected and cannot overwrite the active cookie.
+        let closed_req = pending(false, false, false);
+        let closed_token = closed_req.closed.clone();
+        let stale_owner = store
+            .prepare_data(&closed_req, "image/png", &encoded, None)
+            .unwrap();
+        closed_token.cancel();
+        let req = bind_req(&stale_owner.bind, Some(&obs_cookie));
+        assert_eq!(
+            bind(State(state.clone()), req).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let req = get_req(&obs_url, &obs_cookie);
+        assert_eq!(
+            serve(State(state.clone()), req).await.status(),
+            StatusCode::OK
+        );
+
+        // Cross-origin logout is rejected without revoking the cookie.
+        let cross_logout = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PREFIX}logout"))
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::ORIGIN, "http://evil.example")
+            .header(header::COOKIE, obs_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            logout(State(state.clone()), cross_logout).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let req = get_req(&obs_url, &obs_cookie);
+        assert_eq!(
+            serve(State(state.clone()), req).await.status(),
+            StatusCode::OK
+        );
+
+        // Same-origin POST /api/image/v1/logout revokes the server token and clears the Cookie.
+        let logout_req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PREFIX}logout"))
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, obs_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let logout_res = logout(State(state.clone()), logout_req).await;
+        assert_eq!(logout_res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(logout_res.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            logout_res.headers()[header::SET_COOKIE],
+            "ref_img=; Path=/api/image/v1/; HttpOnly; SameSite=Strict; Max-Age=0"
+        );
+        let req = get_req(&obs_url, &obs_cookie);
+        assert_eq!(
+            serve(State(state.clone()), req).await.status(),
             StatusCode::NOT_FOUND
         );
     }

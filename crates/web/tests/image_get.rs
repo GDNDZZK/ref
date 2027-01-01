@@ -395,6 +395,72 @@ async fn cookie_auth_security_and_role_isolation() {
             .header("Cookie", &owner_cookie),
     )
     .await;
+    let get_logout = web
+        .http
+        .get(web.url("/api/image/v1/logout"))
+        .header("Cookie", &owner_cookie);
+    assert_denied(get_logout).await;
+
+    // Rebinding with the same (origin, role) reuses the existing cookie value for HTTP cache hits.
+    let owner_link_2 = owner.link(3, GOAL, GIF2, false, None).await;
+    let rebind = web
+        .http
+        .post(web.url("/api/image/v1/bind"))
+        .header("Origin", web.origin())
+        .header("Cookie", &owner_cookie)
+        .json(&json!({"bind": owner_link_2.bind}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebind.status(), 204);
+    let reused = rebind.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(reused, owner_cookie);
+
+    // Switching role (owner -> observer) revokes the old owner cookie immediately.
+    let obs_link_2 = observer.link(3, STORED, GIF, false, Some("observer-v1")).await;
+    let switched = web
+        .http
+        .post(web.url("/api/image/v1/bind"))
+        .header("Origin", web.origin())
+        .header("Cookie", &owner_cookie)
+        .json(&json!({"bind": obs_link_2.bind}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switched.status(), 204);
+    let switched_cookie = switched.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_ne!(switched_cookie, owner_cookie);
+    assert_denied(owner_link.get(&web, &owner_cookie)).await;
+    let switched_ok = obs_link_2.get(&web, &switched_cookie).send().await.unwrap();
+    assert_eq!(switched_ok.status(), 200);
+
+    // POST /api/image/v1/logout revokes the token server-side and clears the browser Cookie.
+    let logged_out = web
+        .http
+        .post(web.url("/api/image/v1/logout"))
+        .header("Origin", web.origin())
+        .header("Cookie", &switched_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), 204);
+    assert_eq!(logged_out.headers()["cache-control"], "no-store");
+    assert_eq!(
+        logged_out.headers()["set-cookie"],
+        "ref_img=; Path=/api/image/v1/; HttpOnly; SameSite=Strict; Max-Age=0"
+    );
+    assert_denied(obs_link_2.get(&web, &switched_cookie)).await;
 }
 
 #[tokio::test]
@@ -420,4 +486,19 @@ async fn tls_bind_sets_secure_cookie_and_enforces_https_origin() {
     let res = link.get(&web, &cookie).send().await.unwrap();
     assert_eq!(res.status(), 200);
     assert_eq!(res.bytes().await.unwrap().as_ref(), GIF);
+
+    let logged_out = web
+        .http
+        .post(web.url("/api/image/v1/logout"))
+        .header("Origin", web.origin())
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), 204);
+    assert_eq!(
+        logged_out.headers()["set-cookie"],
+        "ref_img=; Path=/api/image/v1/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
+    );
+    assert_denied(link.get(&web, &cookie)).await;
 }

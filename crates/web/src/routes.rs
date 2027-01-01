@@ -112,6 +112,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(PING_PATH, get(ping))
         .route(WS_PATH, get(tunnel::ws_handler))
         .route("/api/image/v1/bind", post(image_get::bind))
+        .route("/api/image/v1/logout", post(image_get::logout))
         .route("/api/image/v1/{object}", get(image_get::serve))
         .fallback(get(static_file))
         .layer(middleware::from_fn_with_state(state.clone(), guard::guard))

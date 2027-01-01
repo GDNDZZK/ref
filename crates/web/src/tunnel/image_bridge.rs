@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use super::{BadFrame, UpMessage};
 use crate::image_get::{ImageStore, Link, ResourceVariant};
@@ -38,6 +39,7 @@ pub(crate) struct PendingImage {
     pub(crate) uploaded_slot: bool,
     pub(crate) retry: bool,
     pub(crate) deadline: Instant,
+    pub(crate) closed: CancellationToken,
 }
 
 pub(super) enum Direction {
@@ -251,10 +253,12 @@ pub(super) struct ImageBridge {
     /// has been emitted and we are only waiting for the worker to exit and free its permit.
     converting: HashMap<u64, Option<Instant>>,
     jobs: JoinSet<Conversion>,
+    closed: CancellationToken,
 }
 
 impl Drop for ImageBridge {
     fn drop(&mut self) {
+        self.closed.cancel();
         self.jobs.abort_all();
     }
 }
@@ -271,6 +275,7 @@ impl ImageBridge {
             discarded: HashSet::new(),
             converting: HashMap::new(),
             jobs: JoinSet::new(),
+            closed: CancellationToken::new(),
         }
     }
 
@@ -377,6 +382,7 @@ impl ImageBridge {
             uploaded_slot,
             retry: client.web_retry.unwrap_or(false),
             deadline: Instant::now() + REQUEST_TIMEOUT,
+            closed: self.closed.clone(),
         };
         self.pending.insert(id, request);
         // Only forward the actual server RPC. web_retry belongs to this bridge alone.
