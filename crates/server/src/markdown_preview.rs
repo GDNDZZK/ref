@@ -131,7 +131,7 @@ impl Binding {
         Ok(())
     }
 
-    fn position(&self, st: &SessionState) -> Result<(u64, MidLocation)> {
+    fn check_meta(&self, st: &SessionState) -> Result<()> {
         self.check_subscription()?;
         if st.closed
             || !Arc::ptr_eq(&self.cfg, &st.cfg)
@@ -140,16 +140,32 @@ impl Binding {
         {
             return Err(Unbound);
         }
+        Ok(())
+    }
+
+    fn position(&self, st: &SessionState) -> Result<(u64, MidLocation)> {
+        self.check_meta(st)?;
         Ok((
             st.window_start_seq,
             st.unique_mid(&self.mid).ok_or(Unbound)?,
         ))
     }
 
-    /// Each independent check may find the text in a different window, but
-    /// no single lookup may switch sources across its blocking read.
-    fn current_text(&self) -> Result<String> {
-        let (window, location) = self.position(&self.session.lock())?;
+    /// Resolve message text and cache its `(window, location, window_len)` so subsequent
+    /// rechecks stay O(1) without rescanning the full window or repeating DB prefix lookups.
+    fn resolve(&self) -> Result<(String, u64, MidLocation, usize)> {
+        let (window, location, msg_len) = {
+            let st = self.session.lock();
+            let (window, location) = self.position(&st)?;
+            let msg_len = st.messages.len();
+            if window == 0
+                && let MidLocation::Message(i) = location
+            {
+                let text = self.text(&st.messages[i])?.to_owned();
+                return Ok((text, 0, location, msg_len));
+            }
+            (window, location, msg_len)
+        };
         let sid = &self.session.id;
         let store = &self.hub.store;
         let disk = match location {
@@ -169,7 +185,21 @@ impl Binding {
             _ => return Err(Unbound),
         };
         let st = self.session.lock();
-        if self.position(&st)? != (window, location) {
+        self.check_meta(&st)?;
+        let queues_clear = st.queue.iter().all(|m| m.id != self.mid)
+            && st
+                .handoff_queue
+                .as_ref()
+                .is_none_or(|q| q.iter().all(|m| m.id != self.mid));
+        let unchanged = st.window_start_seq == window
+            && st.messages.len() == msg_len
+            && queues_clear
+            && match location {
+                MidLocation::Message(i) => st.messages.get(i).is_some_and(|m| m.id == self.mid),
+                MidLocation::Absent => true,
+                MidLocation::Queued(_) => false,
+            };
+        if !unchanged && self.position(&st)? != (window, location) {
             return Err(Unbound);
         }
         let message = match location {
@@ -177,17 +207,46 @@ impl Binding {
             MidLocation::Absent => disk.as_ref().ok_or(Unbound)?,
             MidLocation::Queued(_) => return Err(Unbound),
         };
-        self.text(message).map(str::to_owned)
+        let text = self.text(message)?.to_owned();
+        Ok((text, window, location, st.messages.len()))
+    }
+
+    fn current_text(&self) -> Result<String> {
+        self.resolve().map(|(text, _, _, _)| text)
     }
 }
 
 struct Preview {
     binding: Binding,
     text: String,
+    resolved: Option<(u64, MidLocation, usize)>,
 }
 
 impl Preview {
     fn recheck(&self) -> Result<()> {
+        if let Some((window, location, msg_len)) = self.resolved {
+            let st = self.binding.session.lock();
+            self.binding.check_meta(&st)?;
+            let queues_clear = st.queue.iter().all(|m| m.id != self.binding.mid)
+                && st
+                    .handoff_queue
+                    .as_ref()
+                    .is_none_or(|q| q.iter().all(|m| m.id != self.binding.mid));
+            if st.window_start_seq == window && st.messages.len() == msg_len && queues_clear {
+                return match location {
+                    MidLocation::Message(i) => {
+                        let msg = st.messages.get(i).ok_or(Unbound)?;
+                        if self.binding.text(msg)? == self.text {
+                            Ok(())
+                        } else {
+                            Err(Unbound)
+                        }
+                    }
+                    MidLocation::Absent => Ok(()),
+                    MidLocation::Queued(_) => Err(Unbound),
+                };
+            }
+        }
         if self.binding.current_text()? != self.text {
             return Err(Unbound);
         }
@@ -219,9 +278,16 @@ pub(crate) async fn get(
     };
     let digest = digest.to_owned();
     let (preview, src) = blocking(move || {
-        let text = binding.current_text()?;
+        let (text, window, location, msg_len) = binding.resolve()?;
         let src = bound_source(&text, &digest)?;
-        Ok((Arc::new(Preview { binding, text }), src))
+        Ok((
+            Arc::new(Preview {
+                binding,
+                text,
+                resolved: Some((window, location, msg_len)),
+            }),
+            src,
+        ))
     })
     .await?;
     let bytes = match classify(&src)? {
@@ -232,7 +298,6 @@ pub(crate) async fn get(
         Source::File(path) => {
             let p = preview.clone();
             blocking(move || {
-                p.recheck()?;
                 let b = &p.binding;
                 let opts = &b.hub.opts;
                 if opts.is_mock && opts.sandbox_cwd.is_none() {
@@ -346,6 +411,7 @@ async fn same_markdown_text_is_not_identity() {
     let preview = Preview {
         binding,
         text: text.into(),
+        resolved: None,
     };
     assert!(preview.recheck().is_ok());
     crate::ops::persist(&hub, &session);

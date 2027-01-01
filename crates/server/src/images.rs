@@ -151,16 +151,41 @@ fn images_mut(messages: &mut [ChatMessage]) -> impl Iterator<Item = &mut ImageDa
         })
 }
 
-/// Aggregate base64 budget for newly materialized attachments, before provider clamping.
+/// Aggregate base64 budget for newly materialized attachments after per-model resizing.
 const MAX_ATTACHMENT_BASE64: usize = 96 * 1024 * 1024;
+const IMAGE_BUDGET_OMITTED: &str = "[older image omitted: request image budget exceeded]";
 
 /// Resolve only the human attachment slots. No worker, file access or re-encoding
-/// for ordinary text, tool images, goal images or legacy inline history.
+/// for ordinary text, non-vision models without path disclosure, tool images, goal images or
+/// legacy inline history.
 pub(crate) async fn prepare_attachments(
     store: crate::store::Store,
     draft: ChatDraft,
     cfg: Arc<ref_config::Config>,
     agent: Option<String>,
+    provider: &Provider,
+    model: &Model,
+) -> Result<Vec<ChatMessage>, String> {
+    prepare_attachments_with_budget(
+        store,
+        draft,
+        cfg,
+        agent,
+        provider,
+        model,
+        MAX_ATTACHMENT_BASE64,
+    )
+    .await
+}
+
+async fn prepare_attachments_with_budget(
+    store: crate::store::Store,
+    draft: ChatDraft,
+    cfg: Arc<ref_config::Config>,
+    agent: Option<String>,
+    provider: &Provider,
+    model: &Model,
+    budget: usize,
 ) -> Result<Vec<ChatMessage>, String> {
     use base64::Engine as _;
 
@@ -169,16 +194,55 @@ pub(crate) async fn prepare_attachments(
         slots,
         scope: _,
     } = draft;
-    if slots.is_empty() {
+    if slots.is_empty() || (!model.images && agent.is_none()) {
         return Ok(messages);
     }
+    let caps = learned(&provider.id).min(base_caps(provider, model));
+    let has_caps = model.images && caps != NO_CAPS;
+    let total_vision = if has_caps {
+        images_mut(&mut messages).count()
+    } else {
+        0
+    };
+    let max_dim = if total_vision > MANY_IMAGE_THRESHOLD {
+        caps.max_dim.min(caps.many_dim)
+    } else {
+        caps.max_dim
+    };
+    let max_b64 = caps.max_b64;
+
     attachments::work_for_model(store, move |depot| {
-        let mut remaining = MAX_ATTACHMENT_BASE64;
-        // An insertion must not move a slot we have yet to visit.
+        let mut remaining = budget;
+        let mut kept_vision = 0usize;
+        // Iterate newest-to-oldest so recent images are prioritized when budget is tight
+        // and inserting path markers does not shift indices of slots not yet visited.
         for slot in slots.into_iter().rev() {
             let ChatMessage::User(parts) = &mut messages[slot.chat] else {
                 return Err(Failure::Invalid);
             };
+            let vision = matches!(parts[slot.part], UserContent::Image(_));
+            if !vision {
+                if let Some(agent) = &agent
+                    && let Some(depot) = depot
+                    && let Some(uri) = depot.model_uri(&slot.key, &cfg, agent)
+                {
+                    parts[slot.part] = UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
+                }
+                continue;
+            }
+
+            if remaining == 0 && kept_vision > 0 {
+                parts[slot.part] = UserContent::Text(IMAGE_BUDGET_OMITTED.into());
+                if let Some(agent) = &agent
+                    && let Some(depot) = depot
+                    && let Some(uri) = depot.model_uri(&slot.key, &cfg, agent)
+                {
+                    let marker = UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
+                    parts.insert(slot.part, marker);
+                }
+                continue;
+            }
+
             let read = depot.ok_or(Failure::Unavailable).and_then(|d| {
                 let bytes = d.read(&slot.key)?;
                 Ok((d, bytes))
@@ -191,29 +255,38 @@ pub(crate) async fn prepare_attachments(
                     continue;
                 }
             };
-            let vision = matches!(parts[slot.part], UserContent::Image(_));
-            if vision {
-                let mut image = ImageData::new(
-                    slot.key.mime(),
-                    base64::engine::general_purpose::STANDARD.encode(bytes),
-                );
-                if cfg.images_auto_resize {
+
+            let mut image = ImageData::new(
+                slot.key.mime(),
+                base64::engine::general_purpose::STANDARD.encode(bytes),
+            );
+            if cfg.images_auto_resize {
+                image = ref_tools::imgfit::fit_image_data(&image).unwrap_or(image);
+            }
+            if has_caps
+                && let Some(small) = ref_tools::imgfit::clamp_image_data(&image, max_dim, max_b64)
+            {
+                image = small;
+            }
+
+            let fits = image.data.len() <= remaining;
+            if fits || kept_vision == 0 {
+                if !fits {
                     image = ref_tools::imgfit::fit_image_data(&image).unwrap_or(image);
                 }
-                remaining = remaining
-                    .checked_sub(image.data.len())
-                    .ok_or(Failure::Limit)?;
+                remaining = remaining.saturating_sub(image.data.len());
+                kept_vision += 1;
                 parts[slot.part] = UserContent::Image(image);
+            } else {
+                remaining = 0;
+                parts[slot.part] = UserContent::Text(IMAGE_BUDGET_OMITTED.into());
             }
+
             if let Some(agent) = &agent
                 && let Some(uri) = depot.model_uri(&slot.key, &cfg, agent)
             {
                 let marker = UserContent::Text(format!("![image{}]({uri})", slot.ordinal));
-                if vision {
-                    parts.insert(slot.part, marker);
-                } else {
-                    parts[slot.part] = marker;
-                }
+                parts.insert(slot.part, marker);
             }
         }
         Ok(messages)
@@ -416,5 +489,67 @@ mod tests {
         assert!(!learn(&p, &m, e), "already known");
         assert_eq!(learned("learn-unit").max_b64, with_headroom(5242880));
         assert!(!learn(&p, &m, "bad request"));
+    }
+
+    #[tokio::test]
+    async fn prepare_attachments_skips_non_vision_and_evicts_oldest_over_budget() {
+        use crate::session::user_message;
+        use ref_proto::MessageSource;
+
+        let dir = std::env::temp_dir().join(format!("ref-img-test-{}", crate::util::random_hex(8)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::new(dir.clone());
+        let depot = store.attachments().unwrap();
+        let img1 = depot.publish(png(40, 40)).unwrap();
+        let img2 = depot.publish(png(40, 40)).unwrap();
+        let m1 = user_message(MessageSource::Human, "older".into(), vec![img1]);
+        let m2 = user_message(MessageSource::Human, "newer".into(), vec![img2]);
+        let history = vec![m1, m2];
+        let cfg = Arc::new(ref_config::Config::default());
+        let (p, mut m) = setup(ApiKind::OpenAIChat, "gpt-x");
+
+        // 1. Non-vision + no agent path skips depot/disk completely (even after store is closed).
+        m.images = false;
+        let draft_nv = crate::convert::draft(&history, false);
+        assert_eq!(draft_nv.slots.len(), 2);
+        let nv_msgs = prepare_attachments_with_budget(
+            store.clone(),
+            draft_nv,
+            cfg.clone(),
+            None,
+            &p,
+            &m,
+            MAX_ATTACHMENT_BASE64,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nv_msgs.len(), 2);
+
+        // 2. Vision with tight budget keeps newest image and replaces older image with placeholder
+        //    instead of failing the entire turn.
+        m.images = true;
+        let draft_v = crate::convert::draft(&history, true);
+        let v_msgs = prepare_attachments_with_budget(
+            store.clone(),
+            draft_v,
+            cfg,
+            None,
+            &p,
+            &m,
+            10, // tiny budget: keeps newest image, evicts older to placeholder
+        )
+        .await
+        .unwrap();
+        let ChatMessage::User(older_parts) = &v_msgs[0] else {
+            panic!("expected user message");
+        };
+        let ChatMessage::User(newer_parts) = &v_msgs[1] else {
+            panic!("expected user message");
+        };
+        assert!(older_parts.iter().any(|p| matches!(p, UserContent::Text(t) if t == IMAGE_BUDGET_OMITTED)));
+        assert!(newer_parts.iter().any(|p| matches!(p, UserContent::Image(_))));
+
+        let _ = store.close();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

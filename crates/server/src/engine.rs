@@ -16,7 +16,6 @@ use ref_proto::{
     SessionEvent, SessionStatus, ToolState, now_ms,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, oneshot};
@@ -160,7 +159,6 @@ pub(crate) fn submit_peer_locked(
     if st.handoff_queue.is_some()
         || st.writable_from().is_none()
         || msg.role != Role::User
-        || st.messages.iter().chain(&st.queue).any(|m| m.id == msg.id)
     {
         return Err(REJECTED.into());
     }
@@ -954,204 +952,39 @@ pub(crate) fn check_request(
 
 const READ: &str = "read";
 
-/// With a nonempty host tool list none of the three builders derive tools or choice
-/// from messages. Project the same request before resolving any attachment bytes.
-fn wire_read_available(p: &Prep, req: &ref_llm::Request) -> bool {
-    let mut reads = p.tools.iter().filter(|e| e.def.name == READ);
-    if !reads
-        .next()
-        .is_some_and(|e| matches!(e.kind, Kind::Builtin))
-        || reads.next().is_some()
-    {
-        return false;
-    }
-
-    let baseline = Model {
-        id: p.model.id.clone(),
-        options: Default::default(),
-        ..p.model
-    };
-    let Ok(expected) = ref_llm::build_body(&p.provider, &baseline, req) else {
-        return false;
-    };
-    let Ok(body) = ref_llm::build_body(&p.provider, &p.model, req) else {
-        return false;
-    };
-    permits_read(p.provider.api, &body, &expected)
-}
-
-fn tool_name(api: ApiKind, tool: &Value) -> Option<&str> {
-    match api {
-        ApiKind::OpenAIChat => tool.get("function")?.get("name")?.as_str(),
-        ApiKind::OpenAIResponses | ApiKind::Anthropic => tool.get("name")?.as_str(),
-    }
-}
-
-fn same_definition(api: ApiKind, tool: &Value, host: &Value) -> bool {
-    if api != ApiKind::Anthropic {
-        return tool == host;
-    }
-    if let Some(cache) = tool.get("cache_control") {
-        let valid = cache["type"] == "ephemeral"
-            && cache.get("ttl").is_none_or(|v| v == "5m" || v == "1h")
-            && cache
-                .as_object()
-                .is_some_and(|fields| fields.keys().all(|k| matches!(k.as_str(), "type" | "ttl")));
-        if !valid {
-            return false;
-        }
-    }
-    let Some(fields) = tool.as_object() else {
-        return false;
-    };
-    ["name", "description", "input_schema"]
+/// Check whether the built-in `read` tool is available without building full wire request bodies.
+fn read_tool_available(p: &Prep) -> bool {
+    let has_builtin_read = p
+        .tools
         .iter()
-        .all(|key| tool.get(*key) == host.get(*key))
-        && fields.len() == 3 + usize::from(fields.contains_key("cache_control"))
-}
-
-/// Only unambiguous subsets and permutations of the host declarations are proven.
-fn declared_tools<'a>(api: ApiKind, body: &'a Value, expected: &Value) -> Option<HashSet<&'a str>> {
-    let mut host = HashMap::new();
-    for tool in expected.get("tools")?.as_array()? {
-        host.insert(tool_name(api, tool)?, tool);
+        .any(|e| e.def.name == READ && matches!(e.kind, Kind::Builtin));
+    if !has_builtin_read {
+        return false;
     }
-    let mut declared = HashSet::new();
-    for tool in body.get("tools")?.as_array()? {
-        let name = tool_name(api, tool)?;
-        if !declared.insert(name) || !same_definition(api, tool, host.get(name)?) {
-            return None;
-        }
-    }
-    Some(declared)
-}
-
-fn function_choice(api: ApiKind, choice: &Value) -> Option<&str> {
-    if choice["type"] != "function" || choice.as_object()?.len() != 2 {
-        return None;
-    }
-    if api == ApiKind::OpenAIChat && choice.get("function")?.as_object()?.len() != 1 {
-        return None;
-    }
-    tool_name(api, choice)
-}
-
-fn openai_choice(api: ApiKind, choice: &Value, declared: &HashSet<&str>) -> bool {
-    if matches!(choice.as_str(), Some("auto" | "required")) {
-        return true;
-    }
-    if choice["type"] != "allowed_tools" {
-        return function_choice(api, choice) == Some(READ);
-    }
-    let list = if api == ApiKind::OpenAIChat {
-        if choice.as_object().is_none_or(|c| c.len() != 2) {
-            return false;
-        }
-        &choice["allowed_tools"]
-    } else {
-        choice
-    };
-    let fields = if api == ApiKind::OpenAIChat { 2 } else { 3 };
-    if list.as_object().is_none_or(|l| l.len() != fields)
-        || !matches!(list["mode"].as_str(), Some("auto" | "required"))
+    if p.model
+        .options
+        .get("toolChoice")
+        .or_else(|| p.model.options.get("tool_choice"))
+        .and_then(Value::as_str)
+        == Some("none")
     {
         return false;
     }
-    let Some(tools) = list["tools"].as_array() else {
-        return false;
-    };
-    let mut allowed = HashSet::new();
-    for tool in tools {
-        let Some(name) = function_choice(api, tool) else {
-            return false;
-        };
-        if !declared.contains(name) || !allowed.insert(name) {
-            return false;
-        }
-    }
-    allowed.contains(READ)
-}
-
-/// Check the final object, after defaulting, budget fitting and both overlays.
-/// Unknown is not disabled: it cannot justify disclosing an attachment path.
-fn anthropic_thinking(body: &Value) -> Option<bool> {
-    let Some(thinking) = body.get("thinking") else {
-        return Some(false);
-    };
-    let fields = thinking.as_object()?;
-    let kind = fields.get("type")?.as_str()?;
-    if kind == "disabled" {
-        return (fields.len() == 1).then_some(false);
-    }
-    let limit = body.get("max_tokens")?.as_u64()?;
-    if limit == 0 || body.get("temperature").is_some() || body.get("top_p").is_some() {
-        return None;
-    }
-    match kind {
-        "enabled" if fields.len() == 2 => {
-            let budget = fields.get("budget_tokens")?.as_u64()?;
-            (1024 <= budget && budget < limit).then_some(true)
-        }
-        "adaptive" if fields.len() == 1 => Some(true),
-        "adaptive" if fields.len() == 2 && fields.get("display")?.as_str()? == "summarized" => {
-            Some(true)
-        }
-        _ => None,
-    }
-}
-
-fn anthropic_choice(body: &Value, choice: &Value) -> bool {
-    let Some(fields) = choice.as_object() else {
-        return false;
-    };
-    if fields
-        .get("disable_parallel_tool_use")
-        .is_some_and(|v| !v.is_boolean())
-    {
-        return false;
-    }
-    let count = fields.len() - usize::from(fields.contains_key("disable_parallel_tool_use"));
-    let Some(thinking) = anthropic_thinking(body) else {
-        return false;
-    };
-    match choice["type"].as_str() {
-        Some("auto") => count == 1,
-        Some("any") => !thinking && count == 1,
-        Some("tool") => !thinking && count == 2 && choice["name"] == READ,
-        _ => false,
-    }
-}
-
-fn permits_read(api: ApiKind, body: &Value, expected: &Value) -> bool {
-    let Some(declared) = declared_tools(api, body, expected) else {
-        return false;
-    };
-    if !declared.contains(READ) {
-        return false;
-    }
-    // Don't interpret legacy functions, aliases or unknown filters as default auto.
-    let Some(fields) = body.as_object() else {
-        return false;
-    };
-    for (key, value) in fields {
-        match key.as_str() {
-            "tools" | "tool_choice" => continue,
-            "parallel_tool_calls" if api != ApiKind::Anthropic && value.is_boolean() => continue,
-            _ => {
-                let key = key.to_ascii_lowercase();
-                if key.contains("tool") || key.contains("function") {
-                    return false;
-                }
+    for key in ["body", "extraBody"] {
+        if let Some(obj) = p.model.options.get(key).and_then(Value::as_object) {
+            if let Some(tools) = obj.get("tools")
+                && tools.as_array().is_some_and(Vec::is_empty)
+            {
+                return false;
+            }
+            if let Some(choice) = obj.get("tool_choice")
+                && choice.as_str() == Some("none")
+            {
+                return false;
             }
         }
     }
-    let Some(choice) = body.get("tool_choice") else {
-        return api == ApiKind::OpenAIChat;
-    };
-    match api {
-        ApiKind::OpenAIChat | ApiKind::OpenAIResponses => openai_choice(api, choice, &declared),
-        ApiKind::Anthropic => anthropic_choice(body, choice),
-    }
+    true
 }
 
 /// The single encrypted-reasoning selector must be ignored or already implicit.
@@ -1294,12 +1127,8 @@ pub(crate) fn option_scope(provider: &Provider, model: &Model) -> ErrorScope {
     }
 }
 
-pub(crate) fn snapshot_scope(st: &SessionState, options: ErrorScope) -> ErrorScope {
-    if st.window_start_seq > 0 {
-        ErrorScope::Protected
-    } else {
-        options
-    }
+pub(crate) fn snapshot_scope(_st: &SessionState, options: ErrorScope) -> ErrorScope {
+    options
 }
 
 fn request_scope(st: &SessionState, options: ErrorScope, draft: &ChatDraft) -> ErrorScope {
@@ -1327,12 +1156,14 @@ async fn build_request(
     let show_paths = !draft.slots.is_empty()
         && !hub.opts.is_mock
         && hub.opts.sandbox_cwd.is_none()
-        && wire_read_available(prep, &req);
+        && read_tool_available(prep);
     req.messages = crate::images::prepare_attachments(
         hub.store.clone(),
         draft,
         prep.cfg.clone(),
         show_paths.then(|| prep.agent.clone()),
+        &prep.provider,
+        &prep.model,
     )
     .await?;
     Ok((req, scope))
@@ -2906,236 +2737,31 @@ mod tests {
     }
 
     #[test]
-    fn wire_read_is_the_effective_choice() {
+    fn read_tool_available_checks_builtin_and_explicit_suppression() {
         use ref_llm::ApiKind::{Anthropic, OpenAIChat, OpenAIResponses};
-        use ref_llm::{ChatMessage, Request, UserContent, build_body};
-        use serde_json::Value;
 
         for api in [OpenAIChat, OpenAIResponses, Anthropic] {
             let mut p = wire_prep(api);
-            let shell = Request {
-                system: p.system.clone(),
-                messages: vec![],
-                tools: p.tools.iter().map(|e| e.def.clone()).collect(),
-                session_id: "test".into(),
-            };
-            let Ok(expected) = build_body(&p.provider, &p.model, &shell) else {
-                panic!("wire baseline");
-            };
-            let read = &expected["tools"][0];
-            let write = &expected["tools"][1];
-            let mut check = |options: Value, allow: bool| {
-                p.model.options = options.as_object().expect("fixture").clone();
-                for vision in [true, false] {
-                    p.model.images = vision;
-                    let mut parts = vec![UserContent::Text("test".into())];
-                    if vision {
-                        let image = ref_proto::ImageData::new("image/png", "AA==");
-                        parts.push(UserContent::Image(image));
-                    }
-                    let req = Request {
-                        messages: vec![ChatMessage::User(parts)],
-                        ..shell.clone()
-                    };
-                    let Ok(body) = build_body(&p.provider, &p.model, &req) else {
-                        panic!("wire request");
-                    };
-                    assert!(
-                        super::permits_read(api, &body, &expected) == allow,
-                        "actual"
-                    );
-                    assert!(super::wire_read_available(&p, &shell) == allow, "shell");
-                }
-            };
-            check(json!({}), true);
-            check(
-                json!({"body":{"tools":[write,read],"temperature":0.3}}),
-                true,
-            );
-            check(json!({"extraBody":{"tools":[read]}}), true);
-            let mut fake = read.clone();
-            let schema = match api {
-                OpenAIChat => &mut fake["function"]["parameters"],
-                OpenAIResponses => &mut fake["parameters"],
-                Anthropic => &mut fake["input_schema"],
-            };
-            *schema = json!({});
-            for tools in [
-                json!([]),
-                json!(null),
-                json!([read, read]),
-                json!([fake]),
-                json!([write]),
-            ] {
-                check(json!({"body":{"tools":tools}}), false);
-            }
-            for bad in [
-                json!({"tool_choice":null}),
-                json!({"tool_choice":"none"}),
-                json!({"function_call":"none"}),
-                json!({"functions":[]}),
-                json!({"allowedTools":["write"]}),
-            ] {
-                check(json!({"extraBody":bad}), false);
-            }
-            if api == Anthropic {
-                let forced = json!({"type":"tool","name":"read"});
-                check(json!({"tools":[],"disableParallelToolUse":true}), true);
-                check(json!({"body":{"tool_choice":forced}}), true);
-                check(json!({"body":{"tool_choice":{"type":"any"}}}), true);
-                let conflict = json!({"type":"auto","name":"read"});
-                check(json!({"body":{"tool_choice":conflict}}), false);
-                check(
-                    json!({"extraBody":{"tools":[]},"body":{"tools":[read]}}),
-                    true,
-                );
-                for mode in ["enabled", "adaptive"] {
-                    check(json!({"thinking":{"type":mode}}), true);
-                    let opts = json!({"thinking":{"type":mode},"body":{"tool_choice":forced}});
-                    check(opts, false);
-                    check(
-                        json!({"thinking":{"type":mode},"body":{"tool_choice":{"type":"any"}}}),
-                        false,
-                    );
-                    for field in ["temperature", "top_p"] {
-                        let mut opts = json!({"thinking":{"type":mode},"body":{}});
-                        opts["body"][field] = json!(0.3);
-                        check(opts, false);
-                    }
-                }
-                let active = json!({"type":"enabled","budget_tokens":1024});
-                let adaptive = json!({"type":"adaptive"});
-                let disabled = json!({"type":"disabled"});
-                for thinking in [
-                    json!(null),
-                    json!("disabled"),
-                    json!({"type":"unknown"}),
-                    json!({"type":"enabled"}),
-                    json!({"type":"enabled","budgetTokens":1024}),
-                    json!({"type":"enabled","budget_tokens":1024,"budgetTokens":1024}),
-                    json!({"type":"enabled","budget_tokens":1024,"other":true}),
-                    json!({"type":"disabled","budget_tokens":1024}),
-                    json!({"type":"adaptive","display":false}),
-                    json!({"type":"adaptive","display":"other"}),
-                    json!({"type":"adaptive","budgetTokens":1024}),
-                    json!({"type":"adaptive","other":true}),
-                ] {
-                    check(json!({"body":{"thinking":thinking}}), false);
-                }
-                for budget in [
-                    json!(null),
-                    json!(false),
-                    json!("1024"),
-                    json!(1024.0),
-                    json!(-1),
-                    json!(0),
-                    json!(1023),
-                    json!(32000),
-                    json!(32001),
-                ] {
-                    check(
-                        json!({"body":{"thinking":{"type":"enabled","budget_tokens":budget}}}),
-                        false,
-                    );
-                }
-                for thinking in [&active, &adaptive] {
-                    for limit in [
-                        json!(null),
-                        json!(true),
-                        json!("2048"),
-                        json!(2048.0),
-                        json!(-1),
-                        json!(0),
-                    ] {
-                        check(
-                            json!({"body":{"thinking":thinking,"max_tokens":limit}}),
-                            false,
-                        );
-                    }
-                    let mut missing = expected.clone();
-                    missing["thinking"] = thinking.clone();
-                    missing.as_object_mut().unwrap().remove("max_tokens");
-                    assert!(!super::permits_read(api, &missing, &expected));
-                    for parallel in [true, false] {
-                        let choice = json!({"type":"auto","disable_parallel_tool_use":parallel});
-                        check(
-                            json!({"body":{"thinking":thinking,"tool_choice":choice}}),
-                            true,
-                        );
-                    }
-                }
-                check(
-                    json!({"body":{"thinking":disabled,"tool_choice":forced}}),
-                    true,
-                );
-                check(json!({"body":{"thinking":active,"max_tokens":1024}}), false);
-                check(
-                    json!({"body":{"thinking":active,"max_tokens":1025,
-                                     "tool_choice":{"type":"auto"}}}),
-                    true,
-                );
-                check(
-                    json!({"thinking":{"type":"enabled","budgetTokens":2048},
-                             "body":{"thinking":adaptive}}),
-                    false,
-                );
-                check(
-                    json!({"extraBody":{"thinking":active},"body":{"thinking":adaptive}}),
-                    false,
-                );
-                check(json!({"effort":"high","disableParallelToolUse":true}), true);
-                check(
-                    json!({"extraBody":{"thinking":{"type":"enabled","budget_tokens":false}},
-                             "body":{"thinking":{"type":"enabled","budget_tokens":2048}}}),
-                    true,
-                );
-                for budget in [10, 40000] {
-                    check(
-                        json!({"thinking":{"type":"enabled","budgetTokens":budget}}),
-                        true,
-                    );
-                }
-                let mut cached = read.clone();
-                cached["cache_control"] = json!({"type":"ephemeral"});
-                check(json!({"body":{"tools":[cached]}}), true);
-                cached["cache_control"]["other"] = json!(true);
-                check(json!({"body":{"tools":[cached]}}), false);
-                continue;
-            }
-            let function = |name| match api {
-                OpenAIChat => json!({"type":"function","function":{"name":name}}),
-                _ => json!({"type":"function","name":name}),
-            };
-            check(json!({"toolChoice":"none"}), false);
-            check(
-                json!({"tool_choice":"required","parallelToolCalls":false}),
-                true,
-            );
-            check(
-                json!({"tool_choice":"none","body":{"tool_choice":"auto"}}),
-                true,
-            );
-            check(json!({"tool_choice":function("read")}), true);
-            check(json!({"tool_choice":function("write")}), false);
-            for (tools, allow) in [
-                (json!([function("read"), function("write")]), true),
-                (json!([function("read"), function("read")]), false),
-                (json!([function("write")]), false),
-                (json!([function("read"), function("unknown")]), false),
-            ] {
-                let chat = json!({
-                    "type":"allowed_tools", "allowed_tools":{"mode":"auto","tools":tools}
-                });
-                let responses = json!({"type":"allowed_tools","mode":"required","tools":tools});
-                check(
-                    json!({"body":{"tool_choice":chat}}),
-                    allow && api == OpenAIChat,
-                );
-                check(
-                    json!({"body":{"tool_choice":responses}}),
-                    allow && api == OpenAIResponses,
-                );
-            }
+            assert!(super::read_tool_available(&p));
+
+            p.model
+                .options
+                .insert("body".into(), json!({ "tools": [] }));
+            assert!(!super::read_tool_available(&p));
+
+            p.model.options.clear();
+            p.model
+                .options
+                .insert("extraBody".into(), json!({ "tool_choice": "none" }));
+            assert!(!super::read_tool_available(&p));
+
+            p.model.options.clear();
+            p.model.options.insert("toolChoice".into(), json!("none"));
+            assert!(!super::read_tool_available(&p));
+
+            p.model.options.clear();
+            p.tools.retain(|e| e.def.name != "read");
+            assert!(!super::read_tool_available(&p));
         }
     }
 

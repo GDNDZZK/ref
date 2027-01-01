@@ -279,27 +279,36 @@ async fn summarize(
     let model_label = format!("{}/{}", cs.provider.id, cs.model.id);
     let retry_now = s.lock().run.as_ref().map(|r| r.retry_now.clone());
     let mut current_note: Option<String> = None;
-    loop {
-        // Re-read the original bindings on every attempt, never a previous clamp's
-        // output. The compaction agent receives no host-injected paths.
-        let draft = crate::convert::draft(&history, cs.model.images);
-        scope = scope.join(draft.scope);
-        let mut messages =
-            crate::images::prepare_attachments(hub.store.clone(), draft, prep.cfg.clone(), None)
-                .await?;
-        if cancel.is_cancelled() {
-            return Err(ABORTED.into());
-        }
-        messages.push(ChatMessage::User(vec![UserContent::Text(
-            SUMMARY_REQUEST.into(),
-        )]));
-        let req = ref_llm::Request {
+    // Prepare and clamp images once before the retry loop so retries do not re-read/re-resize disk.
+    let draft = crate::convert::draft(&history, cs.model.images);
+    scope = scope.join(draft.scope);
+    let mut messages = crate::images::prepare_attachments(
+        hub.store.clone(),
+        draft,
+        prep.cfg.clone(),
+        None,
+        &cs.provider,
+        &cs.model,
+    )
+    .await?;
+    if cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    messages.push(ChatMessage::User(vec![UserContent::Text(
+        SUMMARY_REQUEST.into(),
+    )]));
+    let mut req = crate::images::clamp_request(
+        ref_llm::Request {
             system: cs.system.clone(),
             messages,
             tools: vec![],
             session_id: s.id.clone(),
-        };
-        let mut req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
+        },
+        &cs.provider,
+        &cs.model,
+    )
+    .await;
+    loop {
         if clipped {
             clip_outputs(&mut req.messages, OVERFLOW_CLIP_BYTES);
         }
@@ -387,6 +396,7 @@ async fn summarize(
                     return Err(ABORTED.into());
                 }
                 if crate::images::learn(&cs.provider, &cs.model, &raw.message) {
+                    req = crate::images::clamp_request(req, &cs.provider, &cs.model).await;
                     current_note = Some(
                         "Provider rejected image count; adjusting image limit and retrying…".into(),
                     );

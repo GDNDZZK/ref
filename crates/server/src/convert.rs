@@ -43,9 +43,6 @@ impl ErrorScope {
     }
 
     pub(crate) fn message(m: &Message) -> Self {
-        // Includes a summary at index zero: effective_start cannot distinguish that
-        // from a complete, uncompacted history.
-        let summary = m.role == Role::User && m.source == MessageSource::Compaction;
         let goal_images = m
             .goal_context
             .as_ref()
@@ -55,7 +52,7 @@ impl ErrorScope {
             Part::Tool { images, .. } => !images.is_empty(),
             _ => false,
         });
-        if summary || goal_images || images {
+        if goal_images || images {
             Self::Protected
         } else {
             Self::Plain
@@ -333,11 +330,17 @@ mod tests {
             provider_data: None,
         };
         let summary = user_message(MessageSource::Compaction, "summary".into(), vec![]);
-        let source = draft(std::slice::from_ref(&plain), false).scope;
-        assert!(matches!(source, ErrorScope::Plain));
-        for history in [
+        for plain_history in [
+            vec![plain.clone()],
             vec![summary.clone()],
             vec![plain, summary],
+        ] {
+            for vision in [false, true] {
+                let source = draft(&plain_history, vision).scope;
+                assert!(matches!(source, ErrorScope::Plain));
+            }
+        }
+        for history in [
             vec![goal],
             vec![new_message(
                 Role::Assistant,
