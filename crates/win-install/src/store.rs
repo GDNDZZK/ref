@@ -202,23 +202,14 @@ pub(crate) fn registered_app() -> R<Option<PathBuf>> {
     let control = app.join(CONTROL);
     let name = exe.file_name().ok_or_else(identity_error)?;
     ensure(control.join(name).as_os_str() == exe.as_os_str())?;
-    let dir = required(&app, Mode::Read)?;
-    let file = required(&exe, Mode::Read)?;
-    ensure(
-        dir.is_dir()
-            && !file.is_dir()
-            && file.ancestor(&app) == Some(dir.id())
-            && file.id().volume == dir.id().volume,
-    )?;
+    let Some(dir) = fs::open(&app, Mode::Read)? else {
+        return Ok(None);
+    };
+    let Some(file) = fs::open(&exe, Mode::Read)? else {
+        return Ok(None);
+    };
+    ensure(dir.is_dir() && !file.is_dir() && file.id().volume == dir.id().volume)?;
     Ok(Some(app))
-}
-
-pub(crate) fn exclude_registered(app: &Path) -> R<()> {
-    if let Some(registered) = registered_app()? {
-        let other = required(&registered, Mode::Read)?;
-        ensure(other.is_dir() && fs::directory_id(app)? != other.id())?;
-    }
-    Ok(())
 }
 
 /// A strictly checked REG_SZ with one terminator has a unique UTF-16 representation.
@@ -427,7 +418,7 @@ pub(crate) fn persist_removed(owner: &Identity, slots: &[Node; 2], expected: &St
 
 pub(crate) fn runnable(owner: &Identity) -> R<State> {
     let state = read(owner)?;
-    if !state.ready() || Key::existing(false)?.display()? != state.current()?.version() {
+    if !state.runnable() {
         return Err(recovery());
     }
     Ok(state)

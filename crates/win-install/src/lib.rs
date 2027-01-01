@@ -265,8 +265,6 @@ impl Identity {
     fn checked(&self, name: &str, id: FileId, dir: bool, mode: Mode) -> R<Node> {
         let node = required(&self.control_path().join(name), mode)?;
         self.check(&node, id, dir)?;
-        ensure(node.ancestor(&self.control_path()) == Some(self.control))?;
-        ensure(node.ancestor(&self.app) == Some(self.directory))?;
         Ok(node)
     }
 
@@ -291,9 +289,9 @@ impl Identity {
     fn pin_fixed(&self, uninstalling: bool) -> R<[Node; 4]> {
         let control = required(&self.control_path(), Mode::Read)?;
         self.check(&control, self.control, true)?;
+        let _bin = self.checked("bin", self.bin, true, Mode::Read)?;
         let maint = self.checked(MAINT, self.maintenance_id, false, Mode::Read)?;
         let launcher = self.checked(LAUNCHER, self.launcher_id, false, Mode::Read)?;
-        ensure(launcher.ancestor(&self.control_path().join("bin")) == Some(self.bin))?;
         ensure(
             digest(maint.file())? == self.maint_sha256
                 && digest(launcher.file())? == self.launcher_sha256,
@@ -396,14 +394,35 @@ fn read_identity(app: &Path, uninstalling: bool) -> R<Identity> {
     Ok(owner)
 }
 
+fn read_launch_identity(app: &Path) -> R<Identity> {
+    check_app(app)?;
+    let node = required(&app.join(CONTROL).join("identity.json"), Mode::Read)?;
+    ensure(!node.is_dir() && node.file().metadata()?.len() <= 32768)?;
+    let mut bytes = Vec::new();
+    node.file().take(32769).read_to_end(&mut bytes)?;
+    let owner: Identity = serde_json::from_slice(&bytes).map_err(|_| identity_error())?;
+    owner.check(&node, owner.identity_file, false)?;
+    ensure(
+        owner.schema == 1
+            && owner.app_id == APP_ID
+            && owner.sid == fs::process_sid()?
+            && owner.kind == "all"
+            && owner.target == TARGET
+            && owner.install_id.0 != [0; 16]
+            && !owner.initial_version.is_empty()
+            && owner.initial_version.len() < 128
+            && owner.app.as_os_str().eq_ignore_ascii_case(app.as_os_str()),
+    )?;
+    Ok(owner)
+}
+
 pub fn classify(app: &Path, target: &str) -> Scope {
     fn detect(app: &Path, target: &str) -> R<Scope> {
         check_product_location(app)?;
         if !fs::marker(app)? {
-            store::exclude_registered(app)?;
             return Ok(Scope::Portable);
         }
-        let owner = identity(app)?;
+        let owner = read_launch_identity(app)?;
         ensure(target == owner.target)?;
         store::guard(&owner)?;
         Ok(Scope::Managed(owner))
@@ -493,10 +512,6 @@ pub fn enter_product(exe: &Path) -> io::Result<Option<RunGuard>> {
                 .checked("run.lock", owner.run, false, Mode::RunRead)
                 .map_err(io::Error::other)?;
             empty_lock(guard.file()).map_err(io::Error::other)?;
-            identity(app)
-                .and_then(|now| ensure(now == owner))
-                .map_err(io::Error::other)?;
-            store::guard(&owner).map_err(io::Error::other)?;
             Ok(Some(RunGuard {
                 _lock: guard,
                 owner,
@@ -679,10 +694,7 @@ fn forbidden_location(path: &Path) -> R<bool> {
 fn probe_target(path: &Path) -> R<bool> {
     match fs::open(path, Mode::Read)? {
         None => Ok(true),
-        Some(dir) if dir.is_dir() && dir.empty()? => {
-            fs::writable(&dir)?;
-            Ok(false)
-        }
+        Some(dir) if dir.is_dir() && dir.empty()? => Ok(false),
         _ => Err(MaintenanceError::new(ErrorKind::Conflict, "app")),
     }
 }
@@ -732,7 +744,6 @@ pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
         );
         parent_path = parent_path.parent().ok_or_else(identity_error)?;
     };
-    fs::writable(&parent).map_err(field("root"))?;
     if fs::free_space(&parent)? < 2 * store::SLOT_BYTES as u64 + entries::RECEIPT_BYTES {
         return Err(MaintenanceError::new(ErrorKind::Capacity, "root"));
     }
@@ -741,7 +752,6 @@ pub fn preflight(app: &Path, portable: bool, create_root: bool) -> R<bool> {
             let id = fs::create(&parent, name, true).map_err(field("root"))?.id();
             let next = required(&parent.path().join(name), Mode::Read)?;
             ensure(next.id() == id && next.is_dir())?;
-            fs::writable(&next)?;
             parent = next;
         }
         ensure(probe_target(app).map_err(field("app"))? == created)?;

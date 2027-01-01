@@ -18,7 +18,13 @@ pub extern "C" fn ref_win_enter_product_v1() -> i32 {
             .unwrap_or_else(|_| Err(io::Error::other("Windows startup guard panicked")))
     });
     match result {
-        Err(_) => BLOCKED,
+        Err(error) => {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("ref: Windows startup guard blocked launch: {error}\n"),
+            );
+            BLOCKED
+        }
         Ok(None) => PORTABLE,
         Ok(Some(_)) => MANAGED,
     }
