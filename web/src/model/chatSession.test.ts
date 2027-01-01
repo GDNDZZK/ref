@@ -23,9 +23,8 @@ const afterFrame = () => new Promise((resolve) => setTimeout(resolve, FRAME_WAIT
 
 function link(object = 'a', size = 1024): ImageLink {
   return {
-    url: `${location.origin}/api/image/v1/${'0'.repeat(64)}/${object.repeat(64)}`,
+    url: `${location.origin}/api/image/v1/${object.repeat(64)}`,
     mime: 'image/png',
-    expiresAt: performance.now() + 29_000,
     size,
   }
 }
@@ -433,7 +432,6 @@ describe('ChatSession', () => {
     async (owner: string): Promise<void> => {
       const queue = await imageQueue()
       const { session, id, viewer, request, getImage } = queue
-      const clock = vi.spyOn(performance, 'now').mockReturnValue(performance.now())
       try {
         const initial = link()
         request.mockResolvedValueOnce(initial)
@@ -445,7 +443,7 @@ describe('ChatSession', () => {
         gone.abort()
         await expect(session.imageUrl(id, true, gone.signal)).rejects.toBe(gone.signal.reason)
         expect(await session.imageUrl(id, false, holder.signal)).toBe(initial.url)
-        clock.mockReturnValue(initial.expiresAt)
+        expect(session.storedFailed(id, initial.url, session.imageGeneration, true)).toBe(true)
         const drain = queue.occupy()
         const waits = [
           session.imageUrl(id, false, first.signal),
@@ -497,7 +495,6 @@ describe('ChatSession', () => {
         ])
       } finally {
         queue.dispose()
-        clock.mockRestore()
       }
     },
   )
@@ -955,7 +952,7 @@ describe('ChatSession', () => {
     session.dispose()
   })
 
-  it('renews both kinds only on demand and drops late native errors after a fresh retry', async (): Promise<void> => {
+  it('reuses cached URLs across 30+ minutes and handles auto-retry', async (): Promise<void> => {
     const { api, session } = setup()
     const message = assistantMessage('m', [textPart('![](a)')], { time_end: 1 })
     api.attach.mockResolvedValue(snapshot([pictureMessage('u'), message]))
@@ -969,19 +966,20 @@ describe('ChatSession', () => {
     const load = () => Promise.all([session.imageUrl(stored), session.markdownImageUrl('m', 0, 'a')])
     await Promise.all([load(), load()])
     expect(getImage).toHaveBeenCalledTimes(2)
-    const now = vi.spyOn(performance, 'now').mockReturnValue(first.expiresAt)
+    const now = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 30 * 60_000)
     try {
-      expect(session.storedUrl(stored)).toBe(first.url)
-      expect(session.previewUrl(preview)).toBe(first.url)
+      expect(await load()).toEqual([first.url, first.url])
       expect(getImage).toHaveBeenCalledTimes(2)
-      getImage.mockResolvedValue({ ...second, expiresAt: first.expiresAt + 29_000 })
-      expect(await load()).toEqual([second.url, second.url])
-      expect(getImage).toHaveBeenCalledTimes(4)
+      expect(session.storedFailed(stored, first.url, session.imageGeneration, true)).toBe(true)
+      expect(session.storedError(stored)).toBeUndefined()
+      getImage.mockResolvedValue(second)
+      expect(await session.imageUrl(stored, true)).toBe(second.url)
+      expect(getImage).toHaveBeenCalledTimes(3)
       session.storedFailed(stored, first.url, session.imageGeneration)
       expect(session.storedUrl(stored)).toBe(second.url)
-      session.storedFailed(stored, second.url, session.imageGeneration)
+      expect(session.storedFailed(stored, second.url, session.imageGeneration, true)).toBe(false)
       await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_unavailable' })
-      expect(getImage).toHaveBeenCalledTimes(4)
+      expect(getImage).toHaveBeenCalledTimes(3)
       getImage.mockResolvedValue(link('c'))
       await session.imageUrl(stored, true)
       expect(getImage).toHaveBeenLastCalledWith('ses_1', stored, true)
@@ -1010,7 +1008,7 @@ describe('ChatSession', () => {
       getImage
         .mockRejectedValueOnce(new RefError('busy', 'preview_busy'))
         .mockRejectedValueOnce(new RefError('slow', 'preview_timeout'))
-        .mockResolvedValueOnce({ ...link('a'), expiresAt: 35_000 })
+        .mockResolvedValueOnce(link('a'))
       await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_busy' })
       await expect(session.imageUrl(stored)).rejects.toMatchObject({ code: 'preview_busy' })
       expect(getImage).toHaveBeenCalledTimes(1)
@@ -1027,16 +1025,16 @@ describe('ChatSession', () => {
       expect(getImage).toHaveBeenCalledTimes(3)
       const viewer = new AbortController()
       expect(session.retainStoredImage(stored, viewer.signal)).toBe(true)
-      now.mockReturnValue(35_000)
-      expect(session.retainStoredImage(stored, new AbortController().signal)).toBe(false)
+      now.mockReturnValue(30 * 60_000)
+      expect(session.retainStoredImage(stored, new AbortController().signal)).toBe(true)
       viewer.abort()
 
       getImage.mockRejectedValueOnce(new RefError('missing', 'attachment_missing'))
       await expect(loadPreview()).rejects.toMatchObject({ code: 'attachment_missing' })
-      now.mockReturnValue(100_000)
+      now.mockReturnValue(31 * 60_000)
       await expect(loadPreview()).rejects.toMatchObject({ code: 'attachment_missing' })
       expect(getImage).toHaveBeenCalledTimes(4)
-      getImage.mockResolvedValueOnce({ ...link('b'), expiresAt: 130_000 })
+      getImage.mockResolvedValueOnce(link('b'))
       expect(await loadPreview(true)).toBe(link('b').url)
       expect(session.retainPreviewImage(preview, new AbortController().signal)).toBe(true)
     } finally {

@@ -61,7 +61,7 @@ function observeImages() {
 }
 
 function imageStub() {
-  const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+  const url = `${location.origin}/api/image/v1/${'b'.repeat(64)}`
   return {
     imageUrl: vi
       .fn<(id: string, retry: boolean, signal: AbortSignal) => Promise<string>>()
@@ -333,16 +333,18 @@ describe('UserBlock', () => {
     ['attachment_damaged', 'Image damaged'],
   ] as const)('retries %s without affecting siblings or accepting old node errors', async (code, text) => {
     const observe = observeImages()
-    const first = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
-    const second = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'c'.repeat(64)}`
-    const sibling = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'d'.repeat(64)}`
-    const link = { mime: 'image/png', size: 120, expiresAt: performance.now() + 30_000 }
+    const first = `${location.origin}/api/image/v1/${'b'.repeat(64)}`
+    const second = `${location.origin}/api/image/v1/${'c'.repeat(64)}`
+    const third = `${location.origin}/api/image/v1/${'e'.repeat(64)}`
+    const sibling = `${location.origin}/api/image/v1/${'d'.repeat(64)}`
+    const link = { mime: 'image/png', size: 120 }
     const getImage = vi
       .fn()
       .mockRejectedValueOnce(new RefError('hidden', code))
       .mockResolvedValueOnce({ ...link, url: sibling })
       .mockResolvedValueOnce({ ...link, url: first })
       .mockResolvedValueOnce({ ...link, url: second })
+      .mockResolvedValueOnce({ ...link, url: third })
     const image = { id: 'm1:1:0', name: 'a.png', mime: link.mime, size: link.size }
     const other = { ...image, id: 'm1:2:0', name: 'b.png' }
     const user = userMessage('m1', 'attached')
@@ -378,18 +380,26 @@ describe('UserBlock', () => {
       expect(old.attributes('src')).toBe(first)
       await old.trigger('error')
       await flushPromises()
+      // First img error silently auto-retries once with web_retry.
+      expect(getImage).toHaveBeenCalledTimes(4)
+      expect(getImage).toHaveBeenLastCalledWith('ses_1', image.id, true)
+      const retried = thumb.get('img')
+      expect(retried.attributes('src')).toBe(second)
+      // Second img error stops auto-retrying and surfaces the manual Retry button.
+      await retried.trigger('error')
+      await flushPromises()
       expect(thumb.text()).toContain('Retry')
       expect(thumb.find('img').exists()).toBe(false)
       expect(thumb.text()).toContain('Image unavailable')
-      expect(getImage).toHaveBeenCalledTimes(3)
+      expect(getImage).toHaveBeenCalledTimes(4)
       await thumb.trigger('click')
       await flushPromises()
       expect(getImage).toHaveBeenLastCalledWith('ses_1', image.id, true)
       old.element.dispatchEvent(new Event('error'))
       await nextTick()
-      expect(thumb.get('img').attributes('src')).toBe(second)
+      expect(thumb.get('img').attributes('src')).toBe(third)
       expect(thumbs[1]!.get('img').attributes('src')).toBe(sibling)
-      expect(getImage).toHaveBeenCalledTimes(4)
+      expect(getImage).toHaveBeenCalledTimes(5)
     } finally {
       wrapper.unmount()
       session.dispose()
@@ -402,10 +412,10 @@ describe('UserBlock', () => {
       const observe = observeImages()
       const message = userMessage('u', 'attached')
       const id = 'u:1:0'
-      const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+      const url = `${location.origin}/api/image/v1/${'b'.repeat(64)}`
       const image = { id, name: null, mime: 'image/png', size: 3 }
       message.parts.push({ ...image, type: 'image', data: '' })
-      const getImage = vi.fn().mockResolvedValue({ ...image, url, expiresAt: performance.now() + 29_000 })
+      const getImage = vi.fn().mockResolvedValue({ ...image, url })
       const session = chatSessionWith({ getImage, attach: vi.fn().mockResolvedValue(snapshot([message])) })
       const load = vi.spyOn(session, 'imageUrl')
       try {

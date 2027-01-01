@@ -420,7 +420,7 @@ export class RefApi {
       limit: limit ?? null,
     })
   }
-  // ref-web replaces upstream image bytes with a same-origin lease; dev direct mode decodes locally.
+  // ref-web replaces upstream image bytes with a same-origin cached link; dev direct mode decodes locally.
   async getImage(sessionId: string, imageId: string, retry = false): Promise<ImageLink> {
     const info = this.connection.transportInfo
     if (!this.direct && info?.image_get_v1 !== true) {
@@ -445,8 +445,7 @@ export class RefApi {
     checkTransport()
     if (this.direct) return acceptDirectImage(result?.image)
     if (!info) throw new RefError('Image bridge required', 'image_bridge_required')
-    const received = performance.now()
-    const link = await acceptLink(info, result?.image, received, retry)
+    const link = await acceptLink(info, result?.image, retry)
     checkTransport()
     return link
   }

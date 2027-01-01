@@ -520,10 +520,9 @@ describe('connection store through ref-web', () => {
     const api = connection.getApi()
     vi.spyOn(api, 'attach').mockResolvedValue(snapshot([prompt]))
     vi.spyOn(api, 'getImage').mockResolvedValue({
-      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      url: `${location.origin}/api/image/v1/${'b'.repeat(64)}`,
       size: 12,
       mime: 'image/png',
-      expiresAt: performance.now() + 29_000,
     })
     await chat.attach(true)
     await chat.imageUrl(id)

@@ -64,7 +64,7 @@ describe('CompactionBlock', () => {
   })
 
   it('embeds goal card above summary and shows pill icon without external toggle pill', async (): Promise<void> => {
-    const url = `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`
+    const url = `${location.origin}/api/image/v1/${'b'.repeat(64)}`
     const imageUrl = vi.fn().mockResolvedValue(url)
     const session = {
       imageUrl,

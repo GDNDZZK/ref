@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// A new thumbnail or lightbox must check the lease, even if another viewer has a URL.
+// Reuse cached global image URLs and silently retry once if an image load fails.
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { paneVisibleKey, useChatSession } from '../composables/chatSessionContext.ts'
@@ -44,7 +44,7 @@ const indices = new WeakMap<Element, number>()
 const visible = new Set<number>()
 let observer: IntersectionObserver | undefined
 
-function viewerItem(image: ImageRef, viewer: Viewer) {
+function viewerItem(image: ImageRef, index: number, viewer: Viewer) {
   const { id } = image
   const generation = session.imageGeneration
   const entry = settled.get(viewer)
@@ -60,14 +60,21 @@ function viewerItem(image: ImageRef, viewer: Viewer) {
   const code = id ? status && session.storedError(id) : 'preview_unavailable'
   const unavailable = !url && status === 'failed'
   const error = code || unavailable ? t(previewErrorKey(code ?? 'preview_unavailable')) : undefined
-  const decodeFailed = id && url ? () => session.storedFailed(id, url, generation) : undefined
+  const decodeFailed =
+    id && url
+      ? () => {
+          if (session.storedFailed(id, url, generation, true)) void load(index, true, viewer)
+        }
+      : undefined
   return { url: url ?? '', caption: imageCaption(image), error, decodeFailed }
 }
 
-const items = computed(() => props.images.map((image, index) => viewerItem(image, index)))
+const items = computed(() => props.images.map((image, index) => viewerItem(image, index, index)))
 const standaloneItems = computed(() =>
   props.images.map((image, index) =>
-    index === open.value ? viewerItem(image, 'selection') : { caption: imageCaption(image), url: '' },
+    index === open.value
+      ? viewerItem(image, index, 'selection')
+      : { caption: imageCaption(image), url: '' },
   ),
 )
 

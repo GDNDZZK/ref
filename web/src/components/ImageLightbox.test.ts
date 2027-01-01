@@ -363,7 +363,7 @@ describe('ImageLightbox', () => {
         },
       ]
       const storedUrl = (id: string) =>
-        `${location.origin}/api/image/v1/${'a'.repeat(64)}/${(id === 'img_1' ? 'b' : 'c').repeat(64)}`
+        `${location.origin}/api/image/v1/${(id === 'img_1' ? 'b' : 'c').repeat(64)}`
       const session = shallowReactive({
         blocks,
         activity: 'idle',

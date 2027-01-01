@@ -71,6 +71,7 @@ export class ImagePreviews {
   private readonly links = shallowReactive(new Map<string, ImageLink>())
   private readonly failures = shallowReactive(new Map<string, Failure>())
   private readonly active = new Map<string, Set<AbortSignal>>()
+  private readonly autoRetried = new Set<string>()
   private readonly capacity: number
   private readonly maxBytes: number
   private bytes = 0
@@ -81,7 +82,6 @@ export class ImagePreviews {
   }
 
   url(id: string): string | undefined {
-    // Existing nodes can keep displaying an expired lease. New viewers must call load.
     return this.links.get(id)?.url
   }
 
@@ -89,16 +89,20 @@ export class ImagePreviews {
     return this.failures.get(id)?.code
   }
 
-  decodeFailed(id: string, url: string): void {
-    if (this.url(id) !== url) return
+  decodeFailed(id: string, url: string, allowAutoRetry = false): boolean {
+    if (this.url(id) !== url) return false
     this.removeLink(id)
+    if (allowAutoRetry && !this.autoRetried.has(id)) {
+      this.autoRetried.add(id)
+      return true
+    }
     this.failures.set(id, { code: 'preview_unavailable', attempts: 1 })
+    return false
   }
 
   retainViewer(id: string, signal: AbortSignal): boolean {
     if (signal.aborted) return false
-    const cached = this.links.get(id)
-    if (!cached || performance.now() >= cached.expiresAt) return false
+    if (!this.links.has(id)) return false
     this.retain(id, signal)
     return true
   }
@@ -141,7 +145,6 @@ export class ImagePreviews {
   }
 
   private store(id: string, link: ImageLink): void {
-    if (link.expiresAt <= performance.now()) throw new RefError('Image expired', 'preview_unavailable')
     if (link.size > this.maxBytes) throw new RefError('Image too large', 'preview_limit')
     // Never evict a visible thumbnail or the current lightbox item.
     for (const candidate of this.links.keys()) {
@@ -160,6 +163,7 @@ export class ImagePreviews {
     this.pending.get(id)?.controller.abort()
     this.pending.delete(id)
     this.active.delete(id)
+    this.autoRetried.delete(id)
     this.failures.delete(id)
     this.removeLink(id)
   }
@@ -168,6 +172,7 @@ export class ImagePreviews {
     for (const job of this.pending.values()) job.controller.abort()
     this.pending.clear()
     this.active.clear()
+    this.autoRetried.clear()
     for (const link of this.links.values()) link.revoke?.()
     this.links.clear()
     this.failures.clear()
@@ -182,7 +187,7 @@ export class ImagePreviews {
     if (retry || backoffElapsed) this.failures.delete(id)
     else if (failure) return Promise.reject(new RefError('Preview failed', failure.code))
     const cached = this.links.get(id)
-    if (!retry && cached && performance.now() < cached.expiresAt) return Promise.resolve(cached.url)
+    if (!retry && cached) return Promise.resolve(cached.url)
     if (cached) this.removeLink(id)
 
     const pending = this.pending.get(id)

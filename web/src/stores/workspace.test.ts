@@ -116,10 +116,9 @@ describe('workspace image leases', () => {
     const reopened = workspace.chat(live.id)
     expect(reopened !== previous && reopened.seqOf(prompt.id) === 0).toBe(true)
     finish({
-      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      url: `${location.origin}/api/image/v1/${'b'.repeat(64)}`,
       size: 12,
       mime: 'image/png',
-      expiresAt: performance.now() + 29_000,
     })
     expect((await pending)[0].status).toBe('rejected')
     expect(previous.storedUrl(id) === undefined && reopened.storedUrl(id) === undefined).toBe(true)
@@ -136,10 +135,9 @@ describe('workspace image leases', () => {
     const prose = assistantMessage('m', [{ type: 'text', text: '![](a)', time: 0 }], { time_end: 1 })
     api.attach.mockResolvedValue(snapshot([prompt, prose]))
     api.getImage.mockResolvedValue({
-      url: `${location.origin}/api/image/v1/${'a'.repeat(64)}/${'b'.repeat(64)}`,
+      url: `${location.origin}/api/image/v1/${'b'.repeat(64)}`,
       size: 12,
       mime: 'image/png',
-      expiresAt: performance.now() + 29_000,
     })
     await chat.attach(true)
     const load = () => Promise.all([chat.imageUrl(id), chat.markdownImageUrl('m', 0, 'a')])

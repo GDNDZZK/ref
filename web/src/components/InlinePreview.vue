@@ -64,7 +64,9 @@ function activate(): void {
 function decodeFailed(event: Event): void {
   const image = event.target as HTMLImageElement
   if (image.isConnected && image.src === url.value) {
-    session.previewDecodeFailed(props.image.id!, image.src, generation)
+    if (session.previewDecodeFailed(props.image.id!, image.src, generation, true)) {
+      void loadPreview(true)
+    }
   }
 }
 

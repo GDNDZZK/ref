@@ -5,20 +5,16 @@ export interface ImageLink {
   url: string
   mime: string
   size: number
-  expiresAt: number // performance.now() deadline, including a margin for starting the GET
+  stable?: boolean
   revoke?: () => void
 }
 
 const HEX = /^[0-9a-f]{64}$/
 const MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const MAX_BYTES = 48 * 1024 * 1024
-const MAX_TTL_MS = 30_000
-const GET_MARGIN_MS = 1_000
-const REBIND_AFTER_MS = 120_000 - 40_000
 
 interface Binding {
-  scope: string
-  renewAt: number
+  bound: boolean
   pending?: Promise<void>
 }
 
@@ -29,17 +25,17 @@ function unavailable(): RefError {
   return new RefError('Image unavailable', 'preview_unavailable')
 }
 
-function base(scope: string): string {
+function base(): string {
   const { origin, protocol, host } = location
   if ((protocol !== 'http:' && protocol !== 'https:') || !host || origin !== `${protocol}//${host}`) {
     throw unavailable()
   }
-  return `${origin}/api/image/v1/${scope}/`
+  return `${origin}/api/image/v1/`
 }
 
-async function postBinding(scope: string, code: string): Promise<void> {
+async function postBinding(code: string): Promise<void> {
   try {
-    const response = await fetch(`${base(scope)}bind`, {
+    const response = await fetch(`${base()}bind`, {
       method: 'POST',
       mode: 'same-origin',
       // The page's no-referrer policy would send Origin: null for this same-origin POST.
@@ -58,23 +54,25 @@ async function postBinding(scope: string, code: string): Promise<void> {
   throw unavailable()
 }
 
-async function bind(info: ServerInfo, scope: string, code: string, retry: boolean): Promise<void> {
+async function bind(info: ServerInfo, code: string, retry: boolean): Promise<void> {
   let binding = bindings.get(info)
   if (!binding) {
-    binding = { scope, renewAt: 0 }
+    binding = { bound: false }
     bindings.set(info, binding)
   }
-  if (binding.scope !== scope) throw unavailable()
-  if (binding.pending) return binding.pending
-  const now = performance.now()
-  if (!retry && now < binding.renewAt) return
-  binding.renewAt = 0
-  binding.pending = postBinding(scope, code)
-  try {
+  if (!retry && binding.bound) return
+  if (binding.pending) {
     await binding.pending
-    binding.renewAt = now + REBIND_AFTER_MS
+    if (!retry && binding.bound) return
+  }
+  binding.bound = false
+  const pending = postBinding(code)
+  binding.pending = pending
+  try {
+    await pending
+    binding.bound = true
   } finally {
-    binding.pending = undefined
+    if (binding.pending === pending) binding.pending = undefined
   }
 }
 
@@ -82,26 +80,19 @@ function isHex(value: unknown): value is string {
   return typeof value === 'string' && HEX.test(value)
 }
 
-export async function acceptLink(
-  info: ServerInfo,
-  value: unknown,
-  started: number,
-  retry: boolean,
-): Promise<ImageLink> {
-  if (!value || typeof value !== 'object' || Object.keys(value).length !== 6) throw unavailable()
-  const { scope, object, mime, size, ttl_ms: ttl, bind: code } = value as Record<string, unknown>
-  if (!isHex(scope) || !isHex(object) || !isHex(code)) throw unavailable()
+export async function acceptLink(info: ServerInfo, value: unknown, retry: boolean): Promise<ImageLink> {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).length !== 5) {
+    throw unavailable()
+  }
+  const { object, mime, size, bind: code, stable } = value as Record<string, unknown>
+  if (!isHex(object) || !isHex(code) || typeof stable !== 'boolean') throw unavailable()
   if (typeof mime !== 'string' || !MIMES.has(mime)) {
     throw new RefError('Invalid image', 'preview_invalid_image')
   }
   if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) throw unavailable()
   if (size > MAX_BYTES) throw new RefError('Image too large', 'preview_limit')
-  if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl <= 0 || ttl > MAX_TTL_MS) throw unavailable()
-  const expiresAt = started + ttl - GET_MARGIN_MS
-  if (!Number.isFinite(expiresAt) || performance.now() >= expiresAt) throw unavailable()
-  await bind(info, scope, code, retry)
-  if (performance.now() >= expiresAt) throw unavailable()
-  return { url: base(scope) + object, mime, size, expiresAt }
+  await bind(info, code, retry)
+  return { url: base() + object, mime, size, stable }
 }
 
 export function acceptDirectImage(value: unknown): ImageLink {
@@ -127,7 +118,6 @@ export function acceptDirectImage(value: unknown): ImageLink {
     url,
     mime,
     size,
-    expiresAt: Number.POSITIVE_INFINITY,
     revoke: () => URL.revokeObjectURL(url),
   }
 }

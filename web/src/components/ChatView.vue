@@ -1220,8 +1220,10 @@ const lightboxItems = computed<LightboxItem[]>(() => {
     const error = code ? t(previewErrorKey(code)) : undefined
     const decodeFailed = () => {
       if (!currentSelection(lease) || selectionUrl(lease) !== url) return
-      if (preview) session.previewDecodeFailed(id, url, generation)
-      else session.storedFailed(id, url, generation)
+      const shouldRetry = preview
+        ? session.previewDecodeFailed(id, url, generation, true)
+        : session.storedFailed(id, url, generation, true)
+      if (shouldRetry) void loadSelected(index, true, true)
     }
     return { url, caption, error, decodeFailed, selectionId }
   })
@@ -1285,7 +1287,7 @@ async function ensureImageUrl(image: ImageRef | undefined, signal: AbortSignal):
   }
 }
 
-async function loadSelected(index: number, retry = false): Promise<void> {
+async function loadSelected(index: number, retry = false, autoRetry = false): Promise<void> {
   if (!lightboxOpen.value || !pageVisible.value || !paneVisible.value) return releaseSelection()
   const session = props.session
   const image = selectedImage.value
@@ -1295,7 +1297,7 @@ async function loadSelected(index: number, retry = false): Promise<void> {
 
   // A stale retry must not release a newer selection or restart a pending load.
   if (index !== lightboxIndex.value) return
-  if (retry) {
+  if (retry && !autoRetry) {
     const active = selection.value
     if (!active || !currentSelection(active) || !(active.fallbackError ?? selectionError(active))) return
   }

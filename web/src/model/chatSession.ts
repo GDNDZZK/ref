@@ -774,8 +774,8 @@ export class ChatSession {
     return this.previews.error(id)
   }
 
-  previewDecodeFailed(id: string, url: string, generation: number): void {
-    if (generation === this.previewGeneration) this.previews.decodeFailed(id, url)
+  previewDecodeFailed(id: string, url: string, generation: number, allowAutoRetry = false): boolean {
+    return generation === this.previewGeneration && this.previews.decodeFailed(id, url, allowAutoRetry)
   }
 
   markdownImageUrl(
@@ -829,8 +829,8 @@ export class ChatSession {
     return this.images.error(id)
   }
 
-  storedFailed(id: string, url: string, generation: number): void {
-    if (generation === this.imageGeneration) this.images.decodeFailed(id, url)
+  storedFailed(id: string, url: string, generation: number, allowAutoRetry = false): boolean {
+    return generation === this.imageGeneration && this.images.decodeFailed(id, url, allowAutoRetry)
   }
 
   retainStoredImage(id: string, signal: AbortSignal): boolean {
