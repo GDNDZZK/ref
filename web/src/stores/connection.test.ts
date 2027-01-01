@@ -150,6 +150,7 @@ beforeEach(() => {
   FakeRefWeb.deferInfo = false
   FakeRefWeb.bridgeClose = undefined
   vi.stubGlobal('WebSocket', FakeRefWeb)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ status: 204 }))
   localStorage.clear()
   keys.rejected()
   keys.required = false
@@ -868,8 +869,10 @@ describe('connection store through ref-web', () => {
     const newValue = JSON.stringify({ url: 'ws://tab/ws', token: 'other-tab' })
     window.dispatchEvent(new StorageEvent('storage', { key: BACKEND_STORAGE_KEY, newValue }))
     expect(FakeRefWeb.opened).toHaveLength(1)
+    vi.mocked(fetch).mockClear()
     FakeRefWeb.opened[0]!.onclose?.({ code: 1006, reason: 'lost' })
     await until(() => connection.reconnected === 1)
+    expect(fetch).not.toHaveBeenCalled()
     expect(FakeRefWeb.opened[1]!.control).toEqual({ op: 'connect_upstream', mode: 'explicit', ...temporary })
     expect(FakeRefWeb.opened[1]!.hello).toMatchObject({ token: null })
     const url = 'ws://second/ws'
@@ -960,7 +963,17 @@ describe('connection store through ref-web', () => {
     connection.switchBackend({ mode: 'temporary', url: 'ws://other:9000/ws' })
     expect(connection.backendSource).toBe('auto')
 
+    vi.mocked(fetch).mockClear()
     connection.signOut()
+    expect(fetch).toHaveBeenCalledExactlyOnceWith(
+      `${location.origin}/api/image/v1/logout`,
+      expect.objectContaining({
+        method: 'POST',
+        mode: 'same-origin',
+        referrerPolicy: 'origin',
+        credentials: 'same-origin',
+      }),
+    )
     expect(beforeSwitch).toHaveBeenCalledTimes(1)
     expect(beforeSwitch).toHaveBeenLastCalledWith({ leavingReadonly: true })
     expect(connection.keyRequired).toBe(true)
@@ -972,7 +985,9 @@ describe('connection store through ref-web', () => {
 
     connection.start('ws://direct-cli/ws', '/work', { direct: true })
     connection.keyRequired = false
+    vi.mocked(fetch).mockClear()
     connection.signOut()
+    expect(fetch).not.toHaveBeenCalled()
     expect(connection.keyRequired).toBe(false)
   })
 })

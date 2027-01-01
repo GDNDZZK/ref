@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from './App.vue'
 import Sidebar from './components/Sidebar.vue'
@@ -13,6 +13,11 @@ import { useWorkspaceStore } from './stores/workspace.ts'
 describe('App empty workspace state', () => {
   beforeEach(() => {
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => {} }))
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ status: 204 }))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   function mountApp() {

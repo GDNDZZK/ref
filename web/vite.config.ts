@@ -8,7 +8,7 @@ import { defineConfig } from 'vitest/config'
 // http://127.0.0.1:5173/#key=K once (K: the key ref-web prints), the page keeps it for this origin.
 // Use 127.0.0.1 throughout, not localhost. Only the WS channel is sealed through the proxy.
 const REF_WEB = process.env.REF_WEB_URL ?? 'http://127.0.0.1:7480' // another port: set REF_WEB_URL
-const imageBind = /^\/api\/image\/v1\/[a-f0-9]{64}\/bind$/
+const imageBind = /^\/api\/image\/v1\/(?:bind|logout)$/
 
 // Check the original dev request, not the outgoing Host replaced by changeOrigin.
 // Never make an unrelated origin (even REF_WEB itself) look same-origin to the bridge.

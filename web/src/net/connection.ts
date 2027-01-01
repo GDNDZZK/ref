@@ -11,6 +11,7 @@ import { describeError } from '../errorMessage.ts'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { JsonValue, NotifyKind, Request, RestoreOffer, ServerFrame } from '../proto/generated'
 import type { BridgeIssue, ServerInfo, Transport, TransportFactory } from './transport.ts'
+import { abortImageBindings } from './imageGet.ts'
 
 export type ConnectionState = 'connecting' | 'open' | 'closed'
 
@@ -132,8 +133,10 @@ export class RefConnection {
     this.bridgeIssue = undefined
     this.setState('closed', detail)
     this.failPending(new RefError('the connection was closed'))
-    this.transport?.close()
+    const transport = this.transport
     this.transport = undefined
+    abortImageBindings(transport?.info)
+    transport?.close()
   }
 
   onFrame(listener: (frame: EventFrame) => void): () => void {
@@ -218,6 +221,7 @@ export class RefConnection {
   private lost(transport: Transport, reason: string, issue?: BridgeIssue): void {
     if (transport !== this.transport) return // an old socket closing late
     this.transport = undefined
+    abortImageBindings(transport.info)
     this.failPending(new RefError(`the connection was lost: ${reason}`))
     if (this.currentState === 'closed') return
     this.bridgeIssue = issue

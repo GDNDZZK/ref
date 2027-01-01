@@ -1219,7 +1219,7 @@ const lightboxItems = computed<LightboxItem[]>(() => {
     const code = fallbackError ?? selectionError(lease)
     const error = code ? t(previewErrorKey(code)) : undefined
     const decodeFailed = () => {
-      if (!currentSelection(lease) || selectionUrl(lease) !== url) return
+      if (!url || !currentSelection(lease) || selectionUrl(lease) !== url) return
       const shouldRetry = preview
         ? session.previewDecodeFailed(id, url, generation, true)
         : session.storedFailed(id, url, generation, true)
@@ -1344,6 +1344,18 @@ watch(
     void loadSelected(lightboxIndex.value)
   },
 )
+
+const selectedState = computed(() => {
+  const lease = selection.value
+  if (!lease || !currentSelection(lease) || lease.fallbackError) return 'idle'
+  if (selectionUrl(lease)) return 'ready'
+  if (selectionError(lease)) return 'error'
+  return 'missing'
+})
+
+watch(selectedState, (state) => {
+  if (state === 'missing') void loadSelected(lightboxIndex.value)
+})
 
 provide(imageLightboxKey, {
   get isOpen() {

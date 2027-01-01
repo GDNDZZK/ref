@@ -19,6 +19,7 @@ import { channelTransport } from '../net/channel.ts'
 import type { UpstreamTarget } from '../net/channel.ts'
 import { RefConnection, RefError, RefFrameError, protocolOf } from '../net/connection.ts'
 import type { ConnectionState, EventFrame, HelloResult } from '../net/connection.ts'
+import { abortImageBindings, logoutImageSession } from '../net/imageGet.ts'
 import { keys } from '../net/keystore.ts'
 import { webSocket, webSocketTransport } from '../net/transport.ts'
 import type { BridgeIssue, ServerInfo } from '../net/transport.ts'
@@ -109,6 +110,8 @@ export const useConnectionStore = defineStore('connection', () => {
   // A refused key is refused again: stop retrying and ask for a key.
   async function giveUpWithoutKey(): Promise<boolean> {
     if (!keys.required) return false
+    abortImageBindings()
+    if (!address.value?.direct) logoutImageSession()
     keyRequired.value = true
     settleKey(false)
     return true
@@ -186,6 +189,7 @@ export const useConnectionStore = defineStore('connection', () => {
     deferredDefault.value = false
     const leavingReadonly = readonly.value
     settleKey(false)
+    abortImageBindings()
     connection?.close()
     connection = undefined
     api = undefined
@@ -209,6 +213,7 @@ export const useConnectionStore = defineStore('connection', () => {
     if (readonly.value || deferredDefault.value) savedBackend.value = readSavedBackend()
     temporaryBackend.value = undefined
     resetConnectionState()
+    logoutImageSession()
     keyRequired.value = true
   }
 
@@ -280,6 +285,7 @@ export const useConnectionStore = defineStore('connection', () => {
       keys.setKey(key)
       settleKey(false)
       keyOutcome = resolve
+      abortImageBindings()
       connection?.close()
       start(addr.url, addr.cwd, { temporary: temporaryBackend.value })
     })
@@ -441,6 +447,7 @@ export const useConnectionStore = defineStore('connection', () => {
   }
 
   function stop(): void {
+    abortImageBindings()
     connection?.close()
   }
 

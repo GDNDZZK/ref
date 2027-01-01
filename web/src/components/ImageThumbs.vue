@@ -63,6 +63,7 @@ function viewerItem(image: ImageRef, index: number, viewer: Viewer) {
   const decodeFailed =
     id && url
       ? () => {
+          if (!viewerExposed(viewer, index)) return
           if (session.storedFailed(id, url, generation, true)) void load(index, true, viewer)
         }
       : undefined
@@ -101,6 +102,12 @@ function viewing(viewer: Viewer, index: number): boolean {
     (viewer === 'selection' ? open.value === index : visible.has(index)) &&
     bound(props.images[index]?.id)
   )
+}
+
+function viewerExposed(viewer: Viewer, index: number): boolean {
+  if (!viewing(viewer, index)) return false
+  if (viewer !== 'selection' && (sessionLightbox?.isOpen || open.value !== undefined)) return false
+  return true
 }
 
 async function load(index: number, retry = false, viewer: Viewer = index): Promise<void> {

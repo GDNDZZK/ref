@@ -558,6 +558,70 @@ describe('ChatView scroll geometry', () => {
     }
   })
 
+  it('ignores errors from occluded or off-screen thumbnails so the lightbox owns auto-retry', async () => {
+    const message = assistantMessage('m', [textPart('![preview](a)')], { time_end: 1 })
+    const initial = snapshot([attachments('u'), message])
+    const { wrapper, getImage, current, dispose } = await mountImageChat(initial)
+    try {
+      const thumb = wrapper.get('button.thumb')
+      const inlineRoot = wrapper.element.querySelector('.inline-preview')!
+      const firstStored = imageLink('a')
+      const retryStored = imageLink('b')
+      const firstPreview = imageLink('c')
+      const retryPreview = imageLink('d')
+      getImage
+        .mockResolvedValueOnce(firstStored)
+        .mockResolvedValueOnce(retryStored)
+        .mockResolvedValueOnce(firstPreview)
+        .mockResolvedValueOnce(retryPreview)
+
+      // 1. Stored image: occluded thumbnail @error must not steal the shared auto-retry from lightbox.
+      observers.get(thumb.element)!(true)
+      await flushPromises()
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(current()).toBe(firstStored.url)
+      thumb.get('img').element.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(1)
+      expect(current()).toBe(firstStored.url)
+      document.querySelector('.scrim img')!.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(2)
+      expect(current()).toBe(retryStored.url)
+      expect(thumb.get('img').attributes('src')).toBe(retryStored.url)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+
+      // Off-screen stored thumbnail @error must also be ignored.
+      observers.get(thumb.element)!(false)
+      await nextTick()
+      thumb.get('img').element.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(2)
+      expect(thumb.get('img').attributes('src')).toBe(retryStored.url)
+
+      // 2. Markdown InlinePreview: occluded thumbnail @error must not stall the open lightbox.
+      observers.get(inlineRoot)!(true)
+      await flushPromises()
+      const previewBtn = inlineRoot.querySelector<HTMLButtonElement>('button.preview-thumb')!
+      previewBtn.click()
+      await flushPromises()
+      expect(current()).toBe(firstPreview.url)
+      previewBtn.querySelector('img')!.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(3)
+      expect(current()).toBe(firstPreview.url)
+      document.querySelector('.scrim img')!.dispatchEvent(new Event('error'))
+      await flushPromises()
+      expect(getImage).toHaveBeenCalledTimes(4)
+      expect(current()).toBe(retryPreview.url)
+      expect(previewBtn.querySelector('img')?.src).toBe(retryPreview.url)
+    } finally {
+      dispose()
+    }
+  })
+
   it('blocks cached links and prefetch on an unrecorded selection failure', async () => {
     const initial = snapshot([attachments('u', 2)])
     const { wrapper, session, getImage, current, dispose } = await mountImageChat(initial)

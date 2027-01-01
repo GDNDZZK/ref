@@ -3,7 +3,7 @@ import { ImagePreviews } from '../model/imagePreviews.ts'
 import { RefApi } from './api.ts'
 import { RefError } from './connection.ts'
 import type { RefConnection } from './connection.ts'
-import { acceptDirectImage, acceptLink } from './imageGet.ts'
+import { abortImageBindings, acceptDirectImage, acceptLink, logoutImageSession } from './imageGet.ts'
 import type { ServerInfo } from './transport.ts'
 
 const image = {
@@ -213,5 +213,74 @@ describe('image GET', () => {
     for (const bad of [null, [], { mime: 'image/png', data: '' }, { mime: 'image/png', data: '!!!' }]) {
       expect(() => acceptDirectImage(bad)).toThrow('Image unavailable')
     }
+  })
+
+  it('aborts in-flight bind requests and posts best-effort logout on sign-out', async () => {
+    const { api, fetch, connection } = setup()
+    let signal: AbortSignal | undefined
+    let resolveBind!: (value: { status: number }) => void
+    fetch.mockImplementationOnce(
+      (_input: unknown, init?: RequestInit) =>
+        new Promise((resolve) => {
+          signal = init?.signal ?? undefined
+          resolveBind = resolve
+        }),
+    )
+    const pending = api.getImage('s', 'a')
+    await vi.waitFor(() => expect(signal).toBeDefined())
+    abortImageBindings(connection.transportInfo)
+    expect(signal?.aborted).toBe(true)
+    resolveBind({ status: 204 })
+    await expect(pending).rejects.toMatchObject({ code: 'preview_unavailable' })
+
+    // Aborted bind never marks the transport bound: the next request must bind fresh.
+    await api.getImage('s', 'a')
+    expect(fetch).toHaveBeenCalledTimes(2)
+
+    logoutImageSession()
+    expect(fetch).toHaveBeenLastCalledWith(
+      `${base}logout`,
+      expect.objectContaining({
+        method: 'POST',
+        mode: 'same-origin',
+        referrerPolicy: 'origin',
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+      }),
+    )
+  })
+
+  it('preserves autoRetried quota across LRU capacity eviction until drop', async () => {
+    const { api, connection } = setup()
+    const big = 20 * 1024 * 1024
+    const make = (tag: string, size = big) => ({ ...image, object: tag.repeat(64), size })
+    connection.request
+      .mockResolvedValueOnce({ image: make('1') })
+      .mockResolvedValueOnce({ image: make('2') })
+      .mockResolvedValueOnce({ image: make('3') })
+      .mockResolvedValueOnce({ image: make('4') })
+      .mockResolvedValueOnce({ image: make('5') })
+      .mockResolvedValueOnce({ image: make('6') })
+
+    const cache = new ImagePreviews('markdown')
+    const url1 = await cache.load(api, 's', 'a', false)
+    expect(cache.decodeFailed('a', url1, true)).toBe(true)
+    await cache.load(api, 's', 'a', true)
+
+    // Evict 'a' by filling past the 48 MiB markdown cache capacity.
+    await cache.load(api, 's', 'b', false)
+    await cache.load(api, 's', 'c', false)
+    expect(cache.url('a')).toBeUndefined()
+
+    // Reloading the same revision after capacity eviction must NOT grant another auto-retry.
+    const reloaded = await cache.load(api, 's', 'a', false)
+    expect(cache.decodeFailed('a', reloaded, true)).toBe(false)
+    expect(cache.error('a')).toBe('preview_unavailable')
+
+    // Only an explicit drop (binding/revision change) resets autoRetried.
+    cache.drop('a')
+    const fresh = await cache.load(api, 's', 'a', false)
+    expect(cache.decodeFailed('a', fresh, true)).toBe(true)
   })
 })

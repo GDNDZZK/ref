@@ -13,13 +13,17 @@ const HEX = /^[0-9a-f]{64}$/
 const MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const MAX_BYTES = 48 * 1024 * 1024
 
+const BIND_TIMEOUT_MS = 10_000
+
 interface Binding {
   bound: boolean
   pending?: Promise<void>
+  controller?: AbortController
 }
 
 // The sealed info object is unique to one transport, including across reconnects.
 const bindings = new WeakMap<ServerInfo, Binding>()
+const activeBindings = new Set<AbortController>()
 
 function unavailable(): RefError {
   return new RefError('Image unavailable', 'preview_unavailable')
@@ -33,7 +37,9 @@ function base(): string {
   return `${origin}/api/image/v1/`
 }
 
-async function postBinding(code: string): Promise<void> {
+async function postBinding(code: string, controller: AbortController): Promise<void> {
+  const timer = setTimeout(() => controller.abort(), BIND_TIMEOUT_MS)
+  activeBindings.add(controller)
   try {
     const response = await fetch(`${base()}bind`, {
       method: 'POST',
@@ -45,13 +51,58 @@ async function postBinding(code: string): Promise<void> {
       cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bind: code }),
-      signal: AbortSignal.timeout(10_000),
+      signal: controller.signal,
     })
-    if (response.status === 204) return
+    if (!controller.signal.aborted && response.status === 204) return
   } catch {
     // Neither network errors nor response bodies belong in image error messages.
+  } finally {
+    clearTimeout(timer)
+    activeBindings.delete(controller)
   }
   throw unavailable()
+}
+
+export function abortImageBindings(info?: ServerInfo): void {
+  if (info) {
+    const binding = bindings.get(info)
+    if (binding) {
+      binding.bound = false
+      binding.controller?.abort()
+    }
+    return
+  }
+  for (const controller of [...activeBindings]) controller.abort()
+}
+
+export function logoutImageSession(): void {
+  if (typeof fetch !== 'function') return
+  let url: string
+  try {
+    url = `${base()}logout`
+  } catch {
+    return
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), BIND_TIMEOUT_MS)
+  try {
+    void Promise.resolve(
+      fetch(url, {
+        method: 'POST',
+        mode: 'same-origin',
+        // The page's no-referrer policy would send Origin: null for this same-origin POST.
+        referrerPolicy: 'origin',
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        signal: controller.signal,
+      }),
+    )
+      .catch(() => {})
+      .finally(() => clearTimeout(timer))
+  } catch {
+    clearTimeout(timer)
+  }
 }
 
 async function bind(info: ServerInfo, code: string, retry: boolean): Promise<void> {
@@ -66,13 +117,17 @@ async function bind(info: ServerInfo, code: string, retry: boolean): Promise<voi
     if (!retry && binding.bound) return
   }
   binding.bound = false
-  const pending = postBinding(code)
+  const controller = new AbortController()
+  const pending = postBinding(code, controller)
+  binding.controller = controller
   binding.pending = pending
   try {
     await pending
+    if (controller.signal.aborted) throw unavailable()
     binding.bound = true
   } finally {
     if (binding.pending === pending) binding.pending = undefined
+    if (binding.controller === controller) binding.controller = undefined
   }
 }
 

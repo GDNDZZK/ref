@@ -149,7 +149,7 @@ export class ImagePreviews {
     // Never evict a visible thumbnail or the current lightbox item.
     for (const candidate of this.links.keys()) {
       if (this.bytes + link.size <= this.capacity) break
-      if (!this.active.has(candidate)) this.drop(candidate)
+      if (!this.active.has(candidate)) this.removeLink(candidate)
     }
     if (this.bytes + link.size > this.capacity) {
       throw new RefError('Preview cache full', 'preview_limit')
