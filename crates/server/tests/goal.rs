@@ -223,19 +223,14 @@ async fn text_only_goal_targets_only_fresh_text_once() {
     assert!(initial.store.close().is_ok());
     drop(initial);
 
-    let Ok(lease) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(data.join(".attachments.lock"))
-    else {
-        panic!("lease open");
-    };
-    assert!(lease.try_lock().is_ok());
+    let marker = data.join("attachments/.store-id");
+    let hidden = data.join(".store-id.hidden");
+    assert!(std::fs::rename(&marker, &hidden).is_ok());
     let hub = Hub::new(hub_options(cfg.clone(), root));
     let Ok(s) = ops::get_or_load(&hub, &sid).await else {
         panic!("text-only load");
     };
-    drop(lease);
+    assert!(std::fs::rename(&hidden, &marker).is_ok());
     s.lock().title_started = true;
     let conn = hello_conn(&hub);
     call(&hub, &conn, attach_request(&s, None)).await;

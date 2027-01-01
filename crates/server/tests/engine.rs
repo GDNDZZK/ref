@@ -3721,19 +3721,14 @@ fn undo_rechecks_the_entire_disk_prefix() {
 }
 
 fn open_without_lease(cfg: ref_config::Config, root: &std::path::Path) -> Arc<Hub> {
-    let Ok(lease) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(root.join("data/.attachments.lock"))
-    else {
-        panic!("fixture lease");
-    };
-    assert!(lease.try_lock().is_ok());
+    let marker = root.join("data/attachments/.store-id");
+    let hidden = root.join("data/.store-id.hidden");
+    assert!(std::fs::rename(&marker, &hidden).is_ok());
     let hub = Hub::new(hub_options(cfg, root));
-    // Wait for DB startup. Releasing the competing lease must NOT turn this
-    // instance into a reference reader or writer partway through its lifetime.
+    // Wait for DB startup. Restoring the marker must NOT turn this instance
+    // into a reference reader or writer partway through its lifetime.
     assert!(hub.store.flush().is_ok());
-    drop(lease);
+    assert!(std::fs::rename(&hidden, &marker).is_ok());
     hub
 }
 
@@ -3987,23 +3982,16 @@ async fn text_only_preserves_frozen_rows_across_turns() {
     assert!(hub.store.close().is_ok());
     drop(hub);
 
-    // Shared but with the depot inaccessible: preserve the real key, not an
-    // empty projection. Restore the depot and verify the original bytes again.
+    // Depot inaccessible at open: preserve the real key on disk, then restore
+    // the depot and verify the original bytes again.
     let depot = root.join("data/attachments");
     let saved = root.join("saved-depot");
     assert!(std::fs::rename(&depot, &saved).is_ok());
     assert!(std::fs::write(&depot, b"fixture").is_ok());
     let no_depot = Hub::new(hub_options(cfg.clone(), root));
-    let Ok(history) = no_depot.store.load(&seed.id) else {
-        panic!("shared load");
-    };
-    let original = history
-        .messages
-        .iter()
-        .find(|v| v.id == rows[4].1)
-        .expect("reference");
-    assert!(json!(original) == json!(first[4]));
-    assert!(original.prompt_images()[0].image == *image);
+    assert!(no_depot.store.flush().is_ok());
+    assert!(no_depot.store.attachments().is_err());
+    assert!(history_rows(&no_depot, &seed)[4] == rows[4]);
     assert!(no_depot.store.close().is_ok());
     drop(no_depot);
     assert!(std::fs::remove_file(&depot).is_ok());
@@ -7836,11 +7824,10 @@ async fn attachment_retries_recheck_objects_for_turns_and_summaries() {
             let data = &hub.opts.data_dir;
             let probe = |p: &std::path::Path| p.try_exists().map_err(|e| e.kind());
             let marker = probe(&data.join("attachments").join(".store-id"));
-            let writer = probe(&data.join(".attachments-write.lock"));
             let published = probe(&original_path(&hub, &img));
             panic!(
                 "retry prompt: compact={compact} kind={kind} code={:?} \
-                 marker={marker:?} writer={writer:?} published={published:?}",
+                 marker={marker:?} published={published:?}",
                 err.code
             );
         }
