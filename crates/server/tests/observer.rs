@@ -578,7 +578,7 @@ async fn attachment_races() {
     use ref_server::api::handle;
     let _fixture = ATTACHMENT_FIXTURE.lock().await;
 
-    let (_mock, hub, _, s) = run_turn(
+    let (_mock, hub, work, s) = run_turn(
         Arc::new(|_, _| Reply::Text("ok".into())),
         "observer-attachment-races",
     )
@@ -615,7 +615,8 @@ async fn attachment_races() {
     hub.store.save(p);
     assert!(hub.store.flush().is_ok());
     assert!(matches!(read.await, Err(e) if e.code.is_none()));
-    s.lock().window_start_seq = 0;
+    // Start a fresh live session after raw store.save above bumped the DB revision out-of-band.
+    let s = session(&hub, &work, "live-races", BUILD).await;
     for close in [false, true] {
         let req = Request::Prompt {
             session_id: s.id.clone(),

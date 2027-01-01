@@ -1936,7 +1936,11 @@ mod tests {
         let mark = hub.task();
         let (mut ws, task) = loopback(&hub, false).await;
         send_frame(&mut ws, 2, attach_req(&a, true)).await;
+        let (id, ok, _, _) = next_response(&mut ws, SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (2, true));
         send_frame(&mut ws, 3, attach_req(&b, false)).await;
+        let (id, ok, _, _) = next_response(&mut ws, SESSION_STOP_WAIT).await;
+        assert_eq!((id, ok), (3, true));
         through_ping(&mut ws).await;
         let frames = through_barrier(&mut ws, Request::StashAll { name: None }).await;
         ws.close(None).await.unwrap();
@@ -2199,6 +2203,7 @@ mod tests {
                     continue; // no late Attach in this schedule
                 }
                 let frames = timeout(SESSION_STOP_WAIT, async {
+                    let mut seen = vec![];
                     if let Some(id) = reply {
                         let req = if id == 4 {
                             watch_all = true;
@@ -2208,8 +2213,22 @@ mod tests {
                             attach_req(&s, false)
                         };
                         send_frame(&mut ws, id, req).await;
+                        while let Some(Ok(WsMsg::Text(text))) = ws.next().await {
+                            let frame: ServerFrame = serde_json::from_str(&text).unwrap();
+                            let done = matches!(
+                                &frame,
+                                ServerFrame::Response { id: rid, .. } if *rid == id
+                            );
+                            seen.push(frame);
+                            if done {
+                                break;
+                            }
+                        }
+                        // Ensure attach() has exited the session lock and enqueued any warnings.
+                        drop(s.lock());
                     }
-                    phase(&mut ws, 90 + step as u64).await
+                    seen.extend(phase(&mut ws, 90 + step as u64).await);
+                    seen
                 })
                 .await
                 .expect("warning phase");
@@ -2450,11 +2469,28 @@ mod tests {
                     .unwrap_or_else(|_| panic!("encode"));
                 assert!(c.send(WsMsg::text(text)).await.is_ok());
             }
+            let mut responses = std::collections::HashMap::new();
+            let mut errors = 0;
             send_frame(&mut c, 6, attach_req(&s, false)).await;
-            assert_eq!(
-                next_response(&mut c, crate::ops::SESSION_STOP_WAIT).await.0,
-                6
-            );
+            while !responses.contains_key(&6) {
+                let Some(Ok(WsMsg::Text(text))) = timeout(crate::ops::SESSION_STOP_WAIT, c.next())
+                    .await
+                    .expect("responses timeout")
+                else {
+                    panic!("closed while waiting for responses");
+                };
+                match serde_json::from_str::<ServerFrame>(&text).unwrap() {
+                    ServerFrame::Response { id, ok, .. } => {
+                        responses.insert(id, ok);
+                    }
+                    ServerFrame::Toast {
+                        level: ref_proto::ToastLevel::Error,
+                        ..
+                    } => errors += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(responses.get(&6), Some(&true));
             send_frame(&mut c, 60, attach_req(&s, false)).await;
             send_frame(&mut c, 7, missing()).await;
             if observer {
@@ -2473,9 +2509,7 @@ mod tests {
                 )
                 .await;
             }
-            let expected_count = if observer { 3 } else { 2 };
-            let mut responses = std::collections::HashMap::new();
-            let mut errors = 0;
+            let expected_count = if observer { 4 } else { 3 };
             while responses.len() < expected_count || errors < 1 {
                 let Some(Ok(WsMsg::Text(text))) = timeout(crate::ops::SESSION_STOP_WAIT, c.next())
                     .await

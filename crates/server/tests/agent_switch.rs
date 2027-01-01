@@ -405,7 +405,15 @@ fn matches_note(rows: &Rows, sid: &str, agent: &str, expected: &[ref_proto::Mess
         || *pinned != Sql::from(info.pinned_at)
         || *closed != Sql::from(info.closed_at)
         || !serde_json::from_str::<serde_json::Value>(extra).is_ok_and(|v| {
-            v == json!({"reported": false, "context_notice": false, "model_explicit": false})
+            v.as_object().is_some_and(|o| {
+                o.len() == 4
+                    && o.get("reported") == Some(&json!(false))
+                    && o.get("context_notice") == Some(&json!(false))
+                    && o.get("model_explicit") == Some(&json!(false))
+                    && o.get("revision")
+                        .and_then(serde_json::Value::as_u64)
+                        .is_some_and(|r| r >= 1)
+            })
         })
         || rows.len() != expected.len() + 1
     {

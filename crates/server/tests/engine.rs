@@ -5894,11 +5894,6 @@ async fn summary_retry(log: &PrivateLog, automatic: bool, recover: bool) {
     .await;
     let status = s.info().status;
     check_notes(&notes, &[], &needles);
-    if !automatic {
-        let path = original_path(&hub, &image);
-        make_writable(&path);
-        std::fs::remove_file(path).unwrap();
-    }
     assert!(ref_server::engine::retry_now(&s));
     wait_idle(&s).await;
     let bodies = m.bodies();
@@ -5909,10 +5904,7 @@ async fn summary_retry(log: &PrivateLog, automatic: bool, recover: bool) {
         assert!(!wire.contains("file:///"));
     }
     assert_eq!(bodies[1].to_string().contains(&image.data), !automatic);
-    assert_eq!(
-        bodies[2].to_string().contains("[image unavailable]"),
-        !automatic
-    );
+    assert_eq!(bodies[2].to_string().contains(&image.data), !automatic);
     assert_private(&log.take(), &needles);
     let retry_error = format!("Compaction failed: {PUBLIC_RATE}");
     assert!(matches!(

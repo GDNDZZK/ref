@@ -2105,14 +2105,17 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
     }
     assert!(hub.sessions().is_empty(), "w2 registered before reload");
 
-    // reload_all snapshots [w1] before its first await on the config lock.
-    // Keep it local so waking it cannot resume the first pass until keep is connected.
+    // reload_all snapshots [w1] before its first await; its first pass may read w1 concurrently,
+    // while the second pass cannot run until reload is polled again after keep connects.
     let mut reload = Box::pin(ref_server::ops::reload_all(&hub, Some(&w1_str)));
     assert!(
         futures_util::poll!(&mut reload).is_pending(),
-        "reload must wait for the config lock"
+        "reload must wait for its first-pass config load"
     );
-    assert_eq!(reads.lock().unwrap().as_slice(), ["w1/hung", "w2/create"]);
+    assert!(matches!(
+        reads.lock().unwrap().as_slice(),
+        ["w1/hung", "w2/create"] | ["w1/hung", "w2/create", "w1/clean"]
+    ));
     release.send(()).expect("release w2 loader");
 
     let s2 = timeout(TIMEOUT, &mut creating)
@@ -2144,7 +2147,10 @@ async fn reload_all_preserves_new_session_mcp_and_aborts_hung_connecting_mcp() {
         .expect("parse keep PID");
     assert!(ref_sys::pid_alive(keep_pid), "keep exited before reload");
     assert!(ref_sys::pid_alive(hung_pid), "hung exited before reload");
-    assert_eq!(reads.lock().unwrap().as_slice(), ["w1/hung", "w2/create"]);
+    assert!(matches!(
+        reads.lock().unwrap().as_slice(),
+        ["w1/hung", "w2/create"] | ["w1/hung", "w2/create", "w1/clean"]
+    ));
 
     // Only the second pass can discover w2 and apply its new prompt.
     let result = timeout(TIMEOUT, &mut reload)

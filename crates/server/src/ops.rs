@@ -2520,6 +2520,7 @@ pub(crate) mod tests {
                     .await
                     .is_ok()
             );
+            p.reached(Point::ConfigSkipped, 1).await;
             assert_eq!(p.count(Point::ConfigWait), 1);
             assert_eq!(p.count(Point::ConfigSkipped), 1);
             assert_eq!(p.count(Point::ConfigWork), 0);
