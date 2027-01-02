@@ -22,6 +22,7 @@
 
 #include <atomic>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -59,6 +60,8 @@ signals:
 	void notice(QQuickItem* owner, const QString& code);
 
 private:
+	friend class TestMainWindow;
+
 	enum class SourceKind
 	{
 		SessionBitmap,
@@ -73,6 +76,26 @@ private:
 		Gif,
 		Webp,
 		Svg,
+	};
+
+	enum class CommitState : int
+	{
+		Pending = 0,
+		Cancelled = 1,
+		Committing = 2,
+	};
+
+	enum class WriteStatus
+	{
+		Written,
+		Cancelled,
+		Failed,
+	};
+
+	struct WriteResult
+	{
+		WriteStatus status = WriteStatus::Failed;
+		QString errorCode;
 	};
 
 	struct PreparedImage
@@ -96,6 +119,8 @@ private:
 		bool readyForSave = false;
 		bool writing = false;
 		bool revoked = false;
+		std::shared_ptr<std::atomic_bool> cancelled = std::make_shared<std::atomic_bool>(false);
+		std::shared_ptr<std::atomic<CommitState>> commitState = std::make_shared<std::atomic<CommitState>>(CommitState::Pending);
 		QString rawName;
 		QString preferredFormat;
 
@@ -140,14 +165,18 @@ private:
 	bool isCurrentOp(quint64 serial) const;
 	bool verifySessionAuth(ActiveOp& op, bool requireVisible) const;
 	void invalidateSessionOp(const QString& reasonCode);
+	bool tryCancelActive();
 	void clearActive();
 	void failActive(quint64 serial, const QString& code);
 
 	static std::expected<QImage, QString> rasterForCopy(const PreparedImage& prepared, bool* scaledOut = nullptr);
-	static std::expected<void, QString> writeImage(const PreparedImage& prepared,
-	                                               const QUrl& file,
-	                                               int filterIndex,
-	                                               bool* scaledOut = nullptr);
+	static WriteResult writeImage(const PreparedImage& prepared,
+	                              const QUrl& file,
+	                              int filterIndex,
+	                              const std::shared_ptr<std::atomic_bool>& cancelled,
+	                              const std::shared_ptr<std::atomic<CommitState>>& commitState,
+	                              const std::function<void()>& beforeCommitForTest = {},
+	                              bool* scaledOut = nullptr);
 
 	Workspace& m_workspace;
 	ChatImageProvider& m_images;
@@ -157,4 +186,5 @@ private:
 	QTimer m_diagramTimeout;
 	quint64 m_serial = 0;
 	std::optional<ActiveOp> m_active;
+	std::function<void()> m_beforeCommitForTest;
 };

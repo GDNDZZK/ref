@@ -1617,14 +1617,6 @@ $ARGUMENTS</translation>
         <translation>全部重置</translation>
     </message>
     <message>
-        <source>Undo reset</source>
-        <translation>撤销重置</translation>
-    </message>
-    <message>
-        <source>Redo reset</source>
-        <translation>重做重置</translation>
-    </message>
-    <message>
         <source>This will also reset %1 other changes (%2 hidden). Their grouping cannot be verified. Apply to draft only?</source>
         <translation>还将重置 %1 项其他改动（其中 %2 项已隐藏）。无法核实它们是否同组。仅应用到草稿？</translation>
     </message>

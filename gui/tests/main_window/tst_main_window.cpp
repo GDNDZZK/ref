@@ -54,6 +54,7 @@
 #include <QQuickTextureFactory>
 #include <QQuickWindow>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QSignalMapper>
 #include <QSignalSpy>
 #include <QStyleHints>
@@ -6850,6 +6851,119 @@ void TestMainWindow::imageContextMenuKeepsOriginalBytes()
 	QTRY_COMPARE(failedSpy.count(), 5);
 	QCOMPARE(failedSpy.last().at(1).toString(), u"expired"_s);
 	QVERIFY(!QFileInfo::exists(staleCachePath));
+
+	const auto freshSecondSource = [&] {
+		QVariantMap src = secondSource;
+		src.insert(u"cacheGeneration"_s, f.workspace->imageCacheGeneration());
+		return src;
+	};
+
+	// 7. Cache clear right after save() while the worker task is queued aborts before opening QSaveFile.
+	imageExport.prepare(lightbox, freshSecondSource(), true);
+	QTRY_COMPARE(saveReadySpy.count(), 10);
+	const QString revokedQueuedPath = exportDir.filePath(u"revoked_queued.png"_s);
+	{
+		QSemaphore workerEntered;
+		QSemaphore releaseWorker;
+		const auto releaseGuard = qScopeGuard([&] {
+			releaseWorker.release();
+			imageExport.m_worker.waitForDone();
+		});
+		imageExport.m_worker.start([&workerEntered, &releaseWorker] {
+			workerEntered.release();
+			static_cast<void>(releaseWorker.tryAcquire(1, 5000));
+		});
+		QVERIFY(workerEntered.tryAcquire(1, 5000));
+		imageExport.save(lightbox, QUrl::fromLocalFile(revokedQueuedPath), 0);
+		emit f.workspace->clearImageCacheRequested();
+	}
+	QCoreApplication::processEvents();
+	QCOMPARE(failedSpy.count(), 6);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"expired"_s);
+	QCOMPARE(finishedSpy.count(), 3);
+	QVERIFY(!QFileInfo::exists(revokedQueuedPath));
+
+	// 8. Cache clear after QSaveFile::write() and before commit() cancels writing and preserves the existing file.
+	const QString revokedOverwritePath = exportDir.filePath(u"revoked_overwrite.png"_s);
+	{
+		QFile existingTarget(revokedOverwritePath);
+		QVERIFY(existingTarget.open(QIODevice::WriteOnly));
+		QCOMPARE(existingTarget.write("keep-before-commit"), static_cast<qint64>(18));
+	}
+	imageExport.prepare(lightbox, freshSecondSource(), true);
+	QTRY_COMPARE(saveReadySpy.count(), 11);
+	{
+		QSemaphore beforeCommitEntered;
+		QSemaphore releaseBeforeCommit;
+		const auto cleanupHook = qScopeGuard([&] {
+			imageExport.m_beforeCommitForTest = {};
+			releaseBeforeCommit.release();
+			imageExport.m_worker.waitForDone();
+		});
+		imageExport.m_beforeCommitForTest = [&beforeCommitEntered, &releaseBeforeCommit] {
+			beforeCommitEntered.release();
+			static_cast<void>(releaseBeforeCommit.tryAcquire(1, 5000));
+		};
+		imageExport.save(lightbox, QUrl::fromLocalFile(revokedOverwritePath), 0);
+		QVERIFY(beforeCommitEntered.tryAcquire(1, 5000));
+		emit f.workspace->clearImageCacheRequested();
+	}
+	QCoreApplication::processEvents();
+	QCOMPARE(failedSpy.count(), 7);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"expired"_s);
+	QCOMPARE(finishedSpy.count(), 3);
+	QCOMPARE(readAllFile(revokedOverwritePath), QByteArrayLiteral("keep-before-commit"));
+
+	// 9. Explicit cancel() right after save() aborts before disk write without emitting failed or finished.
+	imageExport.prepare(lightbox, freshSecondSource(), true);
+	QTRY_COMPARE(saveReadySpy.count(), 12);
+	const QString cancelledQueuedPath = exportDir.filePath(u"cancelled_queued.png"_s);
+	{
+		QSemaphore workerEntered;
+		QSemaphore releaseWorker;
+		const auto releaseGuard = qScopeGuard([&] {
+			releaseWorker.release();
+			imageExport.m_worker.waitForDone();
+		});
+		imageExport.m_worker.start([&workerEntered, &releaseWorker] {
+			workerEntered.release();
+			static_cast<void>(releaseWorker.tryAcquire(1, 5000));
+		});
+		QVERIFY(workerEntered.tryAcquire(1, 5000));
+		imageExport.save(lightbox, QUrl::fromLocalFile(cancelledQueuedPath), 0);
+		imageExport.cancel(lightbox);
+	}
+	QCoreApplication::processEvents();
+	QCOMPARE(failedSpy.count(), 7);
+	QCOMPARE(finishedSpy.count(), 3);
+	QVERIFY(!QFileInfo::exists(cancelledQueuedPath));
+
+	// 10. Owner destruction right after save() aborts before disk write without emitting failed or finished.
+	const QString ownerDestroyedPath = exportDir.filePath(u"owner_destroyed.png"_s);
+	{
+		auto tempOwner = std::make_unique<QQuickItem>();
+		const QVariantMap localSource{{u"sourceUrl"_s, u"data:image/png;base64,"_s + attB64},
+		                              {u"name"_s, u"local.png"_s}};
+		imageExport.prepare(tempOwner.get(), localSource, true);
+		QTRY_COMPARE(saveReadySpy.count(), 13);
+		QSemaphore workerEntered;
+		QSemaphore releaseWorker;
+		const auto releaseGuard = qScopeGuard([&] {
+			releaseWorker.release();
+			imageExport.m_worker.waitForDone();
+		});
+		imageExport.m_worker.start([&workerEntered, &releaseWorker] {
+			workerEntered.release();
+			static_cast<void>(releaseWorker.tryAcquire(1, 5000));
+		});
+		QVERIFY(workerEntered.tryAcquire(1, 5000));
+		imageExport.save(tempOwner.get(), QUrl::fromLocalFile(ownerDestroyedPath), 0);
+		tempOwner.reset();
+	}
+	QCoreApplication::processEvents();
+	QCOMPARE(failedSpy.count(), 7);
+	QCOMPARE(finishedSpy.count(), 3);
+	QVERIFY(!QFileInfo::exists(ownerDestroyedPath));
 
 	QTest::keyClick(window, Qt::Key_Escape);
 	QTRY_VERIFY(!lightbox->property("shown").toBool());
