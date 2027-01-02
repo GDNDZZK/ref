@@ -3,11 +3,14 @@ mod tests;
 
 use super::{Config, MAX_BYTES, Preview, Result, authorize, blocking, limited_read};
 use super::{Limit, Permission, Redirect, Timeout, Unavailable};
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ref_config::ProxyConfig;
 use ref_sys::proxy::SystemProxy;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, LOCATION};
+use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, HeaderValue, LOCATION};
 use reqwest::{Client, ClientBuilder, Request, Response, StatusCode, Url};
 use std::collections::HashSet;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
@@ -111,17 +114,92 @@ fn validate_host_or_public_ip(url: &Url) -> Result<()> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ProxySpec {
+    url: Url,
+    http_auth: Option<HeaderValue>,
+}
+
+impl fmt::Debug for ProxySpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut redacted = self.url.clone();
+        if !redacted.username().is_empty() {
+            let _ = redacted.set_username("***");
+        }
+        if redacted.password().is_some() {
+            let _ = redacted.set_password(Some("***"));
+        }
+        f.debug_struct("ProxySpec")
+            .field("url", &redacted.as_str())
+            .field("has_http_auth", &self.http_auth.is_some())
+            .finish()
+    }
+}
+
+impl ProxySpec {
+    fn from_intercept(intercept: Intercept, target_url: &Url) -> Result<Self> {
+        let proxy_uri = intercept.uri();
+        let scheme = proxy_uri.scheme_str().ok_or(Permission)?;
+        let authority = proxy_uri.authority().ok_or(Permission)?;
+        let raw_proxy = if let Some((user, pass)) = intercept.raw_auth() {
+            let user = utf8_percent_encode(user, NON_ALPHANUMERIC);
+            let pass = utf8_percent_encode(pass, NON_ALPHANUMERIC);
+            format!("{scheme}://{user}:{pass}@{authority}/")
+        } else {
+            format!("{scheme}://{authority}/")
+        };
+        let mut url = crate::http::validate_proxy_url(&raw_proxy).map_err(|_| Permission)?;
+        if url.port().is_none()
+            && matches!(url.scheme(), "socks4" | "socks4a" | "socks5" | "socks5h")
+        {
+            url.set_port(Some(1080)).map_err(|_| Permission)?;
+        }
+        let spec = Self {
+            url,
+            http_auth: intercept.basic_auth().cloned(),
+        };
+        if !spec.intercepts(target_url) {
+            return Err(Permission);
+        }
+        Ok(spec)
+    }
+
+    fn intercepts(&self, target_url: &Url) -> bool {
+        let Ok(target_uri) = target_url.as_str().parse() else {
+            return false;
+        };
+        Matcher::builder()
+            .all(self.url.as_str())
+            .build()
+            .intercept(&target_uri)
+            .is_some()
+    }
+
+    /// `socks4://` and `socks5://` resolve the target hostname locally in `reqwest`
+    /// before forwarding the resolved IP to the proxy; `http://`, `https://`,
+    /// `socks4a://`, and `socks5h://` delegate DNS resolution to the remote proxy.
+    fn uses_local_dns(&self) -> bool {
+        matches!(self.url.scheme(), "socks4" | "socks5")
+    }
+
+    fn to_reqwest_proxy(&self) -> Result<reqwest::Proxy> {
+        let mut proxy = reqwest::Proxy::all(self.url.clone()).map_err(|_| Permission)?;
+        if let Some(auth) = &self.http_auth {
+            proxy = proxy.custom_http_auth(auth.clone());
+        }
+        Ok(proxy)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Route {
     Direct,
-    Proxy(Option<SystemProxy>),
+    Proxy(ProxySpec),
 }
 
-fn desktop_proxy_intercepts(url: &Url, desktop: &SystemProxy) -> bool {
-    let Ok(uri) = url.as_str().parse() else {
-        return false;
-    };
-    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
+fn desktop_proxy_intercept(url: &Url, desktop: &SystemProxy) -> Option<Intercept> {
+    let uri = url.as_str().parse().ok()?;
+    let mut builder = Matcher::builder();
     if let Some(http) = desktop.http.as_deref() {
         builder = builder.http(http);
     }
@@ -134,7 +212,7 @@ fn desktop_proxy_intercepts(url: &Url, desktop: &SystemProxy) -> bool {
     if let Some(no) = desktop.no_proxy_csv() {
         builder = builder.no(no);
     }
-    builder.build().intercept(&uri).is_some()
+    builder.build().intercept(&uri)
 }
 
 fn resolve_route(url: &Url, proxy: &ProxyConfig) -> Result<Route> {
@@ -142,19 +220,24 @@ fn resolve_route(url: &Url, proxy: &ProxyConfig) -> Result<Route> {
         ProxyConfig::Direct => Ok(Route::Direct),
         ProxyConfig::Invalid(_) => Err(Permission),
         ProxyConfig::Custom(raw) => {
-            crate::http::validate_proxy_url(raw).map_err(|_| Permission)?;
-            Ok(Route::Proxy(None))
+            let proxy_url = crate::http::validate_proxy_url(raw).map_err(|_| Permission)?;
+            let target_uri = url.as_str().parse().map_err(|_| Permission)?;
+            let intercept = Matcher::builder()
+                .all(proxy_url.as_str())
+                .build()
+                .intercept(&target_uri)
+                .ok_or(Permission)?;
+            Ok(Route::Proxy(ProxySpec::from_intercept(intercept, url)?))
         }
         ProxyConfig::System => {
-            let uri = url.as_str().parse().map_err(|_| Permission)?;
-            let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
-            if matcher.intercept(&uri).is_some() {
-                return Ok(Route::Proxy(None));
+            let target_uri = url.as_str().parse().map_err(|_| Permission)?;
+            if let Some(intercept) = Matcher::from_system().intercept(&target_uri) {
+                return Ok(Route::Proxy(ProxySpec::from_intercept(intercept, url)?));
             }
             if let Some(desktop) = crate::http::resolve_desktop_proxy(url, proxy)
-                && desktop_proxy_intercepts(url, &desktop)
+                && let Some(intercept) = desktop_proxy_intercept(url, &desktop)
             {
-                return Ok(Route::Proxy(Some(desktop)));
+                return Ok(Route::Proxy(ProxySpec::from_intercept(intercept, url)?));
             }
             Ok(Route::Direct)
         }
@@ -167,8 +250,8 @@ trait Transport {
     async fn send_proxied(
         &self,
         request: Request,
-        proxy: &ProxyConfig,
-        desktop_proxy: Option<&SystemProxy>,
+        proxy: &ProxySpec,
+        pinned: Option<&[SocketAddr]>,
     ) -> Result<Response>;
 }
 
@@ -203,15 +286,19 @@ fn base_client_builder() -> ClientBuilder {
         .no_zstd()
 }
 
-fn proxied_client(
-    url: &Url,
-    proxy: &ProxyConfig,
-    desktop_proxy: Option<&SystemProxy>,
-) -> Result<Client> {
-    crate::http::apply_proxy(base_client_builder(), url, proxy, desktop_proxy)
-        .map_err(|_| Permission)?
-        .build()
-        .map_err(network_error)
+fn proxied_client(url: &Url, proxy: &ProxySpec, pinned: Option<&[SocketAddr]>) -> Result<Client> {
+    if !proxy.intercepts(url) {
+        return Err(Permission);
+    }
+    let mut builder = base_client_builder()
+        .no_proxy()
+        .proxy(proxy.to_reqwest_proxy()?);
+    if proxy.uses_local_dns() {
+        let addrs = pinned.filter(|a| !a.is_empty()).ok_or(Permission)?;
+        let name = url.host_str().ok_or(Permission)?;
+        builder = builder.resolve_to_addrs(name, addrs);
+    }
+    builder.build().map_err(network_error)
 }
 
 impl Transport for Live {
@@ -247,10 +334,10 @@ impl Transport for Live {
     async fn send_proxied(
         &self,
         request: Request,
-        proxy: &ProxyConfig,
-        desktop_proxy: Option<&SystemProxy>,
+        proxy: &ProxySpec,
+        pinned: Option<&[SocketAddr]>,
     ) -> Result<Response> {
-        let client = proxied_client(request.url(), proxy, desktop_proxy)?;
+        let client = proxied_client(request.url(), proxy, pinned)?;
         client.execute(request).await.map_err(network_error)
     }
 }
@@ -364,10 +451,20 @@ async fn follow<F: Future<Output = Result<()>>>(
                 let request = Request::new(reqwest::Method::GET, url.clone());
                 transport.send(request, &pinned).await?
             }
-            Route::Proxy(desktop_proxy) => {
+            Route::Proxy(proxy) => {
+                // Local-DNS SOCKS (`socks4`/`socks5`) resolves target names on this host
+                // before handing the IP to the proxy, so validate and pin public IPs here.
+                // `http`, `https`, `socks4a`, and `socks5h` resolve DNS on the remote proxy.
+                let pinned = if proxy.uses_local_dns() {
+                    let addrs = addresses(&url, transport).await?;
+                    recheck().await?;
+                    Some(addrs)
+                } else {
+                    None
+                };
                 let request = Request::new(reqwest::Method::GET, url.clone());
                 transport
-                    .send_proxied(request, &cfg.proxy, desktop_proxy.as_ref())
+                    .send_proxied(request, &proxy, pinned.as_deref())
                     .await?
             }
         };

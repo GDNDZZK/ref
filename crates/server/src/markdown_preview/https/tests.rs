@@ -7,12 +7,14 @@ use tokio_tungstenite::tungstenite::http::Response as HttpResponse;
 
 const ORIGIN: &str = "https://files.example.org/item?secret=a%2Fb&x=1";
 
+type ProxiedCall = (String, ProxySpec, Option<Vec<SocketAddr>>);
+
 #[derive(Default)]
 struct Mock {
     dns: RefCell<Vec<String>>,
     answers: RefCell<VecDeque<Vec<SocketAddr>>>,
     requests: RefCell<Vec<(String, Vec<SocketAddr>)>>,
-    proxied_requests: RefCell<Vec<(String, ProxyConfig)>>,
+    proxied_requests: RefCell<Vec<ProxiedCall>>,
     replies: RefCell<VecDeque<Result<Response>>>,
 }
 
@@ -32,15 +34,9 @@ impl Mock {
     }
 
     async fn run_url(&self, raw: &str, config: &Config) -> Result<Vec<u8>> {
-        follow(
-            parse(raw)?,
-            raw.into(),
-            config,
-            "build",
-            self,
-            async || Ok(()),
-        )
-        .await
+        let url = parse(raw)?;
+        let ok = async || Ok(());
+        follow(url, raw.into(), config, "build", self, ok).await
     }
 }
 
@@ -69,14 +65,15 @@ impl Transport for Mock {
     async fn send_proxied(
         &self,
         request: Request,
-        proxy: &ProxyConfig,
-        _desktop_proxy: Option<&SystemProxy>,
+        proxy: &ProxySpec,
+        pinned: Option<&[SocketAddr]>,
     ) -> Result<Response> {
         assert_eq!(request.method(), reqwest::Method::GET);
         assert!(request.headers().is_empty());
-        self.proxied_requests
-            .borrow_mut()
-            .push((request.url().to_string(), proxy.clone()));
+        let url = request.url().to_string();
+        let addrs = pinned.map(ToOwned::to_owned);
+        let call = (url, proxy.clone(), addrs);
+        self.proxied_requests.borrow_mut().push(call);
         self.replies
             .borrow_mut()
             .pop_front()
@@ -140,53 +137,83 @@ async fn https_policy() {
     }
     assert!(mock.dns.borrow().is_empty());
     let origin = parse(ORIGIN).unwrap();
-    assert_eq!(resolve_route(&origin, &ProxyConfig::Direct), Ok(Route::Direct));
-    for custom in [
-        "http://proxy.example.org",
-        "https://user:pass@proxy.example.org:8443",
-        "socks5h://127.0.0.1:1080",
+    let pinned = ["1.1.1.1:443".parse().unwrap()];
+    assert_eq!(
+        resolve_route(&origin, &ProxyConfig::Direct),
+        Ok(Route::Direct)
+    );
+    for (custom, local_dns, has_http_auth) in [
+        ("http://proxy.example.org", false, false),
+        ("https://user:pass@proxy.example.org:8443", false, true),
+        ("http://user%40org:p%40ss@proxy.example.org:8080", false, true),
+        ("socks4a://127.0.0.1:1080", false, false),
+        ("socks5h://127.0.0.1:1080", false, false),
+        ("socks5h://alice:s3%25cr%3Aet@[::1]:1080", false, false),
+        ("socks4://127.0.0.1", true, false),
+        ("socks5://127.0.0.1:1080", true, false),
     ] {
         let proxy = ProxyConfig::Custom(custom.into());
-        assert_eq!(resolve_route(&origin, &proxy), Ok(Route::Proxy(None)));
-        assert!(proxied_client(&origin, &proxy, None).is_ok());
+        let Route::Proxy(spec) = resolve_route(&origin, &proxy).unwrap() else {
+            panic!("expected proxied route for {custom}");
+        };
+        assert_eq!(spec.uses_local_dns(), local_dns, "{custom}");
+        assert_eq!(spec.http_auth.is_some(), has_http_auth, "{custom}");
+        if local_dns {
+            assert_eq!(spec.url.port(), Some(1080), "{custom}");
+            let err = proxied_client(&origin, &spec, None).unwrap_err();
+            assert_eq!(err, Permission);
+            assert!(proxied_client(&origin, &spec, Some(&pinned)).is_ok());
+        } else {
+            assert!(proxied_client(&origin, &spec, None).is_ok());
+        }
     }
     for bad in [
-        ProxyConfig::Invalid("bad proxy".into()),
-        ProxyConfig::Custom("ftp://proxy.example.org".into()),
+        "ftp://proxy.example.org",
+        "socks5h://proxy%20name:1080",
+        "socks5h://代理.example.org:1080",
+        "socks5://user:pass@bad%2ehost:1080",
+        "http://proxy.example.org:8080#frag",
     ] {
-        assert_eq!(resolve_route(&origin, &bad), Err(Permission));
-        assert!(matches!(proxied_client(&origin, &bad, None), Err(Permission)));
+        assert!(crate::http::validate_proxy_url(bad).is_err(), "{bad}");
+        let proxy = ProxyConfig::Custom(bad.into());
+        assert_eq!(resolve_route(&origin, &proxy), Err(Permission), "{bad}");
     }
+    assert_eq!(
+        resolve_route(&origin, &ProxyConfig::Invalid("bad proxy".into())),
+        Err(Permission)
+    );
     let desktop = SystemProxy {
         http: None,
         https: Some("http://127.0.0.1:7890".into()),
         all: None,
         no_proxy: Vec::new(),
     };
-    let system = ProxyConfig::System;
-    assert!(desktop_proxy_intercepts(&origin, &desktop));
-    assert!(proxied_client(&origin, &system, Some(&desktop)).is_ok());
+    let intercept = desktop_proxy_intercept(&origin, &desktop).unwrap();
+    let spec = ProxySpec::from_intercept(intercept, &origin).unwrap();
+    assert!(proxied_client(&origin, &spec, None).is_ok());
     let all_desktop = SystemProxy {
         http: None,
         https: None,
         all: Some("socks5h://127.0.0.1:1080".into()),
         no_proxy: Vec::new(),
     };
-    assert!(desktop_proxy_intercepts(&origin, &all_desktop));
-    let http_only_desktop = SystemProxy {
+    let intercept = desktop_proxy_intercept(&origin, &all_desktop).unwrap();
+    let spec = ProxySpec::from_intercept(intercept, &origin).unwrap();
+    assert!(proxied_client(&origin, &spec, None).is_ok());
+    let http_only = SystemProxy {
         http: Some("http://127.0.0.1:7890".into()),
         https: None,
         all: None,
         no_proxy: Vec::new(),
     };
-    assert!(!desktop_proxy_intercepts(&origin, &http_only_desktop));
-    let bypassed_desktop = SystemProxy {
+    assert!(desktop_proxy_intercept(&origin, &http_only).is_none());
+    let bypassed = SystemProxy {
         http: None,
         https: Some("http://127.0.0.1:7890".into()),
         all: None,
         no_proxy: vec!["*.example.org".into()],
     };
-    assert!(!desktop_proxy_intercepts(&origin, &bypassed_desktop));
+    assert!(desktop_proxy_intercept(&origin, &bypassed).is_none());
 }
 
 #[tokio::test]
@@ -214,6 +241,10 @@ async fn custom_proxy_allows_https_and_preserves_guards() {
     assert_eq!(bytes, jpeg);
     assert!(mock.dns.borrow().is_empty());
     assert!(mock.requests.borrow().is_empty());
+    let origin = parse(ORIGIN).unwrap();
+    let Route::Proxy(expected_spec) = resolve_route(&origin, &proxy).unwrap() else {
+        panic!("expected proxied route");
+    };
     {
         let calls = mock.proxied_requests.borrow();
         assert_eq!(calls.len(), 4);
@@ -221,7 +252,10 @@ async fn custom_proxy_allows_https_and_preserves_guards() {
         assert_eq!(calls[1].0, "https://files.example.org/next");
         assert_eq!(calls[2].0, "https://cdn.example.org/img?sig=a%2Fb&k=2");
         assert_eq!(calls[3].0, "https://store.example.org:8443/raw?token=x");
-        assert!(calls.iter().all(|(_, used)| used == &proxy));
+        for (_, used, pin) in calls.iter() {
+            assert_eq!(used, &expected_spec);
+            assert!(pin.is_none());
+        }
     }
 
     for public_ip in [
@@ -274,6 +308,8 @@ async fn custom_proxy_allows_https_and_preserves_guards() {
     for invalid_proxy in [
         ProxyConfig::Invalid("invalid proxy".into()),
         ProxyConfig::Custom("ftp://proxy.example.org".into()),
+        ProxyConfig::Custom("socks5h://proxy%20name:1080".into()),
+        ProxyConfig::Custom("socks5h://代理.example.org:1080".into()),
     ] {
         let bad_cfg = Config {
             proxy: invalid_proxy,
@@ -323,6 +359,73 @@ async fn custom_proxy_allows_https_and_preserves_guards() {
         assert!(mock.requests.borrow().is_empty());
         assert_eq!(mock.proxied_requests.borrow().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn local_dns_socks_proxy_validates_and_pins_public_ips() {
+    let jpeg = sample(image::ImageFormat::Jpeg);
+    for raw_proxy in ["socks5://127.0.0.1:1080", "socks4://127.0.0.1:1080"] {
+        let config = Config {
+            proxy: ProxyConfig::Custom(raw_proxy.into()),
+            ..Default::default()
+        };
+
+        let public_addr: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let lan_addr: SocketAddr = "192.168.1.1:443".parse().unwrap();
+        for private in [
+            vec!["127.0.0.1:443".parse().unwrap()],
+            vec!["10.0.0.1:443".parse().unwrap()],
+            vec!["169.254.169.254:443".parse().unwrap()],
+            vec!["[::1]:443".parse().unwrap()],
+            vec![public_addr, lan_addr],
+        ] {
+            let mock = Mock::default();
+            mock.answers.borrow_mut().push_back(private);
+            assert_eq!(mock.run(&config).await, Err(Permission));
+            assert_eq!(mock.dns.borrow().len(), 1);
+            assert!(mock.requests.borrow().is_empty());
+            assert!(mock.proxied_requests.borrow().is_empty());
+        }
+
+        let mock = Mock::default();
+        mock.answers.borrow_mut().push_back(vec![public_addr]);
+        let response = HttpResponse::builder().body(jpeg.clone()).unwrap();
+        mock.replies.borrow_mut().push_back(Ok(response.into()));
+        assert_eq!(mock.run(&config).await.unwrap(), jpeg);
+        assert_eq!(mock.dns.borrow().len(), 1);
+        assert!(mock.requests.borrow().is_empty());
+        {
+            let calls = mock.proxied_requests.borrow();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, ORIGIN);
+            assert_eq!(calls[0].2, Some(vec![public_addr]));
+        }
+
+        let mock = Mock::default();
+        mock.redirect(302, "/next");
+        let mixed = vec![public_addr, "10.0.0.1:443".parse().unwrap()];
+        mock.answers.borrow_mut().push_back(vec![public_addr]);
+        mock.answers.borrow_mut().push_back(mixed);
+        assert_eq!(mock.run(&config).await, Err(Permission));
+        assert_eq!(mock.dns.borrow().len(), 2);
+        assert_eq!(mock.proxied_requests.borrow().len(), 1);
+    }
+
+    let remote_dns_cfg = Config {
+        proxy: ProxyConfig::Custom("socks5h://127.0.0.1:1080".into()),
+        ..Default::default()
+    };
+    let mock = Mock::default();
+    let private = vec!["127.0.0.1:443".parse().unwrap()];
+    mock.answers.borrow_mut().push_back(private);
+    let response = HttpResponse::builder().body(jpeg.clone()).unwrap();
+    mock.replies.borrow_mut().push_back(Ok(response.into()));
+    assert_eq!(mock.run(&remote_dns_cfg).await.unwrap(), jpeg);
+    assert!(mock.dns.borrow().is_empty());
+    assert!(mock.requests.borrow().is_empty());
+    let calls = mock.proxied_requests.borrow();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].2.is_none());
 }
 
 #[tokio::test]

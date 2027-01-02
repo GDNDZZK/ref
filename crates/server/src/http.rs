@@ -1,6 +1,7 @@
 //! Shared outbound HTTP client builder honoring global `ProxyConfig`.
 
 use anyhow::{Result, anyhow, bail};
+use hyper_util::client::proxy::matcher::Matcher;
 use ref_config::ProxyConfig;
 use reqwest::Url;
 use std::time::Duration;
@@ -19,6 +20,17 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
+fn proxy_matcher_accepts(proxy_url: &Url) -> bool {
+    let Ok(probe) = "https://example.invalid/".parse() else {
+        return false;
+    };
+    Matcher::builder()
+        .all(proxy_url.as_str())
+        .build()
+        .intercept(&probe)
+        .is_some()
+}
+
 pub(crate) fn validate_proxy_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
     if !matches!(
@@ -27,8 +39,11 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<Url> {
     ) {
         bail!("unsupported proxy scheme {:?}", url.scheme());
     }
-    if url.host_str().is_none_or(str::is_empty) {
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         bail!("proxy URL must include a non-empty host");
+    };
+    if host.contains('%') || !proxy_matcher_accepts(&url) {
+        bail!("proxy URL has an unsupported host or authority");
     }
     Ok(url)
 }
@@ -96,7 +111,7 @@ fn apply_system_proxy(
 }
 
 /// Applies `ProxyConfig` and an optional Linux desktop proxy snapshot to a client builder.
-pub(crate) fn apply_proxy(
+fn apply_proxy(
     mut builder: reqwest::ClientBuilder,
     target_url: &Url,
     proxy: &ProxyConfig,
