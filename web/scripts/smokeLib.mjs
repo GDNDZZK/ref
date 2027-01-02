@@ -18,6 +18,7 @@ const REPORTED_CONSOLE_TYPES = ['error', 'warning']
 const HTTP_BAD_REQUEST = 400
 const TOKEN_ATTEMPTS = 100
 const TOKEN_RETRY_MS = 100
+const CSP_REPORT_BINDING = '__refReportCspViolation'
 
 export const OUT = process.env.SMOKE_OUT ?? '/tmp/ref-web-smoke'
 export const WAIT_MS = 15000
@@ -46,8 +47,85 @@ async function readToken(root) {
   throw new Error(`no login token at ${file}`)
 }
 
-// Runs `body(page, problems, { restartServer })`; reports console errors, failed requests and exceptions as
-// problems. Stops only the processes it started. Returns true when there were no problems.
+function formatCspProblem(record, stage) {
+  const effective = record.effectiveDirective || ''
+  const violated = record.violatedDirective || ''
+  let directive = effective || violated || 'unknown'
+  if (effective && violated && effective !== violated) {
+    directive = `${effective} (${violated})`
+  }
+  const source = record.sourceFile ? `${record.sourceFile}:${record.line}:${record.column}` : 'unknown'
+  const stageTag = record.readyState ? `${stage}/${record.readyState}` : stage
+  return `CSP violation [${stageTag}] directive=${directive} resource=${record.resource} source=${source}`
+}
+
+// Runs inside the page before navigation to collect sanitized CSP diagnostics without sample/body text.
+function installCspListener(bindingName) {
+  if (window.__refCspListenerInstalled) return
+  window.__refCspListenerInstalled = true
+
+  const resourceCategory = (raw) => {
+    if (typeof raw !== 'string' || !raw) return 'none'
+    const lower = raw.toLowerCase()
+    if (lower === 'inline' || lower === 'eval' || lower === 'about') return lower
+    if (lower === 'data' || lower.startsWith('data:')) return 'data'
+    if (lower === 'blob' || lower.startsWith('blob:')) return 'blob'
+    if (lower === 'filesystem' || lower.startsWith('filesystem:')) return 'filesystem'
+    if (
+      lower.startsWith('chrome-extension:') ||
+      lower.startsWith('moz-extension:') ||
+      lower.startsWith('safari-extension:')
+    ) {
+      return 'extension'
+    }
+    try {
+      const parsed = new URL(raw, location.href)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin === location.origin ? 'same-origin' : 'cross-origin'
+      }
+      if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') return 'websocket'
+      if (parsed.protocol === 'about:') return 'about'
+      return 'other'
+    } catch {
+      return 'other'
+    }
+  }
+
+  const sanitizeSourceFile = (raw) => {
+    if (typeof raw !== 'string' || !raw) return ''
+    try {
+      const parsed = new URL(raw, location.href)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        if (parsed.origin === location.origin) return parsed.pathname
+        return `${parsed.protocol}//${parsed.host}${parsed.pathname}`
+      }
+      if (parsed.protocol === 'data:' || parsed.protocol === 'blob:') {
+        return parsed.protocol.slice(0, -1)
+      }
+      return `${parsed.protocol}${parsed.pathname}`
+    } catch {
+      return raw.split(/[?#]/, 1)[0] ?? ''
+    }
+  }
+
+  document.addEventListener('securitypolicyviolation', (event) => {
+    const record = {
+      effectiveDirective: typeof event.effectiveDirective === 'string' ? event.effectiveDirective : '',
+      violatedDirective: typeof event.violatedDirective === 'string' ? event.violatedDirective : '',
+      resource: resourceCategory(event.blockedURI),
+      sourceFile: sanitizeSourceFile(event.sourceFile),
+      line: typeof event.lineNumber === 'number' ? event.lineNumber : 0,
+      column: typeof event.columnNumber === 'number' ? event.columnNumber : 0,
+      readyState: document.readyState || 'unknown',
+    }
+    const report = window[bindingName]
+    if (typeof report === 'function') report(record)
+  })
+}
+
+// Runs `body(page, problems, { restartServer, setCspStage })`; reports console errors, failed requests,
+// CSP violations and exceptions as problems. Stops only the processes it started. Returns true when there
+// were no problems.
 async function waitForPort() {
   for (let attempt = 0; attempt < TOKEN_ATTEMPTS; attempt++) {
     try {
@@ -86,6 +164,14 @@ export async function withMockPage(body) {
     const browser = await chromium.launch({ executablePath: CHROMIUM, headless: true })
     try {
       const page = await browser.newPage({ viewport: VIEWPORT, locale: 'en-US' })
+      let cspStage = 'boot'
+      const setCspStage = (stage) => {
+        cspStage = String(stage || 'unknown')
+      }
+      await page.exposeFunction(CSP_REPORT_BINDING, (record) => {
+        problems.push(formatCspProblem(record, cspStage))
+      })
+      await page.addInitScript(installCspListener, CSP_REPORT_BINDING)
       page.on('console', (message) => {
         if (REPORTED_CONSOLE_TYPES.includes(message.type()))
           problems.push(`console ${message.type()}: ${message.text()}`)
@@ -100,7 +186,8 @@ export async function withMockPage(body) {
       await page.locator('.empty-workspace').waitFor({ timeout: WAIT_MS })
       await page.keyboard.press('Alt+KeyN')
       await page.waitForSelector(INPUT, { timeout: WAIT_MS })
-      await body(page, problems, { restartServer })
+      setCspStage('run')
+      await body(page, problems, { restartServer, setCspStage })
     } finally {
       await browser.close()
     }
