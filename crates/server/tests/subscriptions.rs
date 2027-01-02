@@ -868,6 +868,13 @@ async fn preview_is_read_only_then_save_recomputes() {
     let unchanged = call(&hub, &conn, save(&info, &comments, vec![])).await;
     assert_eq!(unchanged["raw_text"], info.raw_text);
     assert_eq!(unchanged["subscription_edits"]["revision"], revision(&info));
+    assert_eq!(unchanged["warnings"], json!(&info.warnings));
+    assert!(before == disk(&cfg));
+    let reformatted = format!("\n  {}\n", info.raw_text.replace('\n', "\n  "));
+    let unchanged_ws = call(&hub, &conn, save(&info, &reformatted, vec![])).await;
+    assert_eq!(unchanged_ws["raw_text"], info.raw_text);
+    assert_eq!(unchanged_ws["subscription_edits"]["revision"], revision(&info));
+    assert_eq!(unchanged_ws["warnings"], json!(&info.warnings));
     assert!(before == disk(&cfg));
     for req in [
         save(&initial, EDIT, vec![]),

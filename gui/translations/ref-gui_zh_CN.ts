@@ -1665,8 +1665,8 @@ $ARGUMENTS</translation>
         <translation>订阅基准不可用。请保留副本并重新加载，或手动解除订阅。</translation>
     </message>
     <message>
-        <source>Unsaved changes. Save to apply structural edits only; formatting and comments are not saved.</source>
-        <translation>尚未保存，保存后生效。订阅仅保存结构修改，不保存排版或注释。</translation>
+        <source>Unsaved — save to apply.</source>
+        <translation>未保存，保存后生效。</translation>
     </message>
 </context>
 <context>
@@ -6239,8 +6239,8 @@ $ARGUMENTS</translation>
         <translation>请用 JSON 编辑，以保留数值精度和键顺序。</translation>
     </message>
     <message>
-        <source>Only structural changes are saved to subscriptions. Click Reload to apply.</source>
-        <translation>订阅仅保存结构修改。点击“重新加载”以应用。</translation>
+        <source>No changes to save.</source>
+        <translation>没有可写入的更改。</translation>
     </message>
     <message>
         <source>Reset the conflicting changes together or reset all. Your draft has not been replaced.</source>

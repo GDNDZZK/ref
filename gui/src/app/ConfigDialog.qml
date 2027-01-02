@@ -2089,7 +2089,7 @@ FocusScope {
 					objectName: "configSubscriptionDraftBanner"
 					visible: !dialog.editor.loading && dialog.isSubscribedProfile && dialog.effectiveDirty
 					tone: "warn"
-					message: qsTr("Unsaved changes. Save to apply structural edits only; formatting and comments are not saved.")
+					message: qsTr("Unsaved — save to apply.")
 				}
 
 				StatusBanner {

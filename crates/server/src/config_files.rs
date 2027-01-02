@@ -1219,11 +1219,7 @@ pub(crate) async fn save_config_file(
                     let (ops, effective) = patch::propose(&snap, &draft, &release_ids)?;
                     let prior = snap.record().ok_or(PatchError::Unavailable)?;
                     if prior.patch == ops && prior.candidate.is_none() && release_ids.is_empty() {
-                        let mut info = build_info(hub, dir, Some(&snap.file), &cwd)?;
-                        if let Some(warnings) = info["warnings"].as_array_mut() {
-                            warnings.push(json!("Only structural subscription edits are saved."));
-                        }
-                        return Ok(info);
+                        return build_info(hub, dir, Some(&snap.file), &cwd);
                     }
                     let mut state = snap.state.clone().ok_or(PatchError::Unavailable)?;
                     if let Some(candidate) = prior.candidate.clone() {

@@ -123,6 +123,8 @@ private slots:
 		             .arg(u"modl"_s, u"models"_s),
 		         u"未知命令 /modl — 你是指 /models 吗？"_s);
 		QCOMPARE(QCoreApplication::translate("Workspace", "Unknown model \"%1\".").arg(u"foo"_s), u"未知模型“foo”。"_s);
+		QCOMPARE(QCoreApplication::translate("ConfigDialog", "Unsaved — save to apply."), u"未保存，保存后生效。"_s);
+		QCOMPARE(QCoreApplication::translate("refgui::workspace::ConfigEditorController", "No changes to save."), u"没有可写入的更改。"_s);
 		QCOMPARE(QCoreApplication::translate("refgui::workspace::ConfigEditorController", "Saved %1 — click Reload to apply").arg(u"ref.json"_s),
 		         u"已保存 ref.json — 点击“重新加载”生效"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Top"), u"到顶"_s);

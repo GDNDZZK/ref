@@ -1746,6 +1746,8 @@ QCoro::Task<> ConfigEditorController::saveTask()
 		co_return;
 	}
 
+	const bool noChanges = wasSubscribed && prior && result->subscriptionEdits
+		&& prior->revision == result->subscriptionEdits->revision;
 	applyServerInfo(*result, false);
 	if(!owns())
 	{
@@ -1759,8 +1761,8 @@ QCoro::Task<> ConfigEditorController::saveTask()
 		finishFailure();
 		co_return;
 	}
-	const auto message = wasSubscribed
-		? tr("Only structural changes are saved to subscriptions. Click Reload to apply.")
+	const auto message = noChanges
+		? tr("No changes to save.")
 		: m_selectedFileActive ? tr("Saved %1 — click Reload to apply").arg(m_selectedFile)
 		                       : tr("Saved backup profile %1").arg(m_selectedFile);
 	const auto warning = result->warnings.isEmpty() ? QString() : toastText(result->warnings.join(u"; "_s));

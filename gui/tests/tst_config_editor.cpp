@@ -2667,6 +2667,15 @@ private slots:
 			QTRY_VERIFY(!f.editor.isBusy());
 			QCOMPARE(f.stub.m_requests.size(), count + 2);
 		}
+		else
+		{
+			QCOMPARE(toast.size(), 1);
+			QCOMPARE(toast.first().at(0).toString(), u"info"_s);
+			const auto expectedToast = !local && same
+				? u"No changes to save."_s
+				: u"Saved ref.json — click Reload to apply"_s;
+			QCOMPARE(toast.first().at(1).toString(), expectedToast);
+		}
 	}
 
 	void emptyCodeSaveNeedsRead_data()
@@ -3901,6 +3910,8 @@ private slots:
 		QTRY_COMPARE(savedSpy.count(), 1);
 		QVERIFY(f.editor.isSelectedFileSubscribed());
 		QTRY_COMPARE(toastSpy.count(), 1);
+		QCOMPARE(toastSpy.last().at(0).toString(), u"info"_s);
+		QCOMPARE(toastSpy.last().at(1).toString(), u"Saved backup profile team.json"_s);
 		QCOMPARE(f.stub.m_requests.last().value(u"expected_revision"_s).toString(), beforeSave);
 		QCOMPARE(f.editor.subscriptionChanges().size(), 1);
 
