@@ -1001,9 +1001,57 @@ describe('ConfigDialog', () => {
     saveConfigFile.mockResolvedValueOnce(reply)
     await shortcut('s')
     expect(notices.notices).toHaveLength(scenario === 'ledger' ? 0 : 1)
-    if (scenario === 'same') expect(notices.notices[0]!.text).toContain('Only structural changes')
+    if (scenario === 'same') expect(notices.notices[0]!.text).toBe('No changes to save.')
+    if (scenario === 'different') {
+      expect(notices.notices[0]!.text).toBe('Saved ref.json — click Reload to apply')
+    }
     wrapper.unmount()
   })
+
+  it.each(['en', 'zh-CN'] as const)(
+    'shows concise draft and no-op notices while preserving real warnings (%s)',
+    async (locale: 'en' | 'zh-CN'): Promise<void> => {
+      const expected =
+        locale === 'zh-CN'
+          ? {
+              draft: '未保存，保存后生效。',
+              noChanges: '没有可写入的更改。',
+              warning: '服务端报告配置警告，请在重载前核对此配置。',
+            }
+          : {
+              draft: 'Unsaved — save to apply.',
+              noChanges: 'No changes to save.',
+              warning: 'The server reported a configuration warning. Review this profile before reloading.',
+            }
+      const cleanBase: ConfigFilesInfo = {
+        ...subscribed('{"n":1}', { changes: [] }),
+        has_jsonc_override: false,
+        env_config_override: null,
+        project_overrides: [],
+        warnings: [],
+      }
+      const { wrapper, notices, saveConfigFile } = await setup(cleanBase, undefined, locale)
+      expect(wrapper.findAll('.banner.warn')).toHaveLength(0)
+
+      await wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+      await wrapper.get('.json-pane textarea').setValue('// comment\n{\n  "n": 1\n}\n')
+      expect(wrapper.get('.subscription-bar > span').text()).toBe(expected.draft)
+
+      saveConfigFile.mockResolvedValueOnce({ ...cleanBase })
+      await shortcut('s')
+      expect(notices.notices.map((n) => n.text)).toEqual([expected.noChanges])
+      expect(wrapper.findAll('.banner.warn')).toHaveLength(0)
+
+      notices.clear()
+      await wrapper.get('.json-pane textarea').setValue('/* note */ { "n": 1 }')
+      saveConfigFile.mockResolvedValueOnce({ ...cleanBase, warnings: ['raw internal path /secret'] })
+      await shortcut('s')
+      expect(notices.notices.map((n) => n.text)).toEqual([expected.noChanges])
+      expect(wrapper.findAll('.banner.warn').map((b) => b.text())).toEqual([expected.warning])
+      expect(wrapper.text()).not.toContain('/secret')
+      wrapper.unmount()
+    },
+  )
 
   it('redacts subscription errors, marks edits and stays subscribed on save', async () => {
     const subUrl = 'https://user:secret@example.com/very-long-team-config.json?key=tok123'
@@ -1040,7 +1088,8 @@ describe('ConfigDialog', () => {
     expect(wrapper.get('.sub-error').text()).toContain('Configuration request failed')
     expect(wrapper.text()).not.toContain('tok123')
     await wrapper.get('input[placeholder="e.g. Work, Local"]').setValue('Work Local')
-    expect(wrapper.text()).toContain('Unsaved — save to apply')
+    expect(wrapper.get('.subscription-bar > span').text()).toBe('Unsaved — save to apply.')
+    expect(wrapper.text()).not.toContain('Only structural')
     expect(wrapper.text()).toContain('Modified: 1')
     saveConfigFile.mockImplementationOnce(async (_file, content) => ({
       ...subscribed(content, { revision: 'r2' }),
