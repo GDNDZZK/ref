@@ -22,6 +22,7 @@ import type { MessagesPage, RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { Message, SessionEvent, SessionSnapshot } from '../proto/generated'
 import ChatView from './ChatView.vue'
+import ImageLightbox from './ImageLightbox.vue'
 import ImageThumbs from './ImageThumbs.vue'
 import UserBlock from './UserBlock.vue'
 
@@ -2077,6 +2078,96 @@ describe('ChatView scroll geometry', () => {
       await vi.waitFor(() => expect(session.blocks).not.toBe(before))
       await flushPromises()
       expect(previewImages).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+    }
+  })
+
+  it('attaches exportImage only to the active selection and invalidates on switch or release', async () => {
+    const firstMsg = attachments('u1')
+    firstMsg.parts[1] = {
+      type: 'image',
+      name: 'diagram.png',
+      id: 'u1:1:0',
+      mime: 'image/png',
+      data: '',
+      size: 3,
+    }
+    const secondMsg = attachments('u2')
+    const { wrapper, session, getImage, dispose } = await mountImageChat(snapshot([firstMsg, secondMsg]))
+    try {
+      const first = imageLink('a')
+      const second = imageLink('b')
+      getImage.mockImplementation(async (_sid: string, id: string) => (id === 'u1:1:0' ? first : second))
+
+      const thumbs = wrapper.findAll('button.thumb')
+      expect(thumbs).toHaveLength(2)
+      for (const thumb of thumbs) observers.get(thumb.element)!(true)
+      await flushPromises()
+
+      const blob1 = new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' })
+      const readSpy = vi.spyOn(session, 'readImageForExport').mockResolvedValue(blob1)
+
+      await thumbs[0]!.trigger('click')
+      await flushPromises()
+      const readItems = () => wrapper.getComponent(ImageLightbox).props('images') ?? []
+      const initialItems = readItems()
+      expect(initialItems).toHaveLength(2)
+      expect(readSpy).not.toHaveBeenCalled()
+      expect(initialItems[1]?.exportImage).toBeUndefined()
+
+      const firstExport = initialItems[0]?.exportImage
+      if (!firstExport || firstExport.kind !== 'bitmap') throw new Error('missing active exportImage')
+      expect(firstExport.name).toBe('diagram.png')
+
+      const caller = new AbortController()
+      await expect(firstExport.read(caller.signal)).resolves.toBe(blob1)
+      expect(readSpy).toHaveBeenCalledTimes(1)
+      expect(readSpy).toHaveBeenCalledWith('u1:1:0', first.url, expect.any(AbortSignal))
+
+      const aborted = new AbortController()
+      aborted.abort()
+      const cancelled = firstExport.read(aborted.signal)
+      await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+      expect(readSpy).toHaveBeenCalledTimes(1)
+
+      // Switching to the next image moves exportImage to item 1 and expires the old reader.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }))
+      await flushPromises()
+
+      const nextItems = readItems()
+      expect(nextItems[0]?.exportImage).toBeUndefined()
+      const secondExport = nextItems[1]?.exportImage
+      if (!secondExport || secondExport.kind !== 'bitmap') throw new Error('missing switched exportImage')
+      expect(secondExport.name).toBeUndefined()
+
+      const stale = firstExport.read(new AbortController().signal)
+      await expect(stale).rejects.toMatchObject({ code: 'preview_unbound' })
+      expect(readSpy).toHaveBeenCalledTimes(1)
+
+      // Releasing the selection aborts an in-flight export read and rejects even if it settles late.
+      let resolveLate!: (blob: Blob) => void
+      let passedSignal: AbortSignal | undefined
+      readSpy.mockImplementationOnce((_id, _url, signal) => {
+        passedSignal = signal
+        return new Promise<Blob>((resolve) => {
+          resolveLate = resolve
+        })
+      })
+      const inFlight = secondExport.read(new AbortController().signal)
+      expect(passedSignal?.aborted).toBe(false)
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await flushPromises()
+      expect(passedSignal?.aborted).toBe(true)
+
+      resolveLate(new Blob([new Uint8Array([4, 5, 6])], { type: 'image/png' }))
+      await expect(inFlight).rejects.toMatchObject({ code: 'preview_unbound' })
+
+      // Calling read after selection release fails immediately without hitting readImageForExport.
+      const afterClose = secondExport.read(new AbortController().signal)
+      await expect(afterClose).rejects.toMatchObject({ code: 'preview_unbound' })
+      expect(readSpy).toHaveBeenCalledTimes(2)
     } finally {
       dispose()
     }

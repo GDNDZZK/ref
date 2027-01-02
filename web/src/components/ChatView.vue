@@ -19,6 +19,7 @@ import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { chatScrollKey } from '../composables/chatScroll.ts'
 import { paneVisibleKey } from '../composables/chatSessionContext.ts'
+import type { ExportImage } from '../composables/imageExport.ts'
 import { imageCaption, imageLightboxKey, previewErrorKey } from '../composables/imageLightboxContext.ts'
 import { Key } from '../keys.ts'
 import type { Block, ImageRef } from '../model/blocks.ts'
@@ -29,6 +30,7 @@ import { scrollArrived, scrollStep } from '../motion/chase.ts'
 import { cssEasing } from '../motion/cssEasing.ts'
 import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { useFrame } from '../motion/useFrame.ts'
+import { RefError } from '../net/connection.ts'
 import { motion } from '../theme/generated/motion.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
 import BlockView from './BlockView.vue'
@@ -1266,6 +1268,47 @@ function selectionError({ session, preview, id }: SelectionLease): string | unde
   return preview ? session.previewError(id) : session.storedError(id)
 }
 
+function isSelectionCurrent(lease: SelectionLease, url: string): boolean {
+  return (
+    selection.value?.selectionId === lease.selectionId &&
+    currentSelection(lease) &&
+    selectionUrl(lease) === url
+  )
+}
+
+async function readSelectedImage(lease: SelectionLease, url: string, signal: AbortSignal): Promise<Blob> {
+  if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+  if (!isSelectionCurrent(lease, url)) {
+    throw new RefError('Image expired', 'preview_unbound')
+  }
+  const controller = new AbortController()
+  const abortFromCaller = (): void => {
+    controller.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+  }
+  const abortFromLease = (): void => {
+    controller.abort(new RefError('Image expired', 'preview_unbound'))
+  }
+  signal.addEventListener('abort', abortFromCaller, { once: true })
+  lease.signal.addEventListener('abort', abortFromLease, { once: true })
+  try {
+    const blob = await lease.session.readImageForExport(lease.id, url, controller.signal)
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (!isSelectionCurrent(lease, url)) {
+      throw new RefError('Image expired', 'preview_unbound')
+    }
+    return blob
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (!isSelectionCurrent(lease, url)) {
+      throw new RefError('Image expired', 'preview_unbound')
+    }
+    throw error
+  } finally {
+    signal.removeEventListener('abort', abortFromCaller)
+    lease.signal.removeEventListener('abort', abortFromLease)
+  }
+}
+
 // The lease check belongs to the selection. A thumbnail can renew its shared link.
 const lightboxItems = computed<LightboxItem[]>(() => {
   if (!lightboxOpen.value) return []
@@ -1285,7 +1328,15 @@ const lightboxItems = computed<LightboxItem[]>(() => {
         : session.storedFailed(id, url, generation, true)
       if (shouldRetry) void loadSelected(index, true, true)
     }
-    return { url, caption, error, decodeFailed, selectionId }
+    const item: LightboxItem = { url, caption, error, decodeFailed, selectionId }
+    if (url && !code) {
+      const read = (signal: AbortSignal): Promise<Blob> => readSelectedImage(lease, url, signal)
+      const exportImage: ExportImage = image.name
+        ? { kind: 'bitmap', name: image.name, read }
+        : { kind: 'bitmap', read }
+      item.exportImage = exportImage
+    }
+    return item
   })
 })
 
