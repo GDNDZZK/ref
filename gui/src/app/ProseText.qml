@@ -188,7 +188,7 @@ TextEdit {
 			y: caret.y + modelData.dy + (modelData.height - height) / 2
 			width: modelData.width * (progress ? 0.5 : 0.75)
 			height: progress ? modelData.height : Math.max(1, modelData.height / 5)
-			color: progress ? Theme.agentBlue : Theme.textMuted
+			color: progress ? prose.color : Theme.textMuted
 			Accessible.role: Accessible.Graphic
 			Accessible.name: progress ? qsTr("In progress") : qsTr("Cancelled")
 		}

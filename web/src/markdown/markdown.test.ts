@@ -360,7 +360,7 @@ describe('renderMarkdown', () => {
     expect(css).toMatch(/\.prose \.task-checkbox\s*\{[^}]*vertical-align: middle;/)
     expect(css).toMatch(/span\.task-checkbox\s*\{[^}]*display: inline-flex;[^}]*pointer-events: none;/)
     expect(css).toMatch(/span\.task-checkbox > input\s*\{[^}]*margin: 0;/)
-    expect(css).toMatch(/\.task-progress::after\s*\{[^}]*inset: 1px 50% 1px 1px;[^}]*var\(--agent-blue\)/)
+    expect(css).toMatch(/\.task-progress::after\s*\{[^}]*inset: 1px 50% 1px 1px;[^}]*var\(--text-muted\)/)
     expect(css).toMatch(/\.task-cancelled::after\s*\{[^}]*height: 2px;[^}]*var\(--text-muted\)/)
     expect(css).not.toMatch(/\.task-[^{]+\{[^}]*(?:animation|transition):/)
   })

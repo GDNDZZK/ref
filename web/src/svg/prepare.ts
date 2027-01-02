@@ -322,9 +322,7 @@ const GRADIENT_UNITS = new Set(['userSpaceOnUse', 'objectBoundingBox'])
 const SPREAD_METHODS = new Set(['pad', 'reflect', 'repeat'])
 
 type PaintValue =
-  | { kind: 'none' }
-  | { kind: 'url'; id: string }
-  | { kind: 'color'; hex: string; alpha: number }
+  { kind: 'none' } | { kind: 'url'; id: string } | { kind: 'color'; hex: string; alpha: number }
 
 interface StyleRule {
   specificity: 1 | 2 | 3

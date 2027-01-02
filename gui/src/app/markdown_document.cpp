@@ -22,6 +22,7 @@
 #include <QTextImageFormat>
 #include <QTextLayout>
 #include <QUrl>
+#include <QtGlobal>
 
 #include <algorithm>
 #include <array>
@@ -53,25 +54,48 @@ qreal scaledFontSizePx(qreal basePx, const QTextCharFormat& format)
 	return basePx * FontSizeAdjustmentScale[idx];
 }
 
-// Match QQuickTextNodeEngine::addTextBlock: the checkbox is a separate
-// single-glyph layout, not part of the selected text or its baseline.
-QRectF checkboxInterior(const QFont& font)
+struct CheckboxMetrics
 {
+	QRectF interior;
+	qreal ascent = 0;
+	qreal space = 0;
+	qreal advance = 0;
+};
+
+// Match QQuickTextNodeEngine::addTextBlock: the checkbox is a separate
+// single-glyph layout. Starting with Qt 6.12, QQuickTextNodeEngine aligns
+// that marker's baseline with the block's first line.
+CheckboxMetrics measureCheckbox(const QFont& font)
+{
+	CheckboxMetrics computed;
+	const QFontMetricsF metrics(font);
+	computed.space = metrics.horizontalAdvance(QChar(u' '));
+	computed.advance = metrics.horizontalAdvance(u"\u2610"_s);
+
 	QTextLayout marker(u"\u2610"_s, font);
 	marker.beginLayout();
-	marker.createLine();
+	QTextLine markerLine = marker.createLine();
+	if(markerLine.isValid())
+	{
+		markerLine.setPosition(QPointF(0, 0));
+	}
 	marker.endLayout();
+	if(markerLine.isValid())
+	{
+		computed.ascent = markerLine.ascent();
+	}
+
 	const auto runs = marker.glyphRuns();
 	if(runs.isEmpty())
 	{
-		return {};
+		return computed;
 	}
 	const auto& run = runs.first();
 	const auto glyphs = run.glyphIndexes();
 	const auto positions = run.positions();
 	if(glyphs.isEmpty() || glyphs.first() == 0 || positions.isEmpty())
 	{
-		return {};
+		return computed;
 	}
 	// Use the resolved (possibly fallback) font, including its side bearings.
 	const QRawFont resolved = run.rawFont();
@@ -83,19 +107,14 @@ QRectF checkboxInterior(const QFont& font)
 		const QRectF hole = contour.boundingRect();
 		if(hole.contains(ink.center()) && hole.width() < ink.width() && hole.height() < ink.height())
 		{
-			return hole.translated(positions.first());
+			computed.interior = hole.translated(positions.first());
+			return computed;
 		}
 	}
 	const qreal stroke = std::max(resolved.lineThickness(), ink.width() / 10);
-	return ink.adjusted(stroke, stroke, -stroke, -stroke).translated(positions.first());
+	computed.interior = ink.adjusted(stroke, stroke, -stroke, -stroke).translated(positions.first());
+	return computed;
 }
-
-struct CheckboxMetrics
-{
-	QRectF interior;
-	qreal space = 0;
-	qreal advance = 0;
-};
 
 CheckboxMetrics checkboxMetricsFor(const QFont& font)
 {
@@ -105,11 +124,7 @@ CheckboxMetrics checkboxMetricsFor(const QFont& font)
 	{
 		return *cached;
 	}
-	CheckboxMetrics computed;
-	computed.interior = checkboxInterior(font);
-	const QFontMetricsF metrics(font);
-	computed.space = metrics.horizontalAdvance(QChar(u' '));
-	computed.advance = metrics.horizontalAdvance(u"\u2610"_s);
+	const CheckboxMetrics computed = measureCheckbox(font);
 	cache.insert(key, new CheckboxMetrics(computed));
 	return computed;
 }
@@ -976,7 +991,12 @@ void MarkdownDocument::refreshTaskLayout()
 		const qreal x = block.textDirection() == Qt::RightToLeft
 		                    ? text.right() + checkboxMetrics.space
 		                    : text.left() - checkboxMetrics.space - checkboxMetrics.advance;
-		const QRectF box = checkboxMetrics.interior.translated(topLeft + QPointF(x, text.top()));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+		const qreal baselineOffset = line.ascent() - checkboxMetrics.ascent;
+#else
+		constexpr qreal baselineOffset = 0.0;
+#endif
+		const QRectF box = checkboxMetrics.interior.translated(topLeft + QPointF(x, text.top() + baselineOffset));
 		const QPointF origin = topLeft + QPointF(line.cursorToX(0), line.y());
 		const auto snap = [this](qreal v) { return std::round(v * m_devicePixelRatio) / m_devicePixelRatio; };
 		origins.append(origin);

@@ -23,15 +23,18 @@
 #include <QSignalSpy>
 #include <QTextBlock>
 #include <QTextCharFormat>
+#include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFormat>
 #include <QTextFragment>
 #include <QTextImageFormat>
 #include <QTextLayout>
 #include <QUrl>
+#include <QtGlobal>
 #include <QtTest>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 
@@ -258,6 +261,7 @@ private slots:
 	void orderedListItemCopyHasNoLeadingNewline();
 	void unorderedListItemCopyHasNoLeadingNewline();
 	void extendedTaskDecorations();
+	void taskDecorationFollowsFirstLineBaseline();
 	void embeddedCodeScrollsIndependently();
 	void embeddedLayoutFollowsReplacements();
 	void bmpAndNonBmpEmojiSelectionAndCopy();
@@ -377,11 +381,13 @@ void TestProseText::extendedTaskDecorations()
 	QVERIFY(marks().last()->width() > marks().last()->height());
 	QVERIFY(!marks().first()->activeFocusOnTab());
 	const auto light = marks().first()->property("color").value<QColor>();
+	QCOMPARE(light, f.prose->property("color").value<QColor>());
 	const qreal initialY = marks().first()->y();
 	f.prose->setWidth(160);
 	QTRY_VERIFY(marks().size() == 2 && marks().first()->y() > initialY);
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "setDarkTheme", Q_ARG(QVariant, true)));
 	QTRY_VERIFY(marks().size() == 2 && marks().first()->property("color").value<QColor>() != light);
+	QCOMPARE(marks().first()->property("color").value<QColor>(), f.prose->property("color").value<QColor>());
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "selectAll"));
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "copySelection"));
 	QCOMPARE(QGuiApplication::clipboard()->text(), intro + u"\ntodo\n中文\ndone\nstop"_s);
@@ -405,6 +411,72 @@ void TestProseText::extendedTaskDecorations()
 	QVERIFY(QMetaObject::invokeMethod(f.prose, "setUiScale", Q_ARG(QVariant, 2.0)));
 	QTRY_VERIFY(marks().size() == 1 && marks().first()->width() > 0);
 	QCOMPARE(markdown->copyText(0, f.doc->characterCount() - 1), u"العربية"_s);
+	QVERIFY(f.warningSpy->isEmpty());
+}
+
+void TestProseText::taskDecorationFollowsFirstLineBaseline()
+{
+	ProseFixture f;
+	QVERIFY(f.create(MarkdownProseQml));
+	auto* markdown = f.prose->findChild<MarkdownDocument*>();
+	QVERIFY(markdown);
+	const auto marks = [&] { return f.delegates(u"taskDecoration"_s); };
+
+	f.prose->setProperty("markdownSource", u"- [~] a\n- [~] a X"_s);
+	QTRY_COMPARE(marks().size(), 2);
+	QCOMPARE(markdown->taskDecorations().size(), 2);
+
+	QTextBlock normalBlock = f.doc->findBlockByNumber(0);
+	QTextBlock tallBlock = f.doc->findBlockByNumber(1);
+	QVERIFY(normalBlock.isValid() && tallBlock.isValid());
+	QVERIFY(normalBlock.layout() && normalBlock.layout()->lineCount() == 1);
+	QCOMPARE(tallBlock.charFormat().font(), normalBlock.charFormat().font());
+
+	const qreal initialAscent = normalBlock.layout()->lineAt(0).ascent();
+	const qreal dyBefore = markdown->taskDecorations().last().toMap().value(u"dy"_s).toReal();
+
+	QTextCursor cursor(tallBlock);
+	cursor.setPosition(tallBlock.position() + 2);
+	cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+	QCOMPARE(cursor.selectedText(), u"X"_s);
+	QTextCharFormat large;
+	large.setFontPixelSize(std::max(48, static_cast<int>(std::ceil(initialAscent * 4.0))));
+	cursor.mergeCharFormat(large);
+	f.flush();
+
+	normalBlock = f.doc->findBlockByNumber(0);
+	tallBlock = f.doc->findBlockByNumber(1);
+	QCOMPARE(tallBlock.charFormat().font(), normalBlock.charFormat().font());
+	QTRY_VERIFY(normalBlock.layout() && normalBlock.layout()->lineCount() == 1
+	            && tallBlock.layout() && tallBlock.layout()->lineCount() == 1
+	            && tallBlock.layout()->lineAt(0).ascent() > normalBlock.layout()->lineAt(0).ascent() + 10.0);
+
+	const qreal normalAscent = normalBlock.layout()->lineAt(0).ascent();
+	const qreal tallAscent = tallBlock.layout()->lineAt(0).ascent();
+	const qreal ascentDelta = tallAscent - normalAscent;
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+	QTRY_VERIFY(markdown->taskDecorations().size() == 2
+	            && markdown->taskDecorations().last().toMap().value(u"dy"_s).toReal() > dyBefore + 5.0);
+#else
+	Q_UNUSED(dyBefore);
+	f.flush();
+	QCOMPARE(markdown->taskDecorations().size(), 2);
+#endif
+
+	const auto data = markdown->taskDecorations();
+	const qreal dyNormal = data.first().toMap().value(u"dy"_s).toReal();
+	const qreal dyTall = data.last().toMap().value(u"dy"_s).toReal();
+	QVERIFY(dyNormal < normalAscent);
+	QVERIFY(dyTall < tallAscent);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 0)
+	QVERIFY2(std::abs((dyTall - dyNormal) - ascentDelta) <= 1.1,
+	         qPrintable(u"dyTall=%1 dyNormal=%2 ascentDelta=%3"_s.arg(dyTall).arg(dyNormal).arg(ascentDelta)));
+#else
+	Q_UNUSED(ascentDelta);
+	QVERIFY2(std::abs(dyTall - dyNormal) <= 1.1,
+	         qPrintable(u"dyTall=%1 dyNormal=%2"_s.arg(dyTall).arg(dyNormal)));
+#endif
 	QVERIFY(f.warningSpy->isEmpty());
 }
 

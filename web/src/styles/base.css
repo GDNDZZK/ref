@@ -205,7 +205,7 @@ textarea:focus-visible {
 
 .prose .task-progress::after {
   inset: 1px 50% 1px 1px;
-  background: var(--agent-blue);
+  background: var(--text-muted);
 }
 
 .prose .task-cancelled::after {
