@@ -440,7 +440,7 @@ void TestProseText::taskDecorationFollowsFirstLineBaseline()
 	cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
 	QCOMPARE(cursor.selectedText(), u"X"_s);
 	QTextCharFormat large;
-	large.setFontPixelSize(std::max(48, static_cast<int>(std::ceil(initialAscent * 4.0))));
+	large.setProperty(QTextFormat::FontPixelSize, std::max(48, static_cast<int>(std::ceil(initialAscent * 4.0))));
 	cursor.mergeCharFormat(large);
 	f.flush();
 

@@ -94,6 +94,32 @@ const PRESENTATION_ATTRS = new Set([
 
 const STOP_PRESENTATION_ATTRS = new Set(['stop-color', 'stop-opacity'])
 
+const OPACITY_ATTRS = new Set(['fill-opacity', 'stroke-opacity', 'opacity', 'stop-opacity'])
+
+const LINEAR_GRADIENT_ATTRS = new Set([
+  'id',
+  'x1',
+  'y1',
+  'x2',
+  'y2',
+  'gradientUnits',
+  'gradientTransform',
+  'spreadMethod',
+])
+
+const RADIAL_GRADIENT_ATTRS = new Set([
+  'id',
+  'cx',
+  'cy',
+  'r',
+  'fx',
+  'fy',
+  'fr',
+  'gradientUnits',
+  'gradientTransform',
+  'spreadMethod',
+])
+
 const ELEMENT_SPECIFIC_ATTRS: Readonly<Record<string, ReadonlySet<string>>> = {
   svg: new Set(['viewBox', 'width', 'height', 'preserveAspectRatio', 'id', 'class', 'style']),
   g: new Set(['id', 'class', 'style', 'transform']),
@@ -110,28 +136,8 @@ const ELEMENT_SPECIFIC_ATTRS: Readonly<Record<string, ReadonlySet<string>>> = {
   path: new Set(['id', 'class', 'style', 'transform', 'd']),
   text: new Set(['id', 'class', 'style', 'transform', 'x', 'y', 'dx', 'dy', 'textLength']),
   tspan: new Set(['id', 'class', 'style', 'x', 'y', 'dx', 'dy']),
-  linearGradient: new Set([
-    'id',
-    'x1',
-    'y1',
-    'x2',
-    'y2',
-    'gradientUnits',
-    'gradientTransform',
-    'spreadMethod',
-  ]),
-  radialGradient: new Set([
-    'id',
-    'cx',
-    'cy',
-    'r',
-    'fx',
-    'fy',
-    'fr',
-    'gradientUnits',
-    'gradientTransform',
-    'spreadMethod',
-  ]),
+  linearGradient: LINEAR_GRADIENT_ATTRS,
+  radialGradient: RADIAL_GRADIENT_ATTRS,
   stop: new Set(['id', 'class', 'style', 'offset']),
 }
 
@@ -290,16 +296,14 @@ const RE_XML_NAME = /^[A-Za-z_][A-Za-z0-9_.:-]*$/
 const RE_URL_FRAGMENT = /^url\(\s*#([A-Za-z_][A-Za-z0-9_.:-]{0,127})\s*\)$/
 const RE_TRANSFORM_OP = /([a-zA-Z]{1,16})\s*\(([^()]*)\)/y
 const RE_TRANSFORM_SEP = /\s*(?:,\s*)?/y
-const RE_FONT_SHORTHAND = new RegExp(
-  [
-    '^(?:(normal|italic|oblique)\\s+)?',
-    '(?:(normal|bold|[1-9]00)\\s+)?',
-    '(\\d+(?:\\.\\d+)?)px',
-    '(?:\\s*/\\s*(?:normal|\\d+(?:\\.\\d+)?(?:px)?))?',
-    '\\s+(.+)$',
-  ].join(''),
-  'i',
-)
+const FONT_SHORTHAND_PARTS = [
+  '^(?:(normal|italic|oblique)\\s+)?',
+  '(?:(normal|bold|[1-9]00)\\s+)?',
+  '(\\d+(?:\\.\\d+)?)px',
+  '(?:\\s*/\\s*(?:normal|\\d+(?:\\.\\d+)?(?:px)?))?',
+  '\\s+(.+)$',
+]
+const RE_FONT_SHORTHAND = new RegExp(FONT_SHORTHAND_PARTS.join(''), 'i')
 const RE_FORBIDDEN_STREAMING = /<!(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet\b/i
 
 const FILL_RULES = new Set(['nonzero', 'evenodd'])
@@ -320,9 +324,11 @@ const DOMINANT_BASELINES = new Set([
 ])
 const GRADIENT_UNITS = new Set(['userSpaceOnUse', 'objectBoundingBox'])
 const SPREAD_METHODS = new Set(['pad', 'reflect', 'repeat'])
+const NON_NEGATIVE_LENGTH_ATTRS = new Set(['width', 'height', 'rx', 'ry', 'r', 'fr'])
+const SIGNED_LENGTH_ATTRS = new Set(['x', 'y', 'cx', 'cy', 'x1', 'y1', 'x2', 'y2', 'fx', 'fy'])
 
-type PaintValue =
-  { kind: 'none' } | { kind: 'url'; id: string } | { kind: 'color'; hex: string; alpha: number }
+type PaintColor = { kind: 'color'; hex: string; alpha: number }
+type PaintValue = { kind: 'none' } | { kind: 'url'; id: string } | PaintColor
 
 interface StyleRule {
   specificity: 1 | 2 | 3
@@ -516,7 +522,8 @@ function readXmlName(xml: string, start: number): { name: string; next: number }
   let end = start
   while (end < xml.length) {
     const ch = xml[end]!
-    if (isXmlWhitespace(ch.charCodeAt(0)) || ch === '>' || ch === '/' || ch === '=' || ch === '<') break
+    const isStop = ch === '>' || ch === '/' || ch === '=' || ch === '<'
+    if (isXmlWhitespace(ch.charCodeAt(0)) || isStop) break
     end += 1
   }
   const name = xml.slice(start, end)
@@ -560,14 +567,8 @@ function scanTagAttributes(xml: string, start: number): AttrScan {
     const entityErr = validateEntityRefs(attrValue)
     if (entityErr) return { fail: entityErr }
     pos = closeQuote + 1
-    if (
-      pos < xml.length &&
-      xml[pos] !== '>' &&
-      !xml.startsWith('/>', pos) &&
-      !isXmlWhitespace(xml.charCodeAt(pos))
-    ) {
-      return { fail: 'invalid' }
-    }
+    const atTagEnd = pos >= xml.length || xml[pos] === '>' || xml.startsWith('/>', pos)
+    if (!atTagEnd && !isXmlWhitespace(xml.charCodeAt(pos))) return { fail: 'invalid' }
   }
   return { fail: 'invalid' }
 }
@@ -956,7 +957,7 @@ function parseDashArray(raw: string): string | undefined {
 function validateSimplePresentationProp(name: string, raw: string): string | undefined {
   if (raw.length > MAX_STYLE_VALUE_LENGTH) return undefined
   const trimmed = raw.trim()
-  if (name === 'fill-opacity' || name === 'stroke-opacity' || name === 'opacity' || name === 'stop-opacity') {
+  if (OPACITY_ATTRS.has(name)) {
     const alpha = parseAlpha(trimmed)
     return alpha === undefined ? undefined : formatNumber(alpha)
   }
@@ -1438,13 +1439,19 @@ function isAllowedAttrForTag(tag: string, name: string): boolean {
   return false
 }
 
+interface SpecificAttrResult {
+  normalized: string
+  nextMatrix?: Matrix2x2
+  gradientMatrix?: Matrix2x2
+}
+
 function validateElementSpecificAttr(
   tag: string,
   name: string,
   value: string,
   parentMatrix: Matrix2x2,
   ctx: ValidationContext,
-): { normalized: string; nextMatrix?: Matrix2x2; gradientMatrix?: Matrix2x2 } | undefined {
+): SpecificAttrResult | undefined {
   if (name === 'id') {
     const trimmed = value.trim()
     return RE_SAFE_ID.test(trimmed) ? { normalized: trimmed } : undefined
@@ -1509,29 +1516,11 @@ function validateElementSpecificAttr(
       return parsed === undefined ? undefined : { normalized: parsed }
     }
   }
-  if (
-    name === 'width' ||
-    name === 'height' ||
-    name === 'rx' ||
-    name === 'ry' ||
-    name === 'r' ||
-    name === 'fr'
-  ) {
+  if (NON_NEGATIVE_LENGTH_ATTRS.has(name)) {
     const parsed = parseLength(value, false, true)
     return parsed === undefined ? undefined : { normalized: parsed }
   }
-  if (
-    name === 'x' ||
-    name === 'y' ||
-    name === 'cx' ||
-    name === 'cy' ||
-    name === 'x1' ||
-    name === 'y1' ||
-    name === 'x2' ||
-    name === 'y2' ||
-    name === 'fx' ||
-    name === 'fy'
-  ) {
+  if (SIGNED_LENGTH_ATTRS.has(name)) {
     const parsed = parseLength(value, true, true)
     return parsed === undefined ? undefined : { normalized: parsed }
   }
@@ -1584,12 +1573,9 @@ function scanAndValidateTree(
       }
       continue
     }
-    if (
-      name.startsWith('xmlns:') ||
-      name.includes(':') ||
-      lowerName.startsWith('on') ||
-      lowerName === 'href'
-    ) {
+    const isNamespacedAttr = name.startsWith('xmlns:') || name.includes(':')
+    const isUnsafeAttr = lowerName.startsWith('on') || lowerName === 'href'
+    if (isNamespacedAttr || isUnsafeAttr) {
       ctx.failReason = 'unsupported'
       return false
     }
@@ -1698,13 +1684,12 @@ function resolveElementPresentation(el: Element, ctx: ValidationContext): Map<st
   // 2. Matching <style> rules sorted by (specificity, order)
   const rawClass = el.getAttribute('class') ?? ''
   const classList = new Set(rawClass.trim().split(/\s+/).filter(Boolean))
-  const matched = ctx.rules
-    .filter((rule) => {
-      if (rule.tag !== undefined && rule.tag !== tag) return false
-      if (rule.className !== undefined && !classList.has(rule.className)) return false
-      return true
-    })
-    .sort((a, b) => a.specificity - b.specificity || a.order - b.order)
+  const matched = ctx.rules.filter((rule) => {
+    if (rule.tag !== undefined && rule.tag !== tag) return false
+    if (rule.className !== undefined && !classList.has(rule.className)) return false
+    return true
+  })
+  matched.sort((a, b) => a.specificity - b.specificity || a.order - b.order)
 
   for (const rule of matched) {
     for (const [prop, val] of rule.declarations) {
@@ -1735,11 +1720,7 @@ function resolveElementPresentation(el: Element, ctx: ValidationContext): Map<st
   return result
 }
 
-function validateGradientRefTransform(
-  gradId: string,
-  nodeMatrix: Matrix2x2,
-  ctx: ValidationContext,
-): boolean {
+function checkGradientRef(gradId: string, nodeMatrix: Matrix2x2, ctx: ValidationContext): boolean {
   if (!ctx.gradientIds.has(gradId) || ctx.duplicateGradientIds.has(gradId)) {
     ctx.failReason = 'unsupported'
     return false
@@ -1780,7 +1761,7 @@ function applyPaintChannel(
       paintAlpha = 1
       gradientId = undefined
     } else if (parsed.kind === 'url') {
-      if (!validateGradientRefTransform(parsed.id, nodeMatrix, ctx)) return undefined
+      if (!checkGradientRef(parsed.id, nodeMatrix, ctx)) return undefined
       out.set(channel, `url(#${parsed.id})`)
       ctx.usedGradientIds.add(parsed.id)
       paintAlpha = 1
@@ -1791,7 +1772,7 @@ function applyPaintChannel(
       gradientId = undefined
     }
   } else if (isGraphics && gradientId !== undefined) {
-    if (!validateGradientRefTransform(gradientId, nodeMatrix, ctx)) return undefined
+    if (!checkGradientRef(gradientId, nodeMatrix, ctx)) return undefined
   }
 
   const channelOpacity = rawOpacity !== undefined ? Number(rawOpacity) : inheritedChannel
@@ -1949,7 +1930,7 @@ function rebuildElement(
   return outEl
 }
 
-function serializeStaticSvg(root: Element, size: SizeResolution, ctx: ValidationContext): string | undefined {
+function serializeSvg(root: Element, size: SizeResolution, ctx: ValidationContext): string | undefined {
   const outDoc = document.implementation.createDocument(SVG_NS, 'svg', null)
   const outRoot = outDoc.documentElement ?? outDoc.createElementNS(SVG_NS, 'svg')
   while (outRoot.firstChild) outRoot.removeChild(outRoot.firstChild)
@@ -2024,7 +2005,7 @@ export function prepareSvgPreview(source: string): SvgPreview {
       return { ok: false, reason: ctx.failReason ?? 'unsupported' }
     }
 
-    const svg = serializeStaticSvg(root, size, ctx)
+    const svg = serializeSvg(root, size, ctx)
     if (!svg) return { ok: false, reason: 'invalid' }
     if (byteLength(svg) > MAX_OUTPUT_BYTES) return { ok: false, reason: 'limit' }
 
