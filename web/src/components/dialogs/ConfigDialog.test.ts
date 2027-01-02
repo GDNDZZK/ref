@@ -3106,4 +3106,90 @@ describe('ConfigDialog', () => {
     expect(saveConfigFile).toHaveBeenCalledWith('ref.json', expected, '/work')
     wrapper.unmount()
   })
+
+  it('orders subscription reset controls before actions and collapses during confirmation', async () => {
+    const initial = subscribed('{"model":"p/a","small_model":"p/b"}', {
+      status: 'conflict',
+      changes: [
+        { id: 'pin1', path: ['model'], kind: 'set', blocked: true },
+        { id: 'pin2', path: ['small_model'], kind: 'set', blocked: false },
+      ],
+    })
+    initial.files[0]!.subscription = {
+      ...initial.files[0]!.subscription!,
+      url: 'https://user:secret@very-long-config-host.example.com/team/profile.json?token=abc',
+      last_updated_at: 1760000060000,
+    }
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+
+    const header = wrapper.get('.subscription-bar > .sub-header')
+    expect(wrapper.findAll('.subscription-bar .sub-main')).toHaveLength(0)
+    expect(wrapper.findAll('[role="list"] .sub-main')).toHaveLength(2)
+    const headerChildren = [...header.element.children].map((el) => el.className)
+    expect(headerChildren[0]).toContain('sub-meta')
+    expect(headerChildren[1]).toBe('sub-controls')
+
+    expect(header.get('.sub-url').text()).toBe('very-long-config-host.example.com')
+    expect(header.get('.sub-url').attributes('title')).toBeUndefined()
+    expect(header.get('.sub-time').attributes('title')).toBeTruthy()
+    expect(header.text()).not.toContain('token=abc')
+
+    const controlGroups = [...header.get('.sub-controls').element.children].map((el) => el.className)
+    expect(controlGroups).toEqual(['sub-resets', 'sub-actions'])
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Reset conflicting items',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+
+    // Clicking Reset all collapses duplicate reset/history controls and shows the independent warning prompt.
+    await header.findAll('.sub-resets button').at(-1)!.trigger('click')
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    expect(header.findAll('.sub-resets button')).toHaveLength(0)
+    expect(header.get('.sub-resets .sub-pill').text()).toBe('Modified: 2')
+    expect(header.findAll('.sub-actions button').map((btn) => btn.text())).toEqual(['Edit', 'Unlink'])
+    const prompt = wrapper.get('.prompt-bar.warn')
+    expect(prompt.findAll('button').map((btn) => btn.text())).toEqual(['Cancel', 'Reset all'])
+
+    // Canceling restores reset controls without calling preview or save.
+    await prompt.get('button:first-child').trigger('click')
+    expect(wrapper.find('.prompt-bar.warn').exists()).toBe(false)
+    expect(header.findAll('.sub-resets button').map((btn) => btn.text())).toEqual([
+      'Reset conflicting items',
+      'Reset all',
+    ])
+
+    // Confirming previews reset all (draft only, zero saves), then undo/redo render before Edit/Unlink.
+    await header.findAll('.sub-resets button').at(-1)!.trigger('click')
+    previewConfigReset.mockResolvedValueOnce(result('{}', ['pin1', 'pin2']))
+    await wrapper.get('.prompt-bar.warn button:last-child').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', initial.raw_text, [], { kind: 'all' })
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Undo reset',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+
+    await header.get('.sub-resets button:first-of-type').trigger('click')
+    await flushPromises()
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Redo reset',
+      'Reset conflicting items',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+    wrapper.unmount()
+
+    // Clean subscription with zero modifications keeps Reset all disabled and omits undo/redo.
+    const clean = await setup(subscribed('{"model":"p/a"}', { changes: [] }))
+    const cleanResets = clean.wrapper.findAll('.sub-resets button')
+    expect(cleanResets.map((btn) => btn.text())).toEqual(['Reset all'])
+    expect((cleanResets[0]!.element as HTMLButtonElement).disabled).toBe(true)
+    clean.wrapper.unmount()
+  })
 })

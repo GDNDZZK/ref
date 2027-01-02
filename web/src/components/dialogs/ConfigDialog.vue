@@ -2033,63 +2033,69 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="!loading && selectedSubscription" class="subscription-bar">
-      <div class="sub-main">
-        <div class="sub-meta">
-          <Icon icon="globe-16" class="sub-icon" />
-          <span class="sub-url">{{ subscriptionHostText }}</span>
+      <div class="sub-header">
+        <div class="sub-meta" :class="{ 'has-time': !!subscriptionTimestampText }">
+          <span class="sub-host">
+            <Icon icon="globe-16" class="sub-icon" />
+            <span class="sub-url">{{ subscriptionHostText }}</span>
+          </span>
           <span class="sub-pill">{{ subscriptionScheduleText }}</span>
           <span v-if="subscriptionTimestampText" class="sub-time" :title="subscriptionTimestampTitle">
             {{ subscriptionTimestampText }}
           </span>
         </div>
-        <div class="sub-actions">
-          <button
-            type="button"
-            class="sub-action-btn"
-            :disabled="busy || !writable || !edits"
-            @click="requestOpenSubscriptionEditor"
-          >
-            <Icon icon="pencil-16" />
-            <span>{{ t('config.editor.subscription.edit') }}</span>
-          </button>
-          <button
-            type="button"
-            class="sub-action-btn danger"
-            :disabled="busy || !writable || !edits"
-            @click="requestUnlinkSubscription"
-          >
-            <span>{{ t('config.editor.subscription.unlink') }}</span>
-          </button>
+        <div class="sub-controls">
+          <div v-if="edits && hasResetBaseline" class="sub-resets">
+            <span v-if="changes" class="sub-pill">
+              {{ t('config.editor.subscription.count', { count: changes.length }) }}
+            </span>
+            <span v-else class="sub-error">{{ t('config.editor.subscription.limit') }}</span>
+            <template v-if="!confirmingReset">
+              <TextButton
+                v-if="undo.length"
+                :disabled="busy || incomplete"
+                :label="t('config.editor.subscription.undo')"
+                @click="undoReset(false)"
+              />
+              <TextButton
+                v-if="redo.length"
+                :disabled="busy || incomplete"
+                :label="t('config.editor.subscription.redo')"
+                @click="undoReset(true)"
+              />
+              <TextButton
+                v-if="blocked"
+                :disabled="!canReset"
+                :label="t('config.editor.subscription.resetBlocked')"
+                @click="blocked && requestReset(blocked)"
+              />
+              <TextButton
+                :disabled="!canReset || (!changes?.length && !dirty)"
+                :label="t('config.editor.subscription.resetAll')"
+                @click="requestReset({ kind: 'all' })"
+              />
+            </template>
+          </div>
+          <div class="sub-actions">
+            <button
+              type="button"
+              class="sub-action-btn"
+              :disabled="busy || !writable || !edits"
+              @click="requestOpenSubscriptionEditor"
+            >
+              <Icon icon="pencil-16" />
+              <span>{{ t('config.editor.subscription.edit') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sub-action-btn danger"
+              :disabled="busy || !writable || !edits"
+              @click="requestUnlinkSubscription"
+            >
+              <span>{{ t('config.editor.subscription.unlink') }}</span>
+            </button>
+          </div>
         </div>
-      </div>
-      <div v-if="edits && hasResetBaseline" class="sub-main">
-        <span v-if="changes" class="sub-pill">
-          {{ t('config.editor.subscription.count', { count: changes.length }) }}
-        </span>
-        <span v-else class="sub-error">{{ t('config.editor.subscription.limit') }}</span>
-        <TextButton
-          v-if="undo.length"
-          :disabled="busy || incomplete"
-          :label="t('config.editor.subscription.undo')"
-          @click="undoReset(false)"
-        />
-        <TextButton
-          v-if="redo.length"
-          :disabled="busy || incomplete"
-          :label="t('config.editor.subscription.redo')"
-          @click="undoReset(true)"
-        />
-        <TextButton
-          v-if="blocked"
-          :disabled="!canReset"
-          :label="t('config.editor.subscription.resetBlocked')"
-          @click="blocked && requestReset(blocked)"
-        />
-        <TextButton
-          :disabled="!canReset || (!changes?.length && !dirty)"
-          :label="t('config.editor.subscription.resetAll')"
-          @click="requestReset({ kind: 'all' })"
-        />
       </div>
       <span v-if="dirty">{{ t('config.editor.subscription.draft') }}</span>
       <div v-if="statusText || (selectedSubscription.last_error && !preview)" class="sub-error" role="alert">
@@ -2469,13 +2475,17 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   flex: 1;
-  min-width: 180px;
+  min-width: min(180px, 100%);
+  overflow-wrap: break-word;
 }
 
 .prompt-actions {
   display: flex;
   align-items: center;
+  flex: none;
+  flex-wrap: wrap;
   gap: 8px;
+  margin-inline-start: auto;
 }
 
 .inline-input {
@@ -2601,6 +2611,7 @@ onBeforeUnmount(() => {
 }
 
 .subscription-bar {
+  container-type: inline-size;
   display: flex;
   flex: none;
   flex-direction: column;
@@ -2609,6 +2620,13 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border);
   background: var(--code-background);
   font-size: var(--small-font-size);
+}
+
+.sub-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
 }
 
 .sub-main {
@@ -2622,10 +2640,24 @@ onBeforeUnmount(() => {
 .sub-meta {
   display: flex;
   align-items: center;
-  flex: 1 1 260px;
+  flex: 1 1 18em;
   min-width: 0;
-  flex-wrap: wrap;
-  gap: 8px;
+  max-width: 100%;
+  flex-wrap: nowrap;
+  gap: 4px 6px;
+}
+
+.sub-meta.has-time {
+  flex-basis: 31em;
+}
+
+.sub-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .sub-icon {
@@ -2656,6 +2688,30 @@ onBeforeUnmount(() => {
 .sub-time {
   flex: none;
   color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.sub-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+
+.sub-resets {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  max-width: 100%;
+}
+
+.sub-resets :deep(.text-button) {
+  flex: none;
   white-space: nowrap;
 }
 
@@ -2894,6 +2950,13 @@ onBeforeUnmount(() => {
 
   .nav-item {
     white-space: nowrap;
+  }
+}
+
+@container (max-width: 34em) {
+  .sub-meta {
+    flex-wrap: wrap;
+    flex-basis: 100%;
   }
 }
 </style>
