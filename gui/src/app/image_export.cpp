@@ -376,7 +376,7 @@ ImageExport::ImageExport(Workspace& workspace,
 	});
 
 	connect(&m_workspace, &Workspace::sessionDropped, this, [this](ChatSession* session) {
-		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || m_active->writing)
+		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap)
 		{
 			return;
 		}
@@ -388,7 +388,7 @@ ImageExport::ImageExport(Workspace& workspace,
 
 	connect(&m_workspace, &Workspace::sessionMessagesEvicted, this,
 	        [this](const QString& sessionId, const QStringList& messageIds) {
-		        if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || m_active->writing)
+		        if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap)
 		        {
 			        return;
 		        }
@@ -405,7 +405,7 @@ ImageExport::ImageExport(Workspace& workspace,
 
 	connect(&m_workspace, &Workspace::sessionPreviewPartsEvicted, this,
 	        [this](const QString& sessionId, const QStringList& parts) {
-		        if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || !m_active->preview || m_active->writing)
+		        if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || !m_active->preview)
 		        {
 			        return;
 		        }
@@ -421,7 +421,7 @@ ImageExport::ImageExport(Workspace& workspace,
 	        });
 
 	connect(&m_workspace, &Workspace::clearPreviewsRequested, this, [this](const QString& sessionId) {
-		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || !m_active->preview || m_active->writing)
+		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || !m_active->preview)
 		{
 			return;
 		}
@@ -432,7 +432,7 @@ ImageExport::ImageExport(Workspace& workspace,
 	});
 
 	connect(&m_workspace, &Workspace::clearImageCacheRequested, this, [this] {
-		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap || m_active->writing)
+		if(!m_active || m_active->sourceKind != SourceKind::SessionBitmap)
 		{
 			return;
 		}
@@ -504,7 +504,7 @@ void ImageExport::prepare(QQuickItem* owner, const QVariantMap& source, bool sav
 
 			const quint64 serial = op.serial;
 			op.ownerDestroyedConn = connect(owner, &QObject::destroyed, this, [this, serial] {
-				if(m_active && m_active->serial == serial && !m_active->writing)
+				if(m_active && m_active->serial == serial && tryCancelActive())
 				{
 					clearActive();
 				}
@@ -571,7 +571,7 @@ void ImageExport::prepare(QQuickItem* owner, const QVariantMap& source, bool sav
 
 	const quint64 serial = op.serial;
 	op.ownerDestroyedConn = connect(owner, &QObject::destroyed, this, [this, serial] {
-		if(m_active && m_active->serial == serial && !m_active->writing)
+		if(m_active && m_active->serial == serial && tryCancelActive())
 		{
 			clearActive();
 		}
@@ -666,24 +666,34 @@ void ImageExport::save(QQuickItem* owner, const QUrl& file, int filterIndex)
 		return;
 	}
 
+	m_active->readyForSave = false;
 	m_active->writing = true;
 	const quint64 serial = m_active->serial;
 	PreparedImage preparedCopy = *m_active->prepared;
+	m_active->prepared.reset();
 	const auto alive = m_alive;
+	const auto cancelled = m_active->cancelled;
+	const auto commitState = m_active->commitState;
+	const std::function<void()> beforeCommitForTest = m_beforeCommitForTest;
 
-	m_worker.start([this, alive, serial, preparedCopy = std::move(preparedCopy), file, filterIndex] {
-		if(!alive->load(std::memory_order_acquire))
+	m_worker.start([this, alive, cancelled, commitState, serial,
+	                preparedCopy = std::move(preparedCopy), file, filterIndex,
+	                beforeCommitForTest] {
+		if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
 		bool scaled = false;
-		const std::expected<void, QString> written = writeImage(preparedCopy, file, filterIndex, &scaled);
-		if(!alive->load(std::memory_order_acquire))
+		const WriteResult written = writeImage(
+			preparedCopy, file, filterIndex, cancelled, commitState, beforeCommitForTest, &scaled);
+		if(!alive->load(std::memory_order_acquire)
+		   || written.status == WriteStatus::Cancelled
+		   || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
-		QMetaObject::invokeMethod(this, [this, serial, written, scaled] {
-			if(!m_active || m_active->serial != serial)
+		QMetaObject::invokeMethod(this, [this, serial, cancelled, written, scaled] {
+			if(!m_active || m_active->serial != serial || cancelled->load(std::memory_order_acquire))
 			{
 				return;
 			}
@@ -693,9 +703,9 @@ void ImageExport::save(QQuickItem* owner, const QUrl& file, int filterIndex)
 			{
 				return;
 			}
-			if(!written)
+			if(written.status != WriteStatus::Written)
 			{
-				emit failed(ownerItem.data(), written.error());
+				emit failed(ownerItem.data(), written.errorCode);
 				return;
 			}
 			if(scaled)
@@ -709,11 +719,15 @@ void ImageExport::save(QQuickItem* owner, const QUrl& file, int filterIndex)
 
 void ImageExport::cancel(QQuickItem* owner)
 {
-	if(!m_active.has_value() || m_active->writing)
+	if(!m_active.has_value())
 	{
 		return;
 	}
 	if(owner != nullptr && m_active->owner != owner)
+	{
+		return;
+	}
+	if(!tryCancelActive())
 	{
 		return;
 	}
@@ -821,18 +835,58 @@ bool ImageExport::verifySessionAuth(ActiveOp& op, bool requireVisible) const
 
 void ImageExport::invalidateSessionOp(const QString& reasonCode)
 {
-	if(!m_active.has_value() || m_active->writing)
+	if(!m_active.has_value())
 	{
 		return;
 	}
-	if(m_active->readyForSave)
+	if(m_active->readyForSave && !m_active->writing)
 	{
 		// Dialog is open: release snapshot immediately and reject if user later accepts.
 		m_active->revoked = true;
 		m_active->prepared.reset();
 		return;
 	}
+	if(!tryCancelActive())
+	{
+		return;
+	}
 	failActive(m_active->serial, reasonCode);
+}
+
+bool ImageExport::tryCancelActive()
+{
+	if(!m_active.has_value())
+	{
+		return false;
+	}
+	if(!m_active->writing)
+	{
+		if(m_active->cancelled)
+		{
+			m_active->cancelled->store(true, std::memory_order_release);
+		}
+		if(m_active->commitState)
+		{
+			m_active->commitState->store(CommitState::Cancelled, std::memory_order_release);
+		}
+		return true;
+	}
+	CommitState expected = CommitState::Pending;
+	const bool transitioned = m_active->commitState
+		&& m_active->commitState->compare_exchange_strong(
+			expected,
+			CommitState::Cancelled,
+			std::memory_order_acq_rel,
+			std::memory_order_acquire);
+	if(transitioned || expected == CommitState::Cancelled)
+	{
+		if(m_active->cancelled)
+		{
+			m_active->cancelled->store(true, std::memory_order_release);
+		}
+		return true;
+	}
+	return false;
 }
 
 void ImageExport::clearActive()
@@ -841,6 +895,19 @@ void ImageExport::clearActive()
 	if(!m_active.has_value())
 	{
 		return;
+	}
+	if(m_active->cancelled)
+	{
+		m_active->cancelled->store(true, std::memory_order_release);
+	}
+	if(m_active->commitState)
+	{
+		CommitState expected = CommitState::Pending;
+		m_active->commitState->compare_exchange_strong(
+			expected,
+			CommitState::Cancelled,
+			std::memory_order_acq_rel,
+			std::memory_order_acquire);
 	}
 	if(m_active->diagramConn)
 	{
@@ -1006,9 +1073,10 @@ void ImageExport::processLoadedDiagram(quint64 serial,
 	}
 	const QString baseName = sanitizeBaseName(m_active->rawName, u"diagram"_s, true);
 	const auto alive = m_alive;
+	const auto cancelled = m_active->cancelled;
 
-	m_worker.start([this, alive, serial, svg = std::move(svg), logicalSize, kind, background, baseName] {
-		if(!alive->load(std::memory_order_acquire))
+	m_worker.start([this, alive, cancelled, serial, svg = std::move(svg), logicalSize, kind, background, baseName] {
+		if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
@@ -1018,7 +1086,7 @@ void ImageExport::processLoadedDiagram(quint64 serial,
 			const std::optional<QByteArray> validated = refgui::mermaid::safeMermaidExport(svg);
 			if(!validated.has_value())
 			{
-				if(!alive->load(std::memory_order_acquire))
+				if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 				{
 					return;
 				}
@@ -1044,7 +1112,7 @@ void ImageExport::processLoadedDiagram(quint64 serial,
 		prepared.background = background;
 		prepared.suggestedBaseName = baseName;
 
-		if(!alive->load(std::memory_order_acquire))
+		if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
@@ -1130,19 +1198,20 @@ void ImageExport::continueWithPrepared(quint64 serial, PreparedImage prepared)
 void ImageExport::copyPreparedToClipboard(quint64 serial, PreparedImage prepared)
 {
 	const auto alive = m_alive;
-	m_worker.start([this, alive, serial, prepared = std::move(prepared)] {
-		if(!alive->load(std::memory_order_acquire))
+	const auto cancelled = m_active->cancelled;
+	m_worker.start([this, alive, cancelled, serial, prepared = std::move(prepared)] {
+		if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
 		bool scaled = false;
 		const std::expected<QImage, QString> raster = rasterForCopy(prepared, &scaled);
-		if(!alive->load(std::memory_order_acquire))
+		if(!alive->load(std::memory_order_acquire) || cancelled->load(std::memory_order_acquire))
 		{
 			return;
 		}
-		QMetaObject::invokeMethod(this, [this, serial, raster, scaled] {
-			if(!isCurrentOp(serial))
+		QMetaObject::invokeMethod(this, [this, serial, cancelled, raster, scaled] {
+			if(cancelled->load(std::memory_order_acquire) || !isCurrentOp(serial))
 			{
 				return;
 			}
@@ -1280,23 +1349,34 @@ std::expected<QImage, QString> ImageExport::rasterForCopy(const PreparedImage& p
 	return image;
 }
 
-std::expected<void, QString> ImageExport::writeImage(const PreparedImage& prepared,
-                                                     const QUrl& file,
-                                                     int filterIndex,
-                                                     bool* scaledOut)
+ImageExport::WriteResult ImageExport::writeImage(const PreparedImage& prepared,
+                                                 const QUrl& file,
+                                                 int filterIndex,
+                                                 const std::shared_ptr<std::atomic_bool>& cancelled,
+                                                 const std::shared_ptr<std::atomic<CommitState>>& commitState,
+                                                 const std::function<void()>& beforeCommitForTest,
+                                                 bool* scaledOut)
 {
 	if(scaledOut != nullptr)
 	{
 		*scaledOut = false;
 	}
+	const auto isCancelled = [&cancelled, &commitState] {
+		return (cancelled != nullptr && cancelled->load(std::memory_order_acquire))
+			|| (commitState != nullptr && commitState->load(std::memory_order_acquire) == CommitState::Cancelled);
+	};
+	if(isCancelled())
+	{
+		return WriteResult{WriteStatus::Cancelled, {}};
+	}
 	if(!file.isLocalFile())
 	{
-		return std::unexpected(u"invalid_destination"_s);
+		return WriteResult{WriteStatus::Failed, u"invalid_destination"_s};
 	}
 	QString targetPath = file.toLocalFile();
 	if(targetPath.isEmpty())
 	{
-		return std::unexpected(u"invalid_destination"_s);
+		return WriteResult{WriteStatus::Failed, u"invalid_destination"_s};
 	}
 
 	const QString suffix = QFileInfo(targetPath).suffix().toLower();
@@ -1327,7 +1407,7 @@ std::expected<void, QString> ImageExport::writeImage(const PreparedImage& prepar
 		}
 		else
 		{
-			return std::unexpected(u"extension_mismatch"_s);
+			return WriteResult{WriteStatus::Failed, u"extension_mismatch"_s};
 		}
 	}
 	else
@@ -1338,7 +1418,7 @@ std::expected<void, QString> ImageExport::writeImage(const PreparedImage& prepar
 		}
 		else if(!suffixMatchesBitmapFormat(suffix, prepared.format))
 		{
-			return std::unexpected(u"extension_mismatch"_s);
+			return WriteResult{WriteStatus::Failed, u"extension_mismatch"_s};
 		}
 	}
 
@@ -1349,39 +1429,78 @@ std::expected<void, QString> ImageExport::writeImage(const PreparedImage& prepar
 	}
 	else
 	{
+		if(isCancelled())
+		{
+			return WriteResult{WriteStatus::Cancelled, {}};
+		}
 		const std::expected<QImage, QString> raster = rasterForCopy(prepared, scaledOut);
+		if(isCancelled())
+		{
+			return WriteResult{WriteStatus::Cancelled, {}};
+		}
 		if(!raster)
 		{
-			return std::unexpected(raster.error());
+			return WriteResult{WriteStatus::Failed, raster.error()};
 		}
 		QBuffer pngBuffer(&payload);
 		if(!pngBuffer.open(QIODevice::WriteOnly))
 		{
-			return std::unexpected(u"write_failed"_s);
+			return WriteResult{WriteStatus::Failed, u"write_failed"_s};
 		}
 		QImageWriter writer(&pngBuffer, "png");
 		if(!writer.write(*raster) || payload.isEmpty())
 		{
-			return std::unexpected(u"write_failed"_s);
+			return WriteResult{WriteStatus::Failed, u"write_failed"_s};
 		}
 	}
 
+	if(isCancelled())
+	{
+		return WriteResult{WriteStatus::Cancelled, {}};
+	}
 	QSaveFile out(targetPath);
 	out.setDirectWriteFallback(false);
 	if(!out.open(QIODevice::WriteOnly))
 	{
-		return std::unexpected(u"write_failed"_s);
+		return WriteResult{WriteStatus::Failed, u"write_failed"_s};
+	}
+	if(isCancelled())
+	{
+		out.cancelWriting();
+		return WriteResult{WriteStatus::Cancelled, {}};
 	}
 	const qint64 written = out.write(payload);
 	if(written != static_cast<qint64>(payload.size()))
 	{
 		out.cancelWriting();
-		return std::unexpected(u"write_failed"_s);
+		return WriteResult{WriteStatus::Failed, u"write_failed"_s};
+	}
+	if(beforeCommitForTest)
+	{
+		beforeCommitForTest();
+	}
+	if(isCancelled())
+	{
+		out.cancelWriting();
+		return WriteResult{WriteStatus::Cancelled, {}};
+	}
+	if(commitState != nullptr)
+	{
+		CommitState expected = CommitState::Pending;
+		if(!commitState->compare_exchange_strong(
+			   expected,
+			   CommitState::Committing,
+			   std::memory_order_acq_rel,
+			   std::memory_order_acquire))
+		{
+			out.cancelWriting();
+			return WriteResult{WriteStatus::Cancelled, {}};
+		}
 	}
 	if(!out.commit())
 	{
 		out.cancelWriting();
-		return std::unexpected(u"write_failed"_s);
+		return WriteResult{WriteStatus::Failed, u"write_failed"_s};
 	}
-	return {};
+	return WriteResult{WriteStatus::Written, {}};
 }
