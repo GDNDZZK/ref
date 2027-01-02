@@ -1609,14 +1609,6 @@ $ARGUMENTS</translation>
         <translation>请仅使用可信来源。更换网址会替换文件，不会迁移本地修改。</translation>
     </message>
     <message>
-        <source>Indented preview (read-only)</source>
-        <translation>缩进预览（只读）</translation>
-    </message>
-    <message>
-        <source>Edit original</source>
-        <translation>编辑原文</translation>
-    </message>
-    <message>
         <source>Modified: %1</source>
         <translation>已修改 %1 项</translation>
     </message>
@@ -3328,6 +3320,100 @@ $ARGUMENTS</translation>
         <location filename="../src/app/HistoryRow.qml" line="74"/>
         <source>Unpin</source>
         <translation>取消置顶</translation>
+    </message>
+</context>
+<context>
+    <name>ImageActions</name>
+    <message>
+        <source>Copy image</source>
+        <translation>复制图片</translation>
+    </message>
+    <message>
+        <source>Save image as…</source>
+        <translation>图片另存为…</translation>
+    </message>
+    <message>
+        <source>Save as PNG…</source>
+        <translation>另存为 PNG…</translation>
+    </message>
+    <message>
+        <source>Save as SVG…</source>
+        <translation>另存为 SVG…</translation>
+    </message>
+    <message>
+        <source>Save image</source>
+        <translation>保存图片</translation>
+    </message>
+    <message>
+        <source>Another image export is already in progress.</source>
+        <translation>已有另一项图片导出正在进行中。</translation>
+    </message>
+    <message>
+        <source>This image is no longer available. Reopen it and try again.</source>
+        <translation>该图片已失效，请重新打开后再试。</translation>
+    </message>
+    <message>
+        <source>The image is too large to copy. Try saving it instead.</source>
+        <translation>图片过大，无法复制，请改用另存为。</translation>
+    </message>
+    <message>
+        <source>Could not prepare this image.</source>
+        <translation>无法准备该图片。</translation>
+    </message>
+    <message>
+        <source>The file extension does not match the image format.</source>
+        <translation>文件扩展名与图片格式不匹配。</translation>
+    </message>
+    <message>
+        <source>Choose a local file to save the image.</source>
+        <translation>请选择本地路径保存图片。</translation>
+    </message>
+    <message>
+        <source>Could not save the image file.</source>
+        <translation>无法保存图片文件。</translation>
+    </message>
+    <message>
+        <source>The system clipboard is not available.</source>
+        <translation>系统剪贴板不可用。</translation>
+    </message>
+    <message>
+        <source>Diagram rendering timed out. Try again.</source>
+        <translation>图表渲染超时，请重试。</translation>
+    </message>
+    <message>
+        <source>This image cannot be exported.</source>
+        <translation>该图片无法导出。</translation>
+    </message>
+    <message>
+        <source>Could not export the image.</source>
+        <translation>无法导出该图片。</translation>
+    </message>
+    <message>
+        <source>Diagram scaled to fit the 4096 px limit.</source>
+        <translation>图表已等比缩放至 4096 像素上限。</translation>
+    </message>
+</context>
+<context>
+    <name>ImageExport</name>
+    <message>
+        <source>PNG image (*.png)</source>
+        <translation>PNG 图片 (*.png)</translation>
+    </message>
+    <message>
+        <source>JPEG image (*.jpg *.jpeg)</source>
+        <translation>JPEG 图片 (*.jpg *.jpeg)</translation>
+    </message>
+    <message>
+        <source>GIF image (*.gif)</source>
+        <translation>GIF 图片 (*.gif)</translation>
+    </message>
+    <message>
+        <source>WebP image (*.webp)</source>
+        <translation>WebP 图片 (*.webp)</translation>
+    </message>
+    <message>
+        <source>SVG image (*.svg)</source>
+        <translation>SVG 图片 (*.svg)</translation>
     </message>
 </context>
 <context>

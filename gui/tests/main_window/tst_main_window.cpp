@@ -2,6 +2,7 @@
 #include "app/chat_image_provider.h"
 #include "app/chat_session.h"
 #include "app/clipboard.h"
+#include "app/image_export.h"
 #include "app/markdown_document.h"
 #include <QBuffer>
 #include "app/composer_model_type.h"
@@ -27,8 +28,12 @@
 #include "session/preview_image.h"
 #include "session_test_data.h"
 
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -59,6 +64,7 @@
 #include <QTextFragment>
 #include <QTextImageFormat>
 #include <QTextLayout>
+#include <QUrl>
 #include <QWheelEvent>
 #include <QtTest>
 #include <atomic>
@@ -1391,6 +1397,7 @@ private slots:
 	void thumbnailCachesAcrossSessionSwitchAndInvalidatesOnCacheClear();
 	void lightboxNavigatesZoomsAndResets();
 	void markdownPreviewOpensLightbox();
+	void imageContextMenuKeepsOriginalBytes();
 	void markdownPreviewQueue();
 	void markdownPreviewFailureLifetime();
 	void markdownPreviewSharedRetry();
@@ -1414,6 +1421,7 @@ private slots:
 	void sessionRowTileBarMatchesTileRootColorInSplitView();
 	void sessionRowSplitClickTogglesTileFocusUnlessZoomed();
 	void lightboxRendersMermaidSvgWithViewportVectorRedraw();
+	void diagramContextMenuUsesCurrentBackdrop();
 	void mathBlockRendersFormulaAndTogglesSource();
 	void watchViewZoomedTileModelChipOpensModelsDialog();
 	void sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition();
@@ -1462,9 +1470,9 @@ private slots:
 	void configExtraResetNeedsConsent();
 	void configRejectedSaveCancelsContinuation();
 	void configReadOnlyReconnectCanQuit();
-	void configJsonPreviewKeepsOriginalAndSubscription();
-	void configJsonPreviewPreservesTokens();
-	void configJsonHighlightsVisibleDocumentOnly();
+	void configJsonEditingKeepsOriginalAndSubscription();
+	void configJsonFormattingPreservesTokens();
+	void configJsonHighlightsEditableDocument();
 	void doubleEscapeInterruptsEvenWhenConversationCardHasFocus();
 	void sessionToolGoalFileChipOpensPreviewDialog();
 	void goalFileDialogShowsErrorAndRetries();
@@ -6525,6 +6533,329 @@ void TestMainWindow::markdownPreviewOpensLightbox()
 	QCOMPARE(requestsFor(u"hidden"_s), 0);
 }
 
+void TestMainWindow::imageContextMenuKeepsOriginalBytes()
+{
+	MainFixture f;
+	const auto makePngBytes = [](const QSize& size, Qt::GlobalColor color, const QString& origin) {
+		QImage img(size, QImage::Format_RGB32);
+		img.fill(color);
+		img.setText(u"Origin"_s, origin);
+		QBuffer buf;
+		if(buf.open(QIODevice::WriteOnly))
+		{
+			img.save(&buf, "PNG");
+		}
+		return buf.data();
+	};
+	const QByteArray attBytes = makePngBytes(QSize(48, 32), Qt::red, u"stored-attachment-first"_s);
+	const QByteArray secondAttBytes = makePngBytes(QSize(40, 24), Qt::green, u"stored-attachment-second"_s);
+	const QByteArray previewBytes = makePngBytes(QSize(64, 40), Qt::blue, u"markdown-inline-preview"_s);
+	QVERIFY(!attBytes.isEmpty() && !secondAttBytes.isEmpty() && !previewBytes.isEmpty());
+	QVERIFY(attBytes != secondAttBytes && attBytes != previewBytes && secondAttBytes != previewBytes);
+	const QString attB64 = QString::fromLatin1(attBytes.toBase64());
+	const QString secondAttB64 = QString::fromLatin1(secondAttBytes.toBase64());
+	const QString previewB64 = QString::fromLatin1(previewBytes.toBase64());
+
+	const auto baseOnRequest = f.fake.onRequest;
+	const auto restoreOnRequest = qScopeGuard([&] { f.fake.onRequest = baseOnRequest; });
+	f.fake.onRequest = [&](const QJsonObject& request) {
+		if(request.value(u"op"_s).toString() == u"get_image"_s)
+		{
+			f.stub.imageRequests.append(request);
+			const QString reqImageId = request.value(u"image_id"_s).toString();
+			if(reqImageId == u"m1:0:0"_s)
+			{
+				f.stub.answerImage(request, attB64);
+			}
+			else if(reqImageId == u"m1:1:0"_s)
+			{
+				f.stub.answerImage(request, secondAttB64);
+			}
+			else
+			{
+				f.stub.answerImage(request, previewB64);
+			}
+			return;
+		}
+		baseOnRequest(request);
+	};
+
+	const QJsonObject firstAtt{{u"type"_s, u"image"_s}, {u"id"_s, u"m1:0:0"_s}, {u"mime"_s, u"image/png"_s},
+	                           {u"data"_s, QString()}, {u"size"_s, static_cast<int>(attBytes.size())}, {u"name"_s, u"first.png"_s}};
+	const QJsonObject secondAtt{{u"type"_s, u"image"_s}, {u"id"_s, u"m1:1:0"_s}, {u"mime"_s, u"image/png"_s},
+	                            {u"data"_s, QString()}, {u"size"_s, static_cast<int>(secondAttBytes.size())}, {u"name"_s, u"second.png"_s}};
+	const QJsonObject userMessage{{u"id"_s, u"m1"_s}, {u"role"_s, u"user"_s}, {u"time"_s, 1},
+	                              {u"parts"_s, QJsonArray{firstAtt, secondAtt}}};
+	const QJsonObject previewPart{{u"type"_s, u"text"_s}, {u"text"_s, u"![preview](abc)"_s}, {u"time"_s, 2}};
+	const QJsonObject replyMessage{{u"id"_s, u"a1"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+	                               {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{previewPart}}};
+	f.stub.setMessages(u"ses_a"_s, {userMessage, replyMessage});
+	f.stub.setMessages(u"ses_b"_s, {});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+
+	refgui::mermaid::MermaidService mermaidService;
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	auto* chatImages = new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& sid) {
+		return ws ? ws->session(sid) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, chatImages);
+	ImageExport imageExport(*f.workspace, *chatImages, mermaidService);
+	engine.rootContext()->setContextProperty(u"ImageExport"_s, &imageExport);
+	wireImageEvictions(*f.workspace, *chatImages);
+	const auto unwire = qScopeGuard([&] { QObject::disconnect(f.workspace.get(), nullptr, chatImages->cacheHost(), nullptr); });
+
+	QSignalSpy saveReadySpy(&imageExport, &ImageExport::saveReady);
+	QSignalSpy failedSpy(&imageExport, &ImageExport::failed);
+	QSignalSpy finishedSpy(&imageExport, &ImageExport::finished);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 800);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
+	QVERIFY(pane);
+	const auto findThumb = [&](const QString& imageId) {
+		return findItem(pane, [&](QQuickItem* item) {
+			return item->isVisible() && item->property("failureText").isValid()
+			       && item->property("sessionId").toString() == u"ses_a"_s
+			       && engine.toScriptValue(item->property("image")).property(u"id"_s).toString() == imageId;
+		});
+	};
+	const auto findOpenMenu = [&]() -> QObject* {
+		const QList<QObject*> menus = window->findChildren<QObject*>(u"imageActionsMenu"_s);
+		for(QObject* candidate : menus)
+		{
+			if(candidate->property("opened").toBool())
+			{
+				return candidate;
+			}
+		}
+		return nullptr;
+	};
+	const auto menuEntryTexts = [](QObject* menuObj) {
+		QStringList labels;
+		const QVariant rawEntries = menuObj->property("entries");
+		const QVariantList entries = rawEntries.canConvert<QJSValue>()
+		                                 ? rawEntries.value<QJSValue>().toVariant().toList()
+		                                 : rawEntries.toList();
+		for(const QVariant& entry : entries)
+		{
+			labels.append(entry.toMap().value(u"text"_s).toString());
+		}
+		return labels;
+	};
+	const auto lightboxExportSource = [](QQuickItem* box) {
+		QVariant result;
+		if(!QMetaObject::invokeMethod(box, "currentExportSource", Q_RETURN_ARG(QVariant, result)))
+		{
+			return QVariantMap{};
+		}
+		return result.canConvert<QJSValue>() ? result.value<QJSValue>().toVariant().toMap() : result.toMap();
+	};
+	const auto readAllFile = [](const QString& path) {
+		QFile file(path);
+		if(!file.open(QIODevice::ReadOnly))
+		{
+			return QByteArray{};
+		}
+		return file.readAll();
+	};
+
+	QQuickItem* thumb1 = nullptr;
+	QQuickItem* prose = nullptr;
+	QTRY_VERIFY([&] {
+		thumb1 = findThumb(u"m1:0:0"_s);
+		prose = findItem(pane, [](QQuickItem* item) {
+			return item->property("markdownSource").toString() == u"![preview](abc)"_s;
+		});
+		auto* doc = prose ? prose->findChild<MarkdownDocument*>() : nullptr;
+		return thumb1 && thumb1->property("ready").toBool() && thumb1->width() > 4.0 && thumb1->height() > 4.0
+		       && doc && !doc->previewsPending() && doc->imageActions().size() == 2;
+	}());
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+
+	// 1. Right-click on stored attachment Thumbnail opens context menu without triggering left-click Lightbox; Copy works.
+	const QPoint thumb1Center = thumb1->mapToScene(thumb1->boundingRect().center()).toPoint();
+	QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, thumb1Center);
+	QObject* openMenu = nullptr;
+	QTRY_VERIFY((openMenu = findOpenMenu()) != nullptr);
+	QCOMPARE(menuEntryTexts(openMenu), (QStringList{u"Copy image"_s, u"Save image as…"_s}));
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+	auto* menuContent = openMenu->property("contentItem").value<QQuickItem*>();
+	QVERIFY(menuContent);
+	QQuickItem* copyEntry = findItem(menuContent, [](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+		       && item->property("text").toString() == u"Copy image"_s;
+	});
+	QVERIFY(copyEntry);
+	QTRY_VERIFY(copyEntry->width() > 0.0 && copyEntry->height() > 0.0);
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+	                  copyEntry->mapToScene(copyEntry->boundingRect().center()).toPoint());
+	QTRY_COMPARE(finishedSpy.count(), 1);
+	QTRY_VERIFY(!openMenu->property("opened").toBool());
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+	const QImage copiedThumb = QGuiApplication::clipboard()->image();
+	QCOMPARE(copiedThumb.size(), QSize(48, 32));
+	QCOMPARE(copiedThumb.pixelColor(10, 10), QColor(Qt::red));
+
+	// 2. Right-click on inline Markdown preview opens context menu without triggering left-click Lightbox.
+	const QPoint previewPt = prose->mapToScene(QPointF(20.0, 25.0)).toPoint();
+	QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, previewPt);
+	openMenu = nullptr;
+	QTRY_VERIFY((openMenu = findOpenMenu()) != nullptr);
+	QCOMPARE(menuEntryTexts(openMenu), (QStringList{u"Copy image"_s, u"Save image as…"_s}));
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!openMenu->property("opened").toBool());
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+
+	// 3. Open Lightbox on stored attachment and verify save validation, failure preservation, and byte-exact export.
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, thumb1Center);
+	QQuickItem* lightbox = nullptr;
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(pane, "Lightbox");
+		return lightbox && lightbox->property("shown").toBool() && qFuzzyCompare(lightbox->opacity(), 1.0)
+		       && lightbox->property("currentIndex").toInt() == 0 && !lightboxExportSource(lightbox).isEmpty();
+	}());
+	const QVariantMap storedSource = lightboxExportSource(lightbox);
+	QCOMPARE(storedSource.value(u"id"_s).toString(), u"m1:0:0"_s);
+
+	QTemporaryDir exportDir;
+	QVERIFY(exportDir.isValid());
+
+	// Reject non-local URL destination.
+	imageExport.prepare(lightbox, storedSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 1);
+	QCOMPARE(saveReadySpy.last().at(2).toStringList(), (QStringList{u"PNG image (*.png)"_s}));
+	imageExport.save(lightbox, QUrl(u"https://example.com/out.png"_s), 0);
+	QTRY_COMPARE(failedSpy.count(), 1);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"invalid_destination"_s);
+
+	// Reject mismatched extension.
+	imageExport.prepare(lightbox, storedSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 2);
+	const QString wrongExtPath = exportDir.filePath(u"wrong.jpg"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(wrongExtPath), 0);
+	QTRY_COMPARE(failedSpy.count(), 2);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"extension_mismatch"_s);
+	QVERIFY(!QFileInfo::exists(wrongExtPath));
+
+	// Write failure over an existing directory target leaves its sentinel file intact.
+	QVERIFY(QDir(exportDir.path()).mkdir(u"keep_dir.png"_s));
+	const QString sentinelPath = exportDir.filePath(u"keep_dir.png/sentinel.txt"_s);
+	{
+		QFile sentinelFile(sentinelPath);
+		QVERIFY(sentinelFile.open(QIODevice::WriteOnly));
+		QCOMPARE(sentinelFile.write("keep-dir-sentinel"), qint64(17));
+	}
+	imageExport.prepare(lightbox, storedSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 3);
+	imageExport.save(lightbox, QUrl::fromLocalFile(exportDir.filePath(u"keep_dir.png"_s)), 0);
+	QTRY_COMPARE(failedSpy.count(), 3);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"write_failed"_s);
+	QCOMPARE(readAllFile(sentinelPath), QByteArrayLiteral("keep-dir-sentinel"));
+
+	// Appending a missing extension must re-prompt instead of silently overwriting an existing file.
+	const QString existingPngPath = exportDir.filePath(u"existing.png"_s);
+	{
+		QFile existingFile(existingPngPath);
+		QVERIFY(existingFile.open(QIODevice::WriteOnly));
+		QCOMPARE(existingFile.write("original-disk-file"), qint64(18));
+	}
+	imageExport.prepare(lightbox, storedSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 4);
+	imageExport.save(lightbox, QUrl::fromLocalFile(exportDir.filePath(u"existing"_s)), 0);
+	QTRY_COMPARE(saveReadySpy.count(), 5);
+	QCOMPARE(saveReadySpy.last().at(1).toUrl(), QUrl::fromLocalFile(existingPngPath));
+	QCOMPARE(readAllFile(existingPngPath), QByteArrayLiteral("original-disk-file"));
+	imageExport.cancel(lightbox);
+
+	// Valid save writes the exact original PNG bytes without re-encoding.
+	imageExport.prepare(lightbox, storedSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 6);
+	const QString savedAttPath = exportDir.filePath(u"stored_out.png"_s);
+	QTRY_VERIFY(lightbox->hasActiveFocus());
+	imageExport.save(lightbox, QUrl::fromLocalFile(savedAttPath), 0);
+	QTRY_COMPARE(finishedSpy.count(), 2);
+	QCOMPARE(readAllFile(savedAttPath), attBytes);
+
+	// 4. Navigate Lightbox to inline Markdown preview and verify byte-exact export.
+	QTest::keyClick(window, Qt::Key_Right);
+	QTRY_COMPARE(lightbox->property("currentIndex").toInt(), 1);
+	QTest::keyClick(window, Qt::Key_Right);
+	QVariantMap previewSource;
+	QTRY_VERIFY([&] {
+		if(lightbox->property("currentIndex").toInt() != 2)
+		{
+			return false;
+		}
+		previewSource = lightboxExportSource(lightbox);
+		return !previewSource.isEmpty() && previewSource.value(u"preview"_s).toBool();
+	}());
+	imageExport.prepare(lightbox, previewSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 7);
+	const QString savedPreviewPath = exportDir.filePath(u"preview_out.png"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(savedPreviewPath), 0);
+	QTRY_COMPARE(finishedSpy.count(), 3);
+	QCOMPARE(readAllFile(savedPreviewPath), previewBytes);
+
+	// 5. Revocation on Lightbox navigation prevents cross-image mixup.
+	imageExport.prepare(lightbox, previewSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 8);
+	QTest::keyClick(window, Qt::Key_Left);
+	QTRY_COMPARE(lightbox->property("currentIndex").toInt(), 1);
+	const QString staleNavPath = exportDir.filePath(u"stale_nav.png"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(staleNavPath), 0);
+	QTRY_COMPARE(failedSpy.count(), 4);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"expired"_s);
+	QVERIFY(!QFileInfo::exists(staleNavPath));
+
+	// 6. Full cache clear revokes an in-progress save before write.
+	QVariantMap secondSource;
+	QTRY_VERIFY([&] {
+		secondSource = lightboxExportSource(lightbox);
+		return secondSource.value(u"id"_s).toString() == u"m1:1:0"_s;
+	}());
+	imageExport.prepare(lightbox, secondSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 9);
+	emit f.workspace->clearImageCacheRequested();
+	const QString staleCachePath = exportDir.filePath(u"stale_cache.png"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(staleCachePath), 0);
+	QTRY_COMPARE(failedSpy.count(), 5);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"expired"_s);
+	QVERIFY(!QFileInfo::exists(staleCachePath));
+
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!lightbox->property("shown").toBool());
+	QVERIFY2(warningSpy.isEmpty(), "Image context menu and export emitted QML warnings");
+}
+
 void TestMainWindow::attachmentFailureNeedsRejection_data()
 {
 	QTest::addColumn<QString>("mode");
@@ -9145,6 +9476,283 @@ void TestMainWindow::lightboxRendersMermaidSvgWithViewportVectorRedraw()
 	QVERIFY(stage->width() > lightbox->property("fitWidth").toReal() || stage->height() > lightbox->property("fitHeight").toReal());
 
 	QVERIFY2(warningSpy.isEmpty(), "Mermaid Lightbox vector redraw emitted QML warnings");
+}
+
+void TestMainWindow::diagramContextMenuUsesCurrentBackdrop()
+{
+	MainFixture f;
+	refgui::mermaid::MermaidService mermaidService;
+	f.workspace->settings()->setTheme(refgui::workspace::Settings::Light);
+
+	QString markdownBody = u"```svg\n"
+	                       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 120 80\">\n"
+	                       "  <rect x=\"30\" y=\"20\" width=\"60\" height=\"40\" fill=\"#325aaf\"/>\n"
+	                       "</svg>\n"
+	                       "```\n"_s;
+	const bool testMermaid = mermaidService.isAvailable();
+	if(testMermaid)
+	{
+		markdownBody += u"\n```mermaid\nflowchart LR\n  A[Start] --> B[End]\n```\n"_s;
+	}
+	const QJsonObject diagPart{{u"type"_s, u"text"_s}, {u"text"_s, markdownBody}, {u"time"_s, 2}};
+	const QJsonObject diagMessage{{u"id"_s, u"a_diag"_s}, {u"role"_s, u"assistant"_s}, {u"time"_s, 2},
+	                              {u"time_end"_s, 3}, {u"parts"_s, QJsonArray{diagPart}}};
+	f.stub.setMessages(u"ses_a"_s, {diagMessage});
+	f.stub.setMessages(u"ses_b"_s, {});
+	f.workspace->openSession(u"ses_b"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_b"_s);
+	f.workspace->openSession(u"ses_a"_s);
+	QTRY_COMPARE(f.workspace->currentId(), u"ses_a"_s);
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+	auto* chatImages = new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& sid) {
+		return ws ? ws->session(sid) : nullptr;
+	});
+	engine.addImageProvider(u"chatimage"_s, chatImages);
+	ImageExport imageExport(*f.workspace, *chatImages, mermaidService);
+	engine.rootContext()->setContextProperty(u"ImageExport"_s, &imageExport);
+	wireImageEvictions(*f.workspace, *chatImages);
+	const auto unwire = qScopeGuard([&] { QObject::disconnect(f.workspace.get(), nullptr, chatImages->cacheHost(), nullptr); });
+
+	QSignalSpy saveReadySpy(&imageExport, &ImageExport::saveReady);
+	QSignalSpy failedSpy(&imageExport, &ImageExport::failed);
+	QSignalSpy finishedSpy(&imageExport, &ImageExport::finished);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1100, 900);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	auto* pane = findByTypePrefix(window->contentItem(), "SessionPane");
+	QVERIFY(pane);
+	const auto findCodeCard = [&](const QString& lang) {
+		return findItem(pane, [&lang](QQuickItem* item) {
+			return item->isVisible() && QByteArray(item->metaObject()->className()).startsWith("CodeCard")
+			       && item->property("normalizedLanguage").toString() == lang;
+		});
+	};
+	const auto findOpenMenu = [&]() -> QObject* {
+		const QList<QObject*> menus = window->findChildren<QObject*>(u"imageActionsMenu"_s);
+		for(QObject* candidate : menus)
+		{
+			if(candidate->property("opened").toBool())
+			{
+				return candidate;
+			}
+		}
+		return nullptr;
+	};
+	const auto menuEntryTexts = [](QObject* menuObj) {
+		QStringList labels;
+		const QVariant rawEntries = menuObj->property("entries");
+		const QVariantList entries = rawEntries.canConvert<QJSValue>()
+		                                 ? rawEntries.value<QJSValue>().toVariant().toList()
+		                                 : rawEntries.toList();
+		for(const QVariant& entry : entries)
+		{
+			labels.append(entry.toMap().value(u"text"_s).toString());
+		}
+		return labels;
+	};
+	const auto lightboxExportSource = [](QQuickItem* box) {
+		QVariant result;
+		if(!QMetaObject::invokeMethod(box, "currentExportSource", Q_RETURN_ARG(QVariant, result)))
+		{
+			return QVariantMap{};
+		}
+		return result.canConvert<QJSValue>() ? result.value<QJSValue>().toVariant().toMap() : result.toMap();
+	};
+	const auto readAllFile = [](const QString& path) {
+		QFile file(path);
+		if(!file.open(QIODevice::ReadOnly))
+		{
+			return QByteArray{};
+		}
+		return file.readAll();
+	};
+	const QStringList expectedDiagramMenu{u"Copy image"_s, u"Save as PNG…"_s, u"Save as SVG…"_s};
+
+	QQuickItem* svgCard = nullptr;
+	QQuickItem* svgContainer = nullptr;
+	QTRY_VERIFY([&] {
+		svgCard = findCodeCard(u"svg"_s);
+		svgContainer = svgCard ? findItem(svgCard, [](QQuickItem* item) { return item->objectName() == u"codeCardDiagramContainer"_s; }) : nullptr;
+		return svgContainer && svgContainer->isVisible() && svgContainer->property("ready").toBool()
+		       && svgContainer->width() > 4.0 && svgContainer->height() > 4.0;
+	}());
+	QVERIFY(!svgCard->property("svgUseDarkBackdrop").toBool());
+	QCOMPARE(svgCard->property("svgBackdropColor").value<QColor>(), QColor(u"#fafaf9"_s));
+
+	// 1. Right-click on static SVG CodeCard opens 3-entry diagram menu without opening Lightbox.
+	const QPoint svgCenter = svgContainer->mapToScene(svgContainer->boundingRect().center()).toPoint();
+	QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, svgCenter);
+	QObject* openMenu = nullptr;
+	QTRY_VERIFY((openMenu = findOpenMenu()) != nullptr);
+	QCOMPARE(menuEntryTexts(openMenu), expectedDiagramMenu);
+	QVERIFY(!pane->property("lightboxShowing").toBool());
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!openMenu->property("opened").toBool());
+
+	// 2. Open Lightbox on light-backdrop SVG; verify Esc closes context menu before Lightbox and 2x PNG + safe SVG export.
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, svgCenter);
+	QQuickItem* lightbox = nullptr;
+	QQuickItem* mermaidSvg = nullptr;
+	QQuickItem* stage = nullptr;
+	QTRY_VERIFY([&] {
+		lightbox = findByTypePrefix(pane, "Lightbox");
+		mermaidSvg = lightbox ? findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxMermaidSvg"_s; }) : nullptr;
+		stage = lightbox ? findItem(lightbox, [](QQuickItem* item) { return item->objectName() == u"lightboxStage"_s; }) : nullptr;
+		return lightbox && lightbox->property("shown").toBool() && qFuzzyCompare(lightbox->opacity(), 1.0)
+		       && mermaidSvg && mermaidSvg->property("ready").toBool() && stage && stage->width() > 4.0 && stage->height() > 4.0;
+	}());
+	QVERIFY(lightbox->property("hasSvgBackdrop").toBool());
+	QCOMPARE(lightbox->property("svgBackdropColor").value<QColor>(), QColor(u"#fafaf9"_s));
+
+	QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, stage->mapToScene(stage->boundingRect().center()).toPoint());
+	openMenu = nullptr;
+	QTRY_VERIFY((openMenu = findOpenMenu()) != nullptr);
+	QCOMPARE(menuEntryTexts(openMenu), expectedDiagramMenu);
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!openMenu->property("opened").toBool());
+	QVERIFY(lightbox->property("shown").toBool());
+	QTRY_VERIFY(lightbox->hasActiveFocus());
+
+	QTemporaryDir exportDir;
+	QVERIFY(exportDir.isValid());
+	const QVariantMap lightSource = lightboxExportSource(lightbox);
+	QCOMPARE(QColor(lightSource.value(u"background"_s).toString()), QColor(u"#fafaf9"_s));
+
+	imageExport.prepare(lightbox, lightSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 1);
+	QCOMPARE(saveReadySpy.last().at(2).toStringList(), (QStringList{u"PNG image (*.png)"_s, u"SVG image (*.svg)"_s}));
+	imageExport.save(lightbox, QUrl::fromLocalFile(exportDir.filePath(u"bad.jpg"_s)), 0);
+	QTRY_COMPARE(failedSpy.count(), 1);
+	QCOMPARE(failedSpy.last().at(1).toString(), u"extension_mismatch"_s);
+
+	imageExport.prepare(lightbox, lightSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 2);
+	const QString lightBase = exportDir.filePath(u"svg_light"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(lightBase), 0);
+	QTRY_COMPARE(finishedSpy.count(), 1);
+	const QImage lightPng(lightBase + u".png"_s);
+	QVERIFY(!lightPng.isNull());
+	QCOMPARE(lightPng.size(), QSize(240, 160));
+	QCOMPARE(lightPng.pixelColor(4, 4), QColor(u"#fafaf9"_s));
+	QCOMPARE(lightPng.pixelColor(120, 80), QColor(u"#325aaf"_s));
+
+	QVariantMap svgPref = lightSource;
+	svgPref.insert(u"preferredFormat"_s, u"svg"_s);
+	imageExport.prepare(lightbox, svgPref, true);
+	QTRY_COMPARE(saveReadySpy.count(), 3);
+	QCOMPARE(saveReadySpy.last().at(2).toStringList(), (QStringList{u"SVG image (*.svg)"_s, u"PNG image (*.png)"_s}));
+	const QString svgPath = exportDir.filePath(u"svg_safe.svg"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(svgPath), 0);
+	QTRY_COMPARE(finishedSpy.count(), 2);
+	const QByteArray safeSvgBytes = readAllFile(svgPath);
+	QVERIFY(safeSvgBytes.contains("<svg") && safeSvgBytes.contains("#325aaf"));
+	QVERIFY(!safeSvgBytes.contains("<script") && !safeSvgBytes.contains("javascript:") && !safeSvgBytes.contains("onload"));
+
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!lightbox->property("shown").toBool());
+
+	// 3. Toggle SVG backdrop to dark and verify Lightbox export composites the dark backdrop (#16171a).
+	QQuickItem* backdropBtn = findItem(svgCard, [](QQuickItem* item) { return item->objectName() == u"svgBackdropButton"_s; });
+	QVERIFY(backdropBtn && backdropBtn->isVisible());
+	QVERIFY(QMetaObject::invokeMethod(backdropBtn, "clicked"));
+	QTRY_VERIFY(svgCard->property("svgUseDarkBackdrop").toBool());
+	QCOMPARE(svgCard->property("svgBackdropColor").value<QColor>(), QColor(u"#16171a"_s));
+
+	QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, svgContainer->mapToScene(svgContainer->boundingRect().center()).toPoint());
+	QTRY_VERIFY(lightbox->property("shown").toBool() && qFuzzyCompare(lightbox->opacity(), 1.0) && mermaidSvg->property("ready").toBool());
+	QCOMPARE(lightbox->property("svgBackdropColor").value<QColor>(), QColor(u"#16171a"_s));
+	const QVariantMap darkSource = lightboxExportSource(lightbox);
+	QCOMPARE(QColor(darkSource.value(u"background"_s).toString()), QColor(u"#16171a"_s));
+	imageExport.prepare(lightbox, darkSource, true);
+	QTRY_COMPARE(saveReadySpy.count(), 4);
+	const QString darkPngPath = exportDir.filePath(u"svg_dark.png"_s);
+	imageExport.save(lightbox, QUrl::fromLocalFile(darkPngPath), 0);
+	QTRY_COMPARE(finishedSpy.count(), 3);
+	const QImage darkPng(darkPngPath);
+	QVERIFY(!darkPng.isNull());
+	QCOMPARE(darkPng.size(), QSize(240, 160));
+	QCOMPARE(darkPng.pixelColor(4, 4), QColor(u"#16171a"_s));
+	QCOMPARE(darkPng.pixelColor(120, 80), QColor(u"#325aaf"_s));
+	QTest::keyClick(window, Qt::Key_Escape);
+	QTRY_VERIFY(!lightbox->property("shown").toBool());
+
+	// 4. When Mermaid bundle is embedded, verify Mermaid CodeCard & Lightbox context menu + PNG/SVG export too.
+	if(testMermaid)
+	{
+		QQuickItem* mermaidCard = nullptr;
+		QQuickItem* mermaidContainer = nullptr;
+		QTRY_VERIFY_WITH_TIMEOUT([&] {
+			mermaidCard = findCodeCard(u"mermaid"_s);
+			mermaidContainer = mermaidCard ? findItem(mermaidCard, [](QQuickItem* item) { return item->objectName() == u"codeCardDiagramContainer"_s; }) : nullptr;
+			return mermaidContainer && mermaidContainer->isVisible() && mermaidContainer->property("ready").toBool()
+			       && mermaidContainer->width() > 4.0 && mermaidContainer->height() > 4.0;
+		}(), 15000);
+		const QPoint mermaidCenter = mermaidContainer->mapToScene(mermaidContainer->boundingRect().center()).toPoint();
+		QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, mermaidCenter);
+		openMenu = nullptr;
+		QTRY_VERIFY((openMenu = findOpenMenu()) != nullptr);
+		QCOMPARE(menuEntryTexts(openMenu), expectedDiagramMenu);
+		QVERIFY(!pane->property("lightboxShowing").toBool());
+		QTest::keyClick(window, Qt::Key_Escape);
+		QTRY_VERIFY(!openMenu->property("opened").toBool());
+
+		QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, mermaidCenter);
+		QTRY_VERIFY_WITH_TIMEOUT(lightbox->property("shown").toBool() && qFuzzyCompare(lightbox->opacity(), 1.0)
+		                             && mermaidSvg->property("ready").toBool() && !lightboxExportSource(lightbox).isEmpty(),
+		                         15000);
+		const QVariantMap mermaidSource = lightboxExportSource(lightbox);
+		const QColor expectedMermaidBg(mermaidSource.value(u"background"_s).toString());
+		QVERIFY(expectedMermaidBg.isValid());
+		imageExport.prepare(lightbox, mermaidSource, true);
+		QTRY_COMPARE_WITH_TIMEOUT(saveReadySpy.count(), 5, 15000);
+		const QString mermaidPngPath = exportDir.filePath(u"mermaid_out.png"_s);
+		imageExport.save(lightbox, QUrl::fromLocalFile(mermaidPngPath), 0);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 4, 15000);
+		const QImage mermaidPng(mermaidPngPath);
+		QVERIFY(!mermaidPng.isNull() && mermaidPng.width() > 0 && mermaidPng.height() > 0);
+		QCOMPARE(mermaidPng.pixelColor(0, 0), expectedMermaidBg);
+
+		QVariantMap mermaidSvgPref = mermaidSource;
+		mermaidSvgPref.insert(u"preferredFormat"_s, u"svg"_s);
+		imageExport.prepare(lightbox, mermaidSvgPref, true);
+		QTRY_COMPARE_WITH_TIMEOUT(saveReadySpy.count(), 6, 15000);
+		const QString mermaidSvgPath = exportDir.filePath(u"mermaid_safe.svg"_s);
+		imageExport.save(lightbox, QUrl::fromLocalFile(mermaidSvgPath), 0);
+		QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(), 5, 15000);
+		const QByteArray safeMermaidBytes = readAllFile(mermaidSvgPath);
+		QVERIFY(safeMermaidBytes.contains("<svg"));
+		QVERIFY(!safeMermaidBytes.contains("<script") && !safeMermaidBytes.contains("javascript:") && !safeMermaidBytes.contains("<foreignObject"));
+		QTest::keyClick(window, Qt::Key_Escape);
+		QTRY_VERIFY(!lightbox->property("shown").toBool());
+	}
+
+	QVERIFY2(warningSpy.isEmpty(), "Diagram context menu and export emitted QML warnings");
 }
 
 void TestMainWindow::sidebarHistoryTouchpadActivatesScrollBarAndRefreshKeepsScrollPosition()
@@ -14804,7 +15412,7 @@ void TestMainWindow::sessionToolGoalSectionRendersInCreateAndResumeWithoutWarnin
 	QVERIFY2(warningSpy.isEmpty(), "SessionBody goal section emitted QML warnings");
 }
 
-void TestMainWindow::configJsonPreviewPreservesTokens()
+void TestMainWindow::configJsonFormattingPreservesTokens()
 {
 	TextEditSupport support;
 	const auto raw = uR"({"a":[-0,1.00e+03,9007199254740993,18446744073709551616,{},[]],"a":"//,\"\\\u4e2d",})"_s;
@@ -14819,25 +15427,40 @@ void TestMainWindow::configJsonPreviewPreservesTokens()
   ],
   "a": "//,\"\\\u4e2d",
 })"_s;
-	QCOMPARE(support.indentedConfigPreview(raw + u"\r\n"_s), expected);
-	for(const auto& sample : {u"{}"_s, u"{\n\"a\":1}"_s, u"{/*x*/\"a\":1}"_s, u"{\"a\":true}//x"_s,
+	QCOMPARE(support.formatConfigForEditing(raw), expected);
+	QString expectedCrlf = expected;
+	expectedCrlf.replace(u"\n"_s, u"\r\n"_s);
+	expectedCrlf.append(u"\r\n"_s);
+	QCOMPARE(support.formatConfigForEditing(raw + u"\r\n"_s), expectedCrlf);
+	QCOMPARE(support.formatConfigForEditing(u"\uFEFF"_s + raw), u"\uFEFF"_s + expected);
+	QCOMPARE(support.formatConfigForEditing(u"{\n\"a\":1}"_s), u"{\n  \"a\": 1\n}"_s);
+	for(const auto& sample : {u"{}"_s, u"{/*x*/\"a\":1}"_s, u"{\"a\":true}//x"_s,
 	                          u"{\"a\":}"_s, u"[]"_s, u"{\"a\":1,,}"_s})
 	{
-		QVERIFY(support.indentedConfigPreview(sample).isEmpty());
+		QCOMPARE(support.formatConfigForEditing(sample), sample);
 	}
 	const auto limit = support.maxHighlightChars();
 	QCOMPARE(limit, 200000);
 	const auto padded = u"{\"x\":\""_s + QString(limit - 13, u'x') + u"\"}"_s;
-	QCOMPARE(support.indentedConfigPreview(padded).size(), limit);
-	QVERIFY(support.indentedConfigPreview(padded.left(padded.size() - 2) + u"x\"}"_s).isEmpty());
-	QVERIFY(support.indentedConfigPreview(u"{\"x\":["_s + u"0,"_s.repeated(40000) + u"0]}"_s).isEmpty());
-	QVERIFY(support.indentedConfigPreview(u"{\"x\":\""_s + QString(2 * 1024 * 1024, u'x') + u"\"}"_s).isEmpty());
+	QCOMPARE(support.formatConfigForEditing(padded).size(), limit);
+	const auto overLimit = padded.left(padded.size() - 2) + u"x\"}"_s;
+	QCOMPARE(support.formatConfigForEditing(overLimit), overLimit);
+	const auto manyItems = u"{\"x\":["_s + u"0,"_s.repeated(40000) + u"0]}"_s;
+	QCOMPARE(support.formatConfigForEditing(manyItems), manyItems);
+	const auto huge = u"{\"x\":\""_s + QString(2 * 1024 * 1024, u'x') + u"\"}"_s;
+	QCOMPARE(support.formatConfigForEditing(huge), huge);
+
+	const QString prevCrlf = u"\uFEFF{\r\n  \"a\": 1\r\n}\r\n"_s;
+	QCOMPARE(support.mergeConfigEdit(prevCrlf, u"{\n  \"a\": 1\n}\n"_s), prevCrlf);
+	QCOMPARE(support.mergeConfigEdit(prevCrlf, u"{\n  \"a\": 2,\n  \"b\": 3\n}\n"_s),
+	         u"\uFEFF{\r\n  \"a\": 2,\r\n  \"b\": 3\r\n}\r\n"_s);
 }
 
-void TestMainWindow::configJsonHighlightsVisibleDocumentOnly()
+void TestMainWindow::configJsonHighlightsEditableDocument()
 {
 	MainFixture f;
-	f.stub.setConfigRawText(u"{\"n\":42,\"x\":\"sample\"}\r\n"_s);
+	const QString initialRaw = u"{\"n\":42,\"x\":\"sample\"}\r\n"_s;
+	f.stub.setConfigRawText(initialRaw);
 	QQmlEngine engine;
 	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
 	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
@@ -14852,6 +15475,8 @@ void TestMainWindow::configJsonHighlightsVisibleDocumentOnly()
 	auto* window = qobject_cast<QQuickWindow*>(created.get());
 	QVERIFY(window);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
 
 	const auto findByName = [](QQuickItem* root, const QString& name) {
 		return findItem(root, [&name](QQuickItem* item) { return item->objectName() == name; });
@@ -14866,9 +15491,15 @@ void TestMainWindow::configJsonHighlightsVisibleDocumentOnly()
 
 	auto* editor = f.workspace->configEditor();
 	QVERIFY(editor->setMode(u"json"_s));
-	auto* preview = findByName(configDialog, u"configJsonPreview"_s);
-	auto* original = findByName(configDialog, u"configRawJsonEditor"_s);
-	QVERIFY(preview && original);
+	QVERIFY(!findByName(configDialog, u"configJsonPreview"_s));
+	QVERIFY(!findByName(configDialog, u"configEditOriginalButton"_s));
+	auto* rawEditor = findByName(configDialog, u"configRawJsonEditor"_s);
+	QVERIFY(rawEditor);
+	QVERIFY(rawEditor->isVisible());
+	QVERIFY(!rawEditor->property("readOnly").toBool());
+	QCOMPARE(rawEditor->property("text").toString(), u"{\n  \"n\": 42,\n  \"x\": \"sample\"\n}\n"_s);
+	QVERIFY(!editor->isDirty());
+	QCOMPARE(editor->rawText(), initialRaw);
 	const auto colored = [](QQuickItem* item) {
 		auto* wrapper = item->property("textDocument").value<QQuickTextDocument*>();
 		if(!wrapper || !wrapper->textDocument())
@@ -14887,31 +15518,33 @@ void TestMainWindow::configJsonHighlightsVisibleDocumentOnly()
 		}
 		return false;
 	};
-	QTRY_VERIFY(colored(preview));
-	QVERIFY(!colored(original));
-	QVERIFY(QMetaObject::invokeMethod(configDialog, "editOriginal"));
-	QTRY_VERIFY(colored(original));
-	QTRY_VERIFY(!colored(preview));
-	QVERIFY(original->setProperty("cursorPosition", 2));
+	QTRY_VERIFY(colored(rawEditor));
+	rawEditor->forceActiveFocus();
+	QTRY_VERIFY(rawEditor->hasActiveFocus());
+	QVERIFY(rawEditor->setProperty("cursorPosition", 2));
 	f.workspace->settings()->setTheme(refgui::workspace::Settings::Dark);
-	QTRY_VERIFY(colored(original));
-	QCOMPARE(original->property("cursorPosition").toInt(), 2);
+	QTRY_VERIFY(colored(rawEditor));
+	QCOMPARE(rawEditor->property("cursorPosition").toInt(), 2);
 	QVERIFY(!editor->isDirty());
-	QVERIFY(editor->rawText().endsWith(u"\r\n"_s));
+	QCOMPARE(editor->rawText(), initialRaw);
 	QTest::keyClick(window, Qt::Key_A);
 	QTRY_VERIFY(editor->isDirty());
+	QVERIFY(editor->rawText().endsWith(u"\r\n"_s));
 	f.workspace->settings()->setTheme(refgui::workspace::Settings::Light);
-	QTRY_VERIFY(original->property("canUndo").toBool());
-	QVERIFY(QMetaObject::invokeMethod(original, "undo"));
+	QTRY_VERIFY(rawEditor->property("canUndo").toBool());
+	QVERIFY(QMetaObject::invokeMethod(rawEditor, "undo"));
 	QTRY_VERIFY(!editor->isDirty());
+	QCOMPARE(editor->rawText(), initialRaw);
 	editor->setRawText(u"{\"a\":\""_s + QString(200001, u'a') + u"\"}"_s);
-	QTRY_VERIFY(!colored(original));
+	QTRY_VERIFY(!colored(rawEditor));
 	editor->discard();
-	QTRY_VERIFY(colored(original));
+	QTRY_VERIFY(colored(rawEditor));
+	QVERIFY(!editor->isDirty());
+	QCOMPARE(editor->rawText(), initialRaw);
 	QVERIFY(warningSpy.isEmpty());
 }
 
-void TestMainWindow::configJsonPreviewKeepsOriginalAndSubscription()
+void TestMainWindow::configJsonEditingKeepsOriginalAndSubscription()
 {
 	MainFixture f;
 	QQmlEngine engine;
@@ -14954,29 +15587,52 @@ void TestMainWindow::configJsonPreviewKeepsOriginalAndSubscription()
 			editor->loadFile(u"ref.json"_s);
 			QTRY_VERIFY(!editor->isLoading());
 			QVERIFY(editor->setMode(u"json"_s));
-			auto* preview = findByName(configDialog, u"configJsonPreview"_s);
-			QVERIFY(preview && preview->property("readOnly").toBool());
-			QTRY_COMPARE(preview->isVisible(), compact);
+			QVERIFY(!findByName(configDialog, u"configJsonPreview"_s));
+			QVERIFY(!findByName(configDialog, u"configEditOriginalButton"_s));
+			auto* rawEditor = findByName(configDialog, u"configRawJsonEditor"_s);
+			QVERIFY(rawEditor && rawEditor->isVisible() && !rawEditor->property("readOnly").toBool());
+			QVERIFY(rawEditor->property("text").toString().contains(u"\n  \"a\": [\n    1,\n    true\n  ]\n"_s));
+			QVERIFY(!editor->isDirty());
+			QCOMPARE(editor->rawText(), raw);
 			QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier);
-			QVERIFY(QMetaObject::invokeMethod(configDialog, "editOriginal"));
-			QVERIFY(!preview->isVisible());
 			QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
 			QVERIFY(editor->setMode(u"visual"_s));
 			QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
 			QVERIFY(!editor->isBusy());
 			QVERIFY(!editor->isDirty());
-			QVERIFY(editor->rawText() == raw);
+			QCOMPARE(editor->rawText(), raw);
 			QCOMPARE(editor->isSelectedFileSubscribed(), subscribed);
 			QCOMPARE(f.stub.saveConfigCalls(), 0);
 		}
 	}
-	QVERIFY(editor->setMode(u"json"_s));
-	editor->setRawText(u"{\"a\":7}"_s);
+	// Duplicate keys on a subscribed profile stay visible and editable in JSON mode, blocking save until fixed.
+	const QString duplicateRaw = uR"({"a":1,"\u0061":2})"_s;
+	f.stub.setConfigRawText(duplicateRaw);
+	editor->loadFile(u"ref.json"_s);
+	QTRY_VERIFY(!editor->isLoading());
+	QCOMPARE(editor->mode(), u"json"_s);
+	QVERIFY(!editor->parseError().isEmpty());
+	QVERIFY(!editor->isDirty());
+	auto* rawEditor = findByName(configDialog, u"configRawJsonEditor"_s);
+	auto* parseBanner = findByName(configDialog, u"configParseErrorBanner"_s);
+	QVERIFY(rawEditor && rawEditor->isVisible() && !rawEditor->property("readOnly").toBool());
+	QVERIFY(parseBanner && parseBanner->isVisible());
+	const QString dupShown = rawEditor->property("text").toString();
+	QVERIFY(dupShown.contains(u"\"a\": 1"_s) && dupShown.contains(u"\"\\u0061\": 2"_s));
+	QVERIFY(!configDialog->property("canSave").toBool());
+	QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+
+	const QString fixedDisplay = u"{\n  \"a\": 1,\n  \"b\": 2\n}"_s;
+	QVERIFY(rawEditor->setProperty("text", fixedDisplay));
+	QTRY_VERIFY(editor->parseError().isEmpty());
+	QTRY_VERIFY(editor->isDirty());
+	QTRY_VERIFY(configDialog->property("canSave").toBool());
 	QVERIFY(QMetaObject::invokeMethod(configDialog, "triggerSave"));
 	QTRY_COMPARE(f.stub.saveConfigCalls(), 1);
 	QTRY_VERIFY(!editor->isDirty());
 	QVERIFY(editor->isSelectedFileSubscribed());
-	QVERIFY(f.stub.savedConfigRawText() == u"{\"a\":7}"_s);
+	QCOMPARE(f.stub.savedConfigRawText(), fixedDisplay);
 	QVERIFY(warningSpy.isEmpty());
 }
 
@@ -16115,6 +16771,7 @@ void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()
 	QVERIFY2(created, qPrintable(component.errorString()));
 	auto* window = qobject_cast<QQuickWindow*>(created.get());
 	QVERIFY(window);
+	window->resize(960, 720);
 	QVERIFY(QTest::qWaitForWindowExposed(window));
 
 	const auto findByName = [](QQuickItem* root, const QString& name) {
@@ -16128,18 +16785,22 @@ void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()
 		return configDialog != nullptr && !f.workspace->configEditor()->isLoading();
 	}());
 
+	QQuickItem* panel = findByName(configDialog, u"configDialogPanel"_s);
 	QQuickItem* subBar = findByName(configDialog, u"configSubscriptionBar"_s);
 	QQuickItem* subErrorRow = findByName(configDialog, u"configSubscriptionErrorRow"_s);
 	QQuickItem* subscribeBtn = findByName(configDialog, u"configSubscribeButton"_s);
 	QQuickItem* draftBanner = findByName(configDialog, u"configSubscriptionDraftBanner"_s);
-	QVERIFY(subBar && subErrorRow && subscribeBtn && draftBanner);
+	QQuickItem* subHostLabel = findByName(subBar, u"configSubscriptionHostLabel"_s);
+	QQuickItem* subChangesBtn = findByName(subBar, u"configSubscriptionChangesButton"_s);
+	QQuickItem* subResetAllBtn = findByName(subBar, u"configResetAllButton"_s);
+	QQuickItem* subEditBtn = findByName(subBar, u"configSubscriptionEditButton"_s);
+	QQuickItem* subUnlinkBtn = findByName(subBar, u"configSubscriptionUnlinkButton"_s);
+	QVERIFY(panel && subBar && subErrorRow && subscribeBtn && draftBanner);
+	QVERIFY(subHostLabel && subChangesBtn && subResetAllBtn && subEditBtn && subUnlinkBtn);
 	QVERIFY(subBar->isVisible());
 	QVERIFY(subErrorRow->isVisible());
 	QVERIFY(!subscribeBtn->isVisible());
 	QVERIFY(!draftBanner->isVisible());
-
-	QQuickItem* subHostLabel = findByName(subBar, u"configSubscriptionHostLabel"_s);
-	QVERIFY(subHostLabel);
 	QVERIFY(subHostLabel->isVisible());
 	const QString displayedHost = subHostLabel->property("text").toString();
 	QCOMPARE(displayedHost, u"example.com"_s);
@@ -16147,6 +16808,65 @@ void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()
 	QVERIFY(!displayedHost.contains(u"secret"_s));
 	QVERIFY(!displayedHost.contains(u"secret-token"_s));
 	QVERIFY(!displayedHost.contains(u"topsecret"_s));
+
+	const QString expectedTimestamp = configDialog->property("subscriptionTimestampText").toString();
+	QVERIFY(!expectedTimestamp.isEmpty());
+	QQuickItem* subTimeLabel = findItem(subBar, [&expectedTimestamp](QQuickItem* item) {
+		return QByteArray(item->metaObject()->className()).startsWith("QQuickText")
+		       && item->property("text").toString() == expectedTimestamp;
+	});
+	QVERIFY(subTimeLabel && subTimeLabel->isVisible());
+
+	const auto rectInBar = [subBar](QQuickItem* item) {
+		const QPointF topLeft = item->mapToItem(subBar, QPointF(0.0, 0.0));
+		return QRectF(topLeft.x(), topLeft.y(), item->width(), item->height());
+	};
+	const auto assertInsideAndDisjoint = [&](const QList<QQuickItem*>& items) {
+		QList<QRectF> rects;
+		rects.reserve(items.size());
+		for(QQuickItem* item : items)
+		{
+			QVERIFY(item && item->isVisible());
+			const QRectF r = rectInBar(item);
+			QVERIFY(r.width() > 0.0 && r.height() > 0.0);
+			QVERIFY(r.left() >= -0.5 && r.top() >= -0.5);
+			QVERIFY(r.right() <= subBar->width() + 0.5 && r.bottom() <= subBar->height() + 0.5);
+			for(const QRectF& prior : std::as_const(rects))
+			{
+				const bool separated = r.right() <= prior.left() + 0.5 || prior.right() <= r.left() + 0.5
+				                       || r.bottom() <= prior.top() + 0.5 || prior.bottom() <= r.top() + 0.5;
+				QVERIFY2(separated, "Subscription bar items overlapped");
+			}
+			rects.append(r);
+		}
+	};
+
+	// Wide panel (860 px): metadata, reset group, and edit group share one row with reset left of edit and no second-row gap.
+	QTRY_VERIFY(std::abs(panel->width() - 860.0) < 1.5);
+	QTRY_VERIFY(rectInBar(subHostLabel).width() > 0.0 && rectInBar(subEditBtn).width() > 0.0);
+	const QRectF wideHost = rectInBar(subHostLabel);
+	const QRectF wideReset = rectInBar(subResetAllBtn);
+	const QRectF wideEdit = rectInBar(subEditBtn);
+	const QRectF wideError = rectInBar(subErrorRow);
+	QVERIFY(std::abs(wideHost.center().y() - wideReset.center().y()) <= 3.0);
+	QVERIFY(std::abs(wideReset.center().y() - wideEdit.center().y()) <= 3.0);
+	QVERIFY(wideReset.right() <= wideEdit.left() + 0.5);
+	QVERIFY(wideError.top() - std::max(wideHost.bottom(), wideEdit.bottom()) <= 12.0);
+	assertInsideAndDisjoint({subHostLabel, subTimeLabel, subChangesBtn, subResetAllBtn, subEditBtn, subUnlinkBtn, subErrorRow});
+
+	// Narrow panels (480 px and 360 px): metadata and actions stack by group without overlap or overflow; host & timestamp stay visible.
+	window->setMinimumWidth(360);
+	for(const auto& narrow : std::initializer_list<std::pair<int, qreal>>{{528, 480.0}, {384, 360.0}})
+	{
+		window->resize(narrow.first, 720);
+		QTRY_VERIFY(std::abs(panel->width() - narrow.second) < 1.5);
+		QTRY_VERIFY(rectInBar(subChangesBtn).top() >= rectInBar(subHostLabel).bottom() + 2.0);
+		QVERIFY(subHostLabel->isVisible() && subTimeLabel->isVisible());
+		QTRY_VERIFY(rectInBar(subUnlinkBtn).right() <= subBar->width() + 0.5 && rectInBar(subTimeLabel).right() <= subBar->width() + 0.5);
+		assertInsideAndDisjoint({subHostLabel, subTimeLabel, subChangesBtn, subResetAllBtn, subEditBtn, subUnlinkBtn, subErrorRow});
+	}
+	window->resize(960, 720);
+	QTRY_VERIFY(std::abs(panel->width() - 860.0) < 1.5);
 
 	// No tooltip under the subscription bar may expose the full URL or secret segments.
 	for(QObject* child : subBar->findChildren<QObject*>())
@@ -16173,10 +16893,29 @@ void TestMainWindow::configDialogSubscriptionBarDraftAndZeroWarnings()
 	QVERIFY(!editor->isDirty());
 	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configUndoResetButton"_s), "clicked"));
 	QVERIFY(editor->isDirty());
-	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configResetAllButton"_s), "clicked"));
+	QVERIFY(QMetaObject::invokeMethod(subResetAllBtn, "clicked"));
 	QVERIFY(!editor->isBusy());
 	QVERIFY(editor->isDirty());
-	QVERIFY(QMetaObject::invokeMethod(findByName(configDialog, u"configConfirmResetAllButton"_s), "clicked"));
+	QVERIFY(configDialog->property("confirmingReset").toBool());
+	QQuickItem* confirmResetBtn = findByName(subBar, u"configConfirmResetAllButton"_s);
+	QVERIFY(confirmResetBtn && confirmResetBtn->isVisible());
+	QQuickItem* confirmRow = confirmResetBtn->parentItem();
+	QVERIFY(confirmRow);
+	QQuickItem* cancelResetBtn = findItem(confirmRow, [confirmResetBtn](QQuickItem* item) {
+		return item != confirmResetBtn && item->isVisible() && item->property("text").toString() == u"Cancel"_s;
+	});
+	QVERIFY(cancelResetBtn && cancelResetBtn->isVisible());
+	QTRY_VERIFY(confirmResetBtn->width() > 0.0 && cancelResetBtn->width() > 0.0
+	            && rectInBar(confirmResetBtn).top() >= rectInBar(subEditBtn).bottom() + 2.0);
+	assertInsideAndDisjoint({subHostLabel, subChangesBtn, subEditBtn, subUnlinkBtn, confirmResetBtn, cancelResetBtn, subErrorRow});
+	QVERIFY(QMetaObject::invokeMethod(cancelResetBtn, "clicked"));
+	QVERIFY(!configDialog->property("confirmingReset").toBool());
+	QVERIFY(editor->isDirty());
+	QCOMPARE(f.stub.saveConfigCalls(), 0);
+
+	QVERIFY(QMetaObject::invokeMethod(subResetAllBtn, "clicked"));
+	QVERIFY(configDialog->property("confirmingReset").toBool());
+	QVERIFY(QMetaObject::invokeMethod(confirmResetBtn, "clicked"));
 	QTRY_VERIFY(!editor->isDirty());
 	QCOMPARE(f.stub.saveConfigCalls(), 0);
 
