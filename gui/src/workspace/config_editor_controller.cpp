@@ -462,6 +462,24 @@ QString agentShownDescription(const OrderedJsonObject& agent, const QString& fal
 	return agent.value(u"description"_s).toString(fallback);
 }
 
+client::Result<ConfigJsonPatcher> validateRawJson(QStringView raw, bool subscribed)
+{
+	auto checked = ConfigJsonPatcher::parseJsonc(raw);
+	if(!checked)
+	{
+		return checked;
+	}
+	if(subscribed)
+	{
+		const auto comparison = ConfigJsonPatcher::comparisonRoot(raw);
+		if(!comparison)
+		{
+			return std::unexpected(comparison.error());
+		}
+	}
+	return checked;
+}
+
 } // namespace
 
 ConfigEditorController::ConfigEditorController(Connection& connection, BackendConfig& backendConfig, QObject* parent)
@@ -644,14 +662,14 @@ void ConfigEditorController::discard()
 		else
 		{
 			m_patcher.setOrderedRoot({});
-			const auto reparsed = ConfigJsonPatcher::parseJsonc(m_baselineRawText);
+			const auto reparsed = validateRawJson(m_baselineRawText, m_selectedFileSubscribed);
 			setParseError(reparsed ? QString() : reparsed.error().message);
 		}
 		++m_revision;
 		setErrorText({});
 		revoked = restoreSavedEdits();
 		updateDirty(false);
-		if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
+		if(!visualRoundTripSafe(m_rawText))
 		{
 			m_mode = u"json"_s;
 		}
@@ -817,13 +835,13 @@ bool ConfigEditorController::setMode(const QString& targetMode)
 	clearReview();
 	if(targetMode == "visual"_L1)
 	{
-		const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
+		const auto checked = validateRawJson(m_rawText, m_selectedFileSubscribed);
 		if(!checked)
 		{
 			setParseError(checked.error().message);
 			return false;
 		}
-		if(m_selectedFileSubscribed && !visualRoundTripSafe(m_rawText))
+		if(!visualRoundTripSafe(m_rawText))
 		{
 			setErrorText(tr("Use JSON to preserve numeric precision and key order."));
 			return false;
@@ -837,12 +855,6 @@ bool ConfigEditorController::setMode(const QString& targetMode)
 		return true;
 	}
 
-	// visual -> json: keep original text untouched unless Visual mode changed the JSON tree.
-	if(!m_selectedFileSubscribed && m_hasValidBaseline && m_patcher.orderedRoot() != m_baselineRoot)
-	{
-		m_rawText = m_patcher.toJson();
-		emit rawTextChanged();
-	}
 	m_mode = u"json"_s;
 	emit modeChanged();
 	return true;
@@ -857,7 +869,7 @@ void ConfigEditorController::setRawText(const QString& newText)
 	m_rawText = newText;
 	setErrorText({});
 
-	const auto checked = ConfigJsonPatcher::parseJsonc(m_rawText);
+	const auto checked = validateRawJson(m_rawText, m_selectedFileSubscribed);
 	if(checked)
 	{
 		setParseError({});
@@ -1452,7 +1464,7 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 	m_baselineRawText = info.rawText;
 	m_rawText = info.rawText;
 
-	const auto parsed = ConfigJsonPatcher::parseJsonc(info.rawText);
+	const auto parsed = validateRawJson(info.rawText, m_selectedFileSubscribed);
 	const bool validObject = !info.parseError && info.parsed.isObject() && (parsed || !m_selectedFileSubscribed);
 	m_hasValidBaseline = validObject;
 	if(validObject)
@@ -1460,7 +1472,7 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 		m_baselineRoot = parsed ? parsed->orderedRoot() : OrderedJsonObject::fromJsonObject(info.parsed.toObject());
 		m_patcher.setOrderedRoot(m_baselineRoot);
 		m_parseError.clear();
-		if(m_selectedFileSubscribed && !visualRoundTripSafe(info.rawText))
+		if(!visualRoundTripSafe(info.rawText))
 		{
 			m_mode = u"json"_s;
 		}
@@ -1473,7 +1485,7 @@ void ConfigEditorController::applyServerInfo(const proto::ConfigFilesInfo& info,
 	{
 		m_baselineRoot = {};
 		m_patcher.setOrderedRoot({});
-		m_parseError = info.parseError.value_or(tr("Configuration root must be a JSON object."));
+		m_parseError = info.parseError.value_or(!parsed ? parsed.error().message : tr("Configuration root must be a JSON object."));
 		m_mode = u"json"_s;
 	}
 
@@ -1614,7 +1626,7 @@ QCoro::Task<> ConfigEditorController::saveTask()
 	QString content;
 	if(mode == "json"_L1 || wasSubscribed)
 	{
-		const auto checked = ConfigJsonPatcher::parseJsonc(raw);
+		const auto checked = validateRawJson(raw, wasSubscribed);
 		if(!checked)
 		{
 			const auto before = beforeInstall();

@@ -15,7 +15,8 @@ class TextEditSupport : public QObject
 
 public:
 	int maxHighlightChars() const;
-	Q_INVOKABLE QString indentedConfigPreview(const QString& rawText) const;
+	Q_INVOKABLE QString formatConfigForEditing(const QString& rawText) const;
+	Q_INVOKABLE QString mergeConfigEdit(const QString& previousRaw, const QString& nextDisplay) const;
 	Q_INVOKABLE void clearUndoHistory(QQuickTextDocument* document) const
 	{
 		if(document && document->textDocument())

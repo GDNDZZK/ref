@@ -1811,6 +1811,189 @@ private slots:
 		QCOMPARE(f.editor.valueAt({u"model"_s}).toString(), u"openai/gpt-5"_s);
 	}
 
+	void subscribedJsonRejectsDuplicateKeysWithoutRounding()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.stub.m_activeSubscription = QJsonObject{{u"url"_s, u"https://example.org"_s}};
+		f.stub.m_activeRaw = uR"({"a":1,"\u0061":2,"big":9007199254740993})"_s;
+
+		f.editor.open();
+		QTRY_VERIFY(!f.editor.isLoading());
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		QCOMPARE(f.editor.rawText(), f.stub.m_activeRaw);
+		QVERIFY(!f.editor.parseError().isEmpty());
+		QVERIFY(!f.editor.isDirty());
+		QVERIFY(f.editor.canEdit());
+		QVERIFY(!f.editor.setMode(u"visual"_s));
+
+		QSignalSpy saved(&f.editor, &Editor::saved);
+		QSignalSpy failed(&f.editor, &Editor::saveFailed);
+		const auto beforeBlocked = f.stub.m_requests.size();
+		// Clean baseline does not dispatch a save; reset is blocked by duplicate-key parseError.
+		f.editor.save();
+		QCOMPARE(failed.size(), 0);
+		QCOMPARE(f.stub.m_requests.size(), beforeBlocked);
+		f.editor.resetOverrides({}, true);
+		QCOMPARE(f.stub.m_requests.size(), beforeBlocked);
+
+		// Dirty draft with duplicate keys fails save locally without sending an RPC.
+		f.editor.setRawText(uR"({"a":1,"\u0061":3,"big":9007199254740993})"_s);
+		QVERIFY(f.editor.isDirty());
+		QVERIFY(!f.editor.parseError().isEmpty());
+		f.editor.save();
+		QCOMPARE(failed.size(), 1);
+		QCOMPARE(f.stub.m_requests.size(), beforeBlocked);
+		f.editor.resetOverrides({}, true);
+		QCOMPARE(f.stub.m_requests.size(), beforeBlocked);
+
+		// Fixing the duplicate key clears parseError without rejecting > MAX_SAFE_INTEGER or exact decimals.
+		const QString fixed = uR"({"a":1,"b":2,"big":9007199254740993,"dec":0.10000000000000001})"_s;
+		f.editor.setRawText(fixed);
+		QVERIFY(f.editor.parseError().isEmpty());
+		QVERIFY(f.editor.isDirty());
+		QVERIFY(!f.editor.setMode(u"visual"_s));
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		QVERIFY(!f.editor.errorText().isEmpty());
+
+		// Re-introducing a duplicate key via setRawText blocks save again.
+		f.editor.setRawText(uR"({"a":1,"a":2,"big":9007199254740993})"_s);
+		QVERIFY(!f.editor.parseError().isEmpty());
+		const auto beforeDupSave = f.stub.m_requests.size();
+		f.editor.save();
+		QCOMPARE(failed.size(), 2);
+		QCOMPARE(f.stub.m_requests.size(), beforeDupSave);
+
+		// Restoring unique keys allows saving the exact unrounded representation.
+		f.editor.setRawText(fixed);
+		QVERIFY(f.editor.parseError().isEmpty());
+		f.editor.save();
+		QTRY_COMPARE(saved.size(), 1);
+		QVERIFY(!f.editor.isDirty());
+		QCOMPARE(f.stub.m_activeRaw, fixed);
+	}
+
+	void modeSwitchPreservesUserJsonAndBlocksUnsafeLocalVisual()
+	{
+		EditorFixture f;
+		QTRY_VERIFY(f.connection.isConnected());
+		f.editor.open();
+		QTRY_VERIFY(!f.editor.isLoading());
+
+		// json -> visual -> json without Visual mutations must not overwrite user JSON via toJson().
+		QVERIFY(f.editor.setMode(u"json"_s));
+		const QString custom = u"{\n  // custom kept comment\n  \"model\":   \"openai/gpt-5\",\n}\n"_s;
+		f.editor.setRawText(custom);
+		QVERIFY(f.editor.parseError().isEmpty());
+		QVERIFY(f.editor.setMode(u"visual"_s));
+		QCOMPARE(f.editor.mode(), u"visual"_s);
+		QSignalSpy rawChanged(&f.editor, &Editor::rawTextChanged);
+		QVERIFY(f.editor.setMode(u"json"_s));
+		QCOMPARE(rawChanged.size(), 0);
+		QCOMPARE(f.editor.rawText(), custom);
+
+		// Local drafts with unsafe integers or duplicate keys stay in JSON mode instead of rounding/dropping keys.
+		const QString bigIntRaw = uR"({"n":9007199254740993})"_s;
+		f.editor.setRawText(bigIntRaw);
+		QVERIFY(f.editor.parseError().isEmpty());
+		QVERIFY(!f.editor.setMode(u"visual"_s));
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		QVERIFY(!f.editor.errorText().isEmpty());
+		QCOMPARE(f.editor.rawText(), bigIntRaw);
+
+		const QString dupLocal = uR"({"k":1,"k":2})"_s;
+		f.editor.setRawText(dupLocal);
+		QVERIFY(f.editor.parseError().isEmpty());
+		QVERIFY(!f.editor.setMode(u"visual"_s));
+		QCOMPARE(f.editor.mode(), u"json"_s);
+		QVERIFY(!f.editor.errorText().isEmpty());
+
+		QSignalSpy saved(&f.editor, &Editor::saved);
+		f.editor.save();
+		QTRY_COMPARE(saved.size(), 1);
+		QVERIFY(!f.editor.isDirty());
+		QCOMPARE(f.stub.m_activeRaw, dupLocal + u'\n');
+		QCOMPARE(f.editor.mode(), u"json"_s);
+	}
+
+	void resetUndoRedoAndDiscardTrackDraftFormattedDisplay()
+	{
+		ResetFixture f;
+		const QString base = uR"({"n":2,"x":1})"_s;
+		f.load(base, {change(u"n"_s, u"N"_s)});
+		QVERIFY(f.editor.draftFormattedDisplay());
+
+		struct ReplacedEvent
+		{
+			int start = 0;
+			int end = 0;
+			bool formatted = false;
+		};
+		QList<ReplacedEvent> events;
+		connect(&f.editor, &Editor::draftReplaced, &f.editor, [&](int start, int end) {
+			events.append({start, end, f.editor.draftFormattedDisplay()});
+		});
+
+		// User edits raw text directly (unformatted display) before resetting.
+		const QString custom = uR"({"n":2,   "x":9})"_s;
+		f.editor.setRawText(custom);
+		f.editor.setDraftSelection(4, 11, false);
+		QVERIFY(!f.editor.draftFormattedDisplay());
+
+		f.script.preview = uR"({"n":1,"x":9})"_s;
+		f.script.previewChanges = {change(u"x"_s)};
+		f.adopt(f.pick(u"N"_s), {u"N"_s});
+		QCOMPARE(events.size(), 1);
+		QCOMPARE(events.last().start, 0);
+		QCOMPARE(events.last().end, 0);
+		QVERIFY(events.last().formatted);
+		QVERIFY(f.editor.draftFormattedDisplay());
+
+		// Ordinary edit after reset (unformatted display) coalesces into undo/redo with its own selection and flag.
+		const QString afterEdit = uR"({"n":1,  "x":42})"_s;
+		f.editor.setRawText(afterEdit);
+		f.editor.setDraftSelection(2, 6, false);
+
+		f.editor.undoReset(false);
+		QCOMPARE(events.size(), 2);
+		QCOMPARE(events.last().start, 0);
+		QCOMPARE(events.last().end, 0);
+		QVERIFY(events.last().formatted);
+		QCOMPARE(f.editor.rawText(), f.script.preview);
+
+		f.editor.setDraftSelection(0, 0, true);
+		f.editor.undoReset(false);
+		QCOMPARE(events.size(), 3);
+		QCOMPARE(events.last().start, 4);
+		QCOMPARE(events.last().end, 11);
+		QVERIFY(!events.last().formatted);
+		QCOMPARE(f.editor.rawText(), custom);
+
+		f.editor.undoReset(true);
+		QCOMPARE(events.size(), 4);
+		QCOMPARE(events.last().start, 0);
+		QCOMPARE(events.last().end, 0);
+		QVERIFY(events.last().formatted);
+		QCOMPARE(f.editor.rawText(), f.script.preview);
+
+		f.editor.undoReset(true);
+		QCOMPARE(events.size(), 5);
+		QCOMPARE(events.last().start, 2);
+		QCOMPARE(events.last().end, 6);
+		QVERIFY(!events.last().formatted);
+		QCOMPARE(f.editor.rawText(), afterEdit);
+
+		// Discard restores formatted baseline display and emits draftReplaced(0, 0).
+		f.editor.discard();
+		QCOMPARE(events.size(), 6);
+		QCOMPARE(events.last().start, 0);
+		QCOMPARE(events.last().end, 0);
+		QVERIFY(events.last().formatted);
+		QVERIFY(f.editor.draftFormattedDisplay());
+		QCOMPARE(f.editor.rawText(), base);
+		QVERIFY(!f.editor.isDirty());
+	}
+
 	void saveCreateSelectAndDeleteProfiles()
 	{
 		EditorFixture f;
