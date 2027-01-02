@@ -11,7 +11,7 @@ import { clamp } from '../clamp.ts'
 import { emitDraftRestored } from '../composer/draftBus.ts'
 import { translate } from '../i18n/index.ts'
 import { ChatSession } from '../model/chatSession.ts'
-import type { SessionJumpTarget } from '../model/chatSession.ts'
+import type { Attachment, SessionJumpTarget } from '../model/chatSession.ts'
 import { collapseWhitespace } from '../model/oneLine.ts'
 import { RefError } from '../net/connection.ts'
 import type { EventFrame } from '../net/connection.ts'
@@ -150,6 +150,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let latestOpenTarget: string | undefined
   let connectionEpoch = 0
   let pendingEnterSplit = 0
+  let enterSplitMine = -1
   let opening: { id: string; mine: number; epoch: number; session: ChatSession } | undefined
   const watchedTiles = new Set<ChatSession>()
   const tileJobs = new Map<ChatSession, Promise<void>>()
@@ -302,6 +303,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       connectionEpoch++
       opening = undefined
       pendingEnterSplit = 0
+      latestOpenTarget = undefined
+      enterSplitMine = -1
       tileJobs.clear()
       invalidateResolvedSessions()
       for (const session of chats.values()) suspendImages(session)
@@ -527,6 +530,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (result.status === 'rejected') throw result.reason
     }
   }
+
+  function attachmentOf(session: ChatSession): Attachment {
+    return session.attachment
+  }
+
+  function isSplitMode(): boolean {
+    return mode.value === 'split'
   }
 
   function isCurrentConnection(epoch: number): boolean {
@@ -624,8 +634,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (previous && previous !== kept && chats.get(previous.id) === previous) {
       toDetach.add(previous)
     }
+    const stopWatchAll = connection.getApi().watchAll(false)
     const tasks: Promise<void>[] = [
-      connection.getApi().watchAll(false).then(() => undefined),
+      stopWatchAll.then(() => undefined),
       ...[...toDetach].map((candidate) => detachTracked(candidate, epoch)),
     ]
     const results = await Promise.allSettled(tasks)
@@ -651,7 +662,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         isCurrentConnection(epoch) &&
         chats.get(session.id) === session &&
         !isCurrentSession(session) &&
-        session.attachment === 'foreground'
+        attachmentOf(session) === 'foreground'
       ) {
         await session.detach()
         if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
@@ -661,7 +672,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } finally {
       if (isMine && opening === active) opening = undefined
     }
-    if (!committed && isMine && isCurrentConnection(epoch) && mode.value === 'split') {
+    if (!committed && isMine && isCurrentConnection(epoch) && isSplitMode()) {
       if (chats.get(session.id) === session && isSplitWanted(session)) {
         await ensureTile(session)
       }
@@ -693,12 +704,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     latestOpenTarget = id
     const queuedEpoch = connectionEpoch
     return enqueueOpen(async () => {
-      if (mine !== latestOpen) return
-      if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
-        throw new RefError('not connected')
+      try {
+        if (mine !== latestOpen) return
+        if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
+          throw new RefError('not connected')
+        }
+        if (connection.readonly) return await openReadonly(id, mine, target)
+        return await (isSplitMode() ? openFromSplit(id, mine, target) : openOne(id, mine, target))
+      } finally {
+        if (mine === latestOpen && latestOpenTarget === id) latestOpenTarget = undefined
       }
-      if (connection.readonly) return openReadonly(id, mine, target)
-      return mode.value === 'split' ? openFromSplit(id, mine, target) : openOne(id, mine, target)
     })
   }
 
@@ -742,8 +757,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const session = chat(id)
     const alreadyCurrent =
       currentId.value === id &&
-      mode.value === 'single' &&
-      session.attachment === 'foreground' &&
+      !isSplitMode() &&
+      syncedEpoch.get(session) === epoch &&
+      attachmentOf(session) === 'foreground' &&
       session.loaded &&
       !deferred.has(id)
     opening = { id, mine, epoch, session }
@@ -757,7 +773,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         await attachUndeferred(id, () => session.attach(true))
         acquired = true
         if (!isCurrentOpen(session, mine, epoch)) return
-        if (session.attachment !== 'foreground') {
+        if (attachmentOf(session) !== 'foreground') {
           throw new RefError('Session is not attached in the foreground')
         }
         watchedTiles.delete(session)
@@ -766,7 +782,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (session.info?.live) showInfo(session.info)
       if (target && !(await applyJumpTarget(session, target, mine, epoch))) return
       if (!isCurrentOpen(session, mine, epoch)) return
-      if (session.attachment !== 'foreground') {
+      if (attachmentOf(session) !== 'foreground') {
         throw new RefError('Session is not attached in the foreground')
       }
       if (alreadyCurrent) {
@@ -777,7 +793,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       const previous = previousId !== undefined && previousId !== id ? chats.get(previousId) : undefined
       currentId.value = id
       committed = true
-      if (previous && previous !== session && previous.attachment !== 'detached') {
+      if (previous && previous !== session && attachmentOf(previous) !== 'detached') {
         try {
           await detachTracked(previous, epoch)
         } catch (error) {
@@ -809,15 +825,16 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       await waitTileJob(session)
       if (!isCurrentOpen(session, mine, epoch)) return
       // A view that waited for the offer loads again as it attaches: its state is from before the stop.
-      if (deferred.has(id)) {
+      const synced = syncedEpoch.get(session) === epoch
+      if (deferred.has(id) || !synced) {
         await attachUndeferred(id, () => session.attach(true))
         acquired = true
-      } else if (session.attachment !== 'foreground') {
+      } else if (attachmentOf(session) !== 'foreground') {
         await session.setForeground(true)
         acquired = true
       }
       if (!isCurrentOpen(session, mine, epoch)) return
-      if (session.attachment !== 'foreground') {
+      if (attachmentOf(session) !== 'foreground') {
         throw new RefError('Session is not attached in the foreground')
       }
       watchedTiles.delete(session)
@@ -825,7 +842,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (session.info?.live) showInfo(session.info)
       if (target && !(await applyJumpTarget(session, target, mine, epoch))) return
       if (!isCurrentOpen(session, mine, epoch)) return
-      if (session.attachment !== 'foreground') {
+      if (attachmentOf(session) !== 'foreground') {
         throw new RefError('Session is not attached in the foreground')
       }
       const previousId = currentId.value
@@ -869,25 +886,32 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       return
     }
     const epoch = connectionEpoch
-    if (mode.value === 'split') {
-      if (zoomedId.value) unzoom()
-      const previousId = currentId.value
-      if (!previousId) return
-      const previous = chats.get(previousId)
-      currentId.value = undefined
-      if (previous && previous.attachment !== 'detached' && isCurrentConnection(epoch)) {
-        await detachTracked(previous, epoch)
-      }
-      if (isCurrentConnection(epoch) && mode.value === 'split') await syncTiles()
-      return
-    }
+    const wasSplit = isSplitMode()
+    if (wasSplit && zoomedId.value) unzoom()
     const previousId = currentId.value
     if (!previousId) return
     const previous = chats.get(previousId)
     currentId.value = undefined
-    if (previous && previous.attachment !== 'detached' && isCurrentConnection(epoch)) {
-      await detachTracked(previous, epoch)
+    if (previous && attachmentOf(previous) !== 'detached' && isCurrentConnection(epoch)) {
+      if (!isProtectedOpening(previous)) {
+        await detachTracked(previous, epoch)
+      }
+      if (
+        isCurrentConnection(epoch) &&
+        chats.get(previous.id) === previous &&
+        !isCurrentSession(previous) &&
+        attachmentOf(previous) !== 'detached'
+      ) {
+        await enqueueOpen(async () => {
+          if (!isCurrentConnection(epoch)) return
+          if (chats.get(previous.id) !== previous || isCurrentSession(previous)) return
+          if (attachmentOf(previous) !== 'detached') {
+            await detachTracked(previous, epoch)
+          }
+        })
+      }
     }
+    if (wasSplit && isCurrentConnection(epoch) && isSplitMode()) await syncTiles()
   }
 
   // A session is gone (closed here, by another client, or by the backend). When it was the open one in
@@ -901,7 +925,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const session = chats.get(id)
     const known = session !== undefined || live.value.some((entry) => entry.id === id)
     if (!known) return // already handled: the closed event and the response of Close both end here
-    if (latestOpenTarget === id || opening?.id === id) {
+    if (latestOpenTarget === id) {
       latestOpen++
       latestOpenTarget = undefined
     }
@@ -928,7 +952,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     if (tileFocusId.value === id) tileFocusId.value = undefined
     if (currentId.value !== id) return
     currentId.value = undefined
-    if (mode.value === 'split') return
+    if (isSplitMode()) return
+    const hasPendingSplit = pendingEnterSplit > 0 && enterSplitMine === latestOpen
+    if (hasPendingSplit || latestOpenTarget !== undefined) return
     const next = live.value[0]
     if (next) await openSession(next.id)
   }
@@ -1545,7 +1571,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         }
         await session.attach(false)
         if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
-        if (session.attachment !== 'watching') return
+        if (attachmentOf(session) !== 'watching') return
         watchedTiles.add(session)
         syncedEpoch.set(session, epoch)
         if (isProtectedOpening(session) || isCurrentSession(session)) return
@@ -1611,10 +1637,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
         watchedTiles.delete(session)
         syncedEpoch.delete(session)
-        if (!isSplitWanted(session) || session.attachment !== 'detached') return
+        if (!isSplitWanted(session) || attachmentOf(session) !== 'detached') return
         await session.attach(false)
         if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
-        if (session.attachment !== 'watching') return
+        if (attachmentOf(session) !== 'watching') return
         watchedTiles.add(session)
         syncedEpoch.set(session, epoch)
         if (!isProtectedOpening(session) && !isCurrentSession(session) && !isSplitRetained(session)) {
@@ -1675,9 +1701,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function enterSplit(): Promise<void> {
-    if (mode.value === 'split') return
+    if (isSplitMode()) return
     const mine = ++latestOpen
     latestOpenTarget = undefined
+    enterSplitMine = mine
     const queuedEpoch = connectionEpoch
     pendingEnterSplit++
     let entered = false
@@ -1688,13 +1715,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
           throw new RefError('not connected')
         }
-        if (mode.value === 'split') return
+        if (isSplitMode()) return
         epoch = connectionEpoch
         // Subscribing first, so that entering split view loses none of the background events.
         const sessions = await connection.getApi().watchAll(true)
         if (!isCurrentConnection(epoch)) return
         if (mine !== latestOpen) {
-          if (mode.value !== 'split' && !connection.readonly) {
+          if (!isSplitMode() && !connection.readonly) {
             try {
               await connection.getApi().watchAll(false)
             } catch (error) {
@@ -1713,7 +1740,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     } finally {
       pendingEnterSplit = Math.max(0, pendingEnterSplit - 1)
     }
-    if (entered && isCurrentConnection(epoch) && mode.value === 'split') {
+    if (entered && isCurrentConnection(epoch) && isSplitMode()) {
       await syncTiles()
     }
   }
@@ -1733,58 +1760,63 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     latestOpenTarget = targetId
     const queuedEpoch = connectionEpoch
     return enqueueOpen(async () => {
-      if (mine !== latestOpen) return
-      if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
-        throw new RefError('not connected')
-      }
-      if (connection.readonly || mode.value === 'single') return
-      const epoch = connectionEpoch
-      const previous = previousId !== undefined ? chats.get(previousId) : undefined
-      if (!targetId) {
-        currentId.value = undefined
-        mode.value = 'single'
-        zoomedId.value = undefined
-        tileFocusId.value = undefined
-        await cleanupAfterLeavingSplit(undefined, previous, epoch)
-        return
-      }
-      const session = chat(targetId)
-      opening = { id: targetId, mine, epoch, session }
-      let acquired = false
-      let committed = false
-      let hasPrimaryError = false
       try {
-        await waitTileJob(session)
-        if (!isCurrentOpen(session, mine, epoch)) return
-        if (deferred.has(targetId)) {
-          await attachUndeferred(targetId, () => session.attach(true))
-          acquired = true
-        } else if (session.attachment !== 'foreground') {
-          await session.setForeground(true)
-          acquired = true
+        if (mine !== latestOpen) return
+        if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
+          throw new RefError('not connected')
         }
-        if (!isCurrentOpen(session, mine, epoch)) return
-        if (session.attachment !== 'foreground') {
-          throw new RefError('Session is not attached in the foreground')
+        if (connection.readonly || !isSplitMode()) return
+        const epoch = connectionEpoch
+        const previous = previousId !== undefined ? chats.get(previousId) : undefined
+        if (!targetId) {
+          currentId.value = undefined
+          mode.value = 'single'
+          zoomedId.value = undefined
+          tileFocusId.value = undefined
+          await cleanupAfterLeavingSplit(undefined, previous, epoch)
+          return
         }
-        watchedTiles.delete(session)
-        syncedEpoch.set(session, epoch)
-        currentId.value = targetId
-        mode.value = 'single'
-        zoomedId.value = undefined
-        tileFocusId.value = undefined
-        committed = true
-        await cleanupAfterLeavingSplit(session, previous, epoch)
-      } catch (error) {
-        hasPrimaryError = true
-        throw error
-      } finally {
+        const session = chat(targetId)
+        opening = { id: targetId, mine, epoch, session }
+        let acquired = false
+        let committed = false
+        let hasPrimaryError = false
         try {
-          await finishOpen(session, mine, acquired, committed)
-        } catch (cleanupError) {
-          if (hasPrimaryError) notices.pushError(cleanupError)
-          else throw cleanupError
+          await waitTileJob(session)
+          if (!isCurrentOpen(session, mine, epoch)) return
+          const synced = syncedEpoch.get(session) === epoch
+          if (deferred.has(targetId) || !synced) {
+            await attachUndeferred(targetId, () => session.attach(true))
+            acquired = true
+          } else if (attachmentOf(session) !== 'foreground') {
+            await session.setForeground(true)
+            acquired = true
+          }
+          if (!isCurrentOpen(session, mine, epoch)) return
+          if (attachmentOf(session) !== 'foreground') {
+            throw new RefError('Session is not attached in the foreground')
+          }
+          watchedTiles.delete(session)
+          syncedEpoch.set(session, epoch)
+          currentId.value = targetId
+          mode.value = 'single'
+          zoomedId.value = undefined
+          tileFocusId.value = undefined
+          committed = true
+          await cleanupAfterLeavingSplit(session, previous, epoch)
+        } catch (error) {
+          hasPrimaryError = true
+          throw error
+        } finally {
+          try {
+            await finishOpen(session, mine, acquired, committed)
+          } catch (cleanupError) {
+            if (hasPrimaryError) notices.pushError(cleanupError)
+            else throw cleanupError
+          }
         }
+      } finally {
+        if (mine === latestOpen && latestOpenTarget === targetId) latestOpenTarget = undefined
       }
     })
   }
@@ -2287,6 +2319,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     latestOpenTarget = undefined
     opening = undefined
     pendingEnterSplit = 0
+    enterSplitMine = -1
     openChain = Promise.resolve()
     historySerial++
     sidebarHistorySerial++
@@ -2361,7 +2394,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           await session.attach(false)
         }
         if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
-        if (session.attachment !== 'watching') return
+        if (attachmentOf(session) !== 'watching') return
         watchedTiles.add(session)
         syncedEpoch.set(session, epoch)
         if (!isProtectedOpening(session) && !isCurrentSession(session) && !isSplitRetained(session)) {
@@ -2400,7 +2433,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const tasks: Promise<void>[] = []
     const isCurrentSynced = (session: ChatSession): boolean =>
       syncedEpoch.get(session) === epoch && session.attachment === 'foreground'
-    if (currentSession && chats.get(currentSession.id) === currentSession && !isCurrentSynced(currentSession)) {
+    if (
+      currentSession &&
+      chats.get(currentSession.id) === currentSession &&
+      !isCurrentSynced(currentSession)
+    ) {
       const mine = latestOpen
       tasks.push(
         enqueueOpen(async () => {
@@ -2412,7 +2449,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
           try {
             await waitTileJob(currentSession)
             if (!isCurrentOpen(currentSession, mine, epoch) || !isCurrentSession(currentSession)) return
-            if (currentSession.attachment === 'foreground') {
+            if (attachmentOf(currentSession) === 'foreground') {
               await currentSession.resync()
               acquired = true
             } else {
@@ -2425,7 +2462,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
                 isCurrentConnection(epoch) &&
                 chats.get(currentSession.id) === currentSession &&
                 !isCurrentSession(currentSession) &&
-                currentSession.attachment === 'foreground'
+                attachmentOf(currentSession) === 'foreground'
               ) {
                 await currentSession.detach()
               }
