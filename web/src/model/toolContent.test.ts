@@ -8,6 +8,7 @@ import {
   metaStrings,
   parseBashOptions,
   parseDiff,
+  parseDiffPreview,
   parseFound,
   parseGrepFilters,
   parseQuestionAnswers,
@@ -200,6 +201,33 @@ describe('parseDiff', () => {
     const rows = parseDiff('--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n same\n')
     expect(rows.map((row) => row.kind)).toEqual(['file', 'file', 'hunk', 'removed', 'added', 'context'])
     expect(rows.slice(3).map((row) => `${row.sign}${row.text}`)).toEqual(['-old', '+new', 'same'])
+  })
+
+  it('matches parseDiff slices and hidden counts in parseDiffPreview', () => {
+    const sample = [
+      '--- a/src/file.ts',
+      '+++ b/src/file.ts',
+      '@@ -1,4 +1,4 @@',
+      ' context 1',
+      '-removed 2',
+      '+added 2',
+      '',
+      'bare context',
+      ' trailing line',
+      '',
+    ].join('\n')
+    const full = parseDiff(sample)
+
+    for (const limit of [0, 1, 3, full.length - 1, full.length, full.length + 5]) {
+      expect(parseDiffPreview(sample, limit)).toEqual({
+        rows: full.slice(0, limit),
+        hidden: Math.max(0, full.length - limit),
+      })
+    }
+
+    expect(parseDiffPreview('', 4)).toEqual({ rows: parseDiff(''), hidden: 0 })
+    expect(parseDiffPreview('', 0)).toEqual({ rows: [], hidden: 1 })
+    expect(parseDiffPreview('   \n\n', 2)).toEqual({ rows: parseDiff('   \n\n'), hidden: 0 })
   })
 })
 

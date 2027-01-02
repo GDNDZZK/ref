@@ -41,24 +41,63 @@ function core(): Promise<HighlighterCore> {
   return highlighter
 }
 
-async function tokenizeLines(code: string, languageName: string): Promise<HighlightToken[][] | undefined> {
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.resolve(undefined)
+  return new Promise<T | undefined>((resolve, reject) => {
+    const onAbort = () => resolve(undefined)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(signal.aborted ? undefined : value)
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) resolve(undefined)
+        else reject(error)
+      },
+    )
+  })
+}
+
+async function tokenizeLines(
+  code: string,
+  languageName: string,
+  signal?: AbortSignal,
+): Promise<HighlightToken[][] | undefined> {
+  if (signal?.aborted) return undefined
   const language = languageFromName(languageName)
   if (!language || code.length > MAX_CHARS) return undefined
 
-  const shiki = await core()
+  const shiki = await raceAbort(core(), signal)
+  if (!shiki || signal?.aborted) return undefined
   if (!loaded.has(language)) {
-    await shiki.loadLanguage(await loadLanguage(language))
-    loaded.add(language)
+    const grammar = await raceAbort(loadLanguage(language), signal)
+    if (!grammar || signal?.aborted) return undefined
+    const ready = await raceAbort(
+      shiki.loadLanguage(grammar).then(() => {
+        loaded.add(language)
+        return true
+      }),
+      signal,
+    )
+    if (!ready || signal?.aborted) return undefined
   }
+  if (signal?.aborted) return undefined
   const { tokens: lines } = shiki.codeToTokens(code, { lang: language, themes: THEMES, defaultColor: false })
   return lines.map((line) => line.map((token) => ({ content: token.content, style: token.htmlStyle ?? {} })))
 }
 
 // Tokens for `code` in the language named by a fence's info string, or undefined when there is no
 // highlighting for it. Loads the grammar on first use.
-export async function highlight(code: string, languageName: string): Promise<Highlighted | undefined> {
-  const lines = await tokenizeLines(code, languageName)
-  if (!lines) return undefined
+export async function highlight(
+  code: string,
+  languageName: string,
+  signal?: AbortSignal,
+): Promise<Highlighted | undefined> {
+  const lines = await tokenizeLines(code, languageName, signal)
+  if (!lines || signal?.aborted) return undefined
 
   const tokens: HighlightToken[] = []
   lines.forEach((line, index) => {
@@ -72,7 +111,9 @@ export async function highlight(code: string, languageName: string): Promise<Hig
 export async function highlightLines(
   lines: readonly string[],
   languageName: string,
+  signal?: AbortSignal,
 ): Promise<HighlightToken[][] | undefined> {
+  if (signal?.aborted) return undefined
   if (lines.length === 0) return languageFromName(languageName) ? [] : undefined
-  return tokenizeLines(lines.join('\n'), languageName)
+  return tokenizeLines(lines.join('\n'), languageName, signal)
 }

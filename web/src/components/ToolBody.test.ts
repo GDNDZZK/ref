@@ -861,6 +861,38 @@ describe('ToolBody syntax highlighting', () => {
     editErrNoDiff.wrapper.unmount()
   })
 
+  it('forwards active to DiffView so inactive edit bodies stay unhighlighted until active', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const block = makeToolBlock({
+      name: 'edit',
+      input: { path: 'src/a.rs' },
+      output: 'Edited src/a.rs',
+      meta: {
+        path: 'src/a.rs',
+        diff: '@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = "hi";\n',
+        added: 1,
+        removed: 1,
+      },
+    })
+    const wrapper = mount(ToolBody, {
+      props: { block, active: false },
+      global: {
+        plugins: [pinia, createAppI18n(['en'])],
+        provide: { [chatSessionKey as symbol]: { id: 'ses_1' } as ChatSession },
+      },
+    })
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(wrapper.find('.row.added').exists()).toBe(true)
+    expect(wrapper.find('.row.added .token').exists()).toBe(false)
+
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.row.added .token').exists()).toBe(true))
+    wrapper.unmount()
+  })
+
   it('highlights read lines and grep matches while keeping grep context unhighlighted', async () => {
     const readMount = mountToolBody(
       makeToolBlock({
