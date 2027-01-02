@@ -252,7 +252,8 @@ defineExpose({
     caret-color: auto;
   }
 
-  .highlight-layer {
+  .json-editor .highlight-layer,
+  .json-editor.highlighted .highlight-layer {
     visibility: hidden;
   }
 }

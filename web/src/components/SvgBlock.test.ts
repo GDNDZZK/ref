@@ -396,20 +396,27 @@ describe('SvgBlock', () => {
 
     // Before image load, right-click does not open menu.
     const beforeLoad = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
-    btn.dispatchEvent(beforeLoad)
+    img.element.dispatchEvent(beforeLoad)
     await nextTick()
     expect(beforeLoad.defaultPrevented).toBe(false)
     expect(document.body.querySelector('.menu')).toBeNull()
 
-    // After load, right-click opens 3-item menu with light backdrop and sanitized SVG.
+    // After load, right-clicking button padding outside <img> does not open menu.
     await img.trigger('load')
+    const onPadding = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    btn.dispatchEvent(onPadding)
+    await nextTick()
+    expect(onPadding.defaultPrevented).toBe(false)
+    expect(document.body.querySelector('.menu')).toBeNull()
+
+    // Right-clicking the loaded <img> opens 3-item menu with light backdrop and sanitized SVG.
     const openMenu = new MouseEvent('contextmenu', {
       clientX: 60,
       clientY: 70,
       bubbles: true,
       cancelable: true,
     })
-    btn.dispatchEvent(openMenu)
+    img.element.dispatchEvent(openMenu)
     await nextTick()
     expect(openMenu.defaultPrevented).toBe(true)
     const buttons = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
@@ -426,11 +433,11 @@ describe('SvgBlock', () => {
       'png',
       expect.any(AbortSignal),
     )
-    const firstExport = exportImageSpy.mock.calls[0]![0] as Extract<ExportImage, { kind: 'svg' }>
+    const firstExport = exportImageSpy.mock.calls[0]![0] as Exclude<ExportImage, { kind: 'bitmap' }>
     expect(firstExport.svg).not.toContain('original comment')
 
     // Switching backdrop closes any open menu and updates subsequent export background.
-    btn.dispatchEvent(
+    img.element.dispatchEvent(
       new MouseEvent('contextmenu', { clientX: 60, clientY: 70, bubbles: true, cancelable: true }),
     )
     await nextTick()
@@ -440,7 +447,7 @@ describe('SvgBlock', () => {
     expect(document.body.querySelector('.menu')).toBeNull()
 
     exportImageSpy.mockClear()
-    btn.dispatchEvent(
+    img.element.dispatchEvent(
       new MouseEvent('contextmenu', { clientX: 60, clientY: 70, bubbles: true, cancelable: true }),
     )
     await nextTick()

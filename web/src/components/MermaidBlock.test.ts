@@ -364,8 +364,14 @@ describe('MermaidBlock', () => {
     await nextTick()
 
     const btn = wrapper.get('button.diagram-button').element
+    const onPadding = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    btn.dispatchEvent(onPadding)
+    await nextTick()
+    expect(onPadding.defaultPrevented).toBe(false)
+    expect(document.body.querySelector('.menu')).toBeNull()
+
     const ctx = new MouseEvent('contextmenu', { clientX: 50, clientY: 60, bubbles: true, cancelable: true })
-    btn.dispatchEvent(ctx)
+    img.element.dispatchEvent(ctx)
     await nextTick()
     expect(ctx.defaultPrevented).toBe(true)
     const items = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')

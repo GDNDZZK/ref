@@ -2928,6 +2928,103 @@ describe('E1/E2b subscription ownership and synchronous switches', () => {
     expect(freshChat.attachment).toBe('foreground')
     expect(api.detach).not.toHaveBeenCalled()
   })
+
+  it('detaches current session via openChain when detachCurrent runs during open or jump', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_1') {
+        return Promise.resolve(
+          snapshot([userMessage('m4', 'four'), userMessage('m5', 'five')], {
+            info: session('ses_1'),
+            more_before: true,
+            start_seq: 4,
+            total_messages: 6,
+          }),
+        )
+      }
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+    await workspace.openSession('ses_1')
+    api.detach.mockClear()
+
+    // 1. detachCurrent during committed open while detaching the previous foreground must not leak ses_2.
+    const detachS1 = deferredPromise<void>()
+    api.detach.mockImplementationOnce(() => detachS1.promise)
+    const openingS2 = workspace.openSession('ses_2')
+    await vi.waitFor(() => expect(workspace.currentId).toBe('ses_2'))
+    expect(api.detach).toHaveBeenCalledWith('ses_1')
+    const detachingS2 = workspace.detachCurrent()
+    detachS1.resolve()
+    await Promise.all([openingS2, detachingS2])
+    expect(workspace.currentId).toBeUndefined()
+    expect(api.detach).toHaveBeenCalledWith('ses_2')
+    expect(workspace.chat('ses_2').attachment).toBe('detached')
+
+    // 2. detachCurrent during an already-current jump (acquired=false) must also detach ses_1.
+    await workspace.openSession('ses_1')
+    api.detach.mockClear()
+    const rangeGate = deferredPromise<{
+      messages: ReturnType<typeof userMessage>[]
+      more_before: boolean
+      start_seq: number
+      end_seq: number
+    }>()
+    api.messagesRange.mockReturnValueOnce(rangeGate.promise)
+    const jumping = workspace.openSession('ses_1', { seq: 1 })
+    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(1))
+    const detachingS1 = workspace.detachCurrent()
+    rangeGate.resolve({
+      messages: [userMessage('m0', 'zero'), userMessage('m1', 'one')],
+      more_before: false,
+      start_seq: 0,
+      end_seq: 2,
+    })
+    await Promise.all([jumping, detachingS1])
+    expect(workspace.currentId).toBeUndefined()
+    expect(api.detach).toHaveBeenCalledWith('ses_1')
+    expect(workspace.chat('ses_1').attachment).toBe('detached')
+  })
+
+  it('preserves queued open intent when an earlier opening or current session is discarded', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2'), session('ses_3')])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    // 1. Discarding B while C is already queued must not cancel C.
+    const gateB = deferredPromise<SessionSnapshot>()
+    api.attach.mockReturnValueOnce(gateB.promise)
+    const openB = workspace.openSession('ses_2')
+    await vi.waitFor(() => expect(api.attach).toHaveBeenCalledWith('ses_2', true, 50))
+    const openC = workspace.openSession('ses_3')
+    workspace.onFrame({ kind: 'event', session_id: 'ses_2', event: { type: 'closed' } })
+    await flushPromises()
+    gateB.resolve(snapshot([userMessage('u1', 'b')], { info: session('ses_2') }))
+    await Promise.all([openB, openC])
+    expect(workspace.currentId).toBe('ses_3')
+    expect(workspace.chat('ses_3').attachment).toBe('foreground')
+
+    // 2. Discarding the current session while another valid open is in flight must not override it.
+    setActivePinia(createPinia())
+    const workspace2 = setup([session('ses_1'), session('ses_2'), session('ses_3')])
+    await workspace2.openSession('ses_1')
+    api.attach.mockClear()
+    const gateC = deferredPromise<SessionSnapshot>()
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_3') return gateC.promise
+      return Promise.resolve(snapshot([userMessage('u1', id)], { info: session(id) }))
+    })
+    const openingC = workspace2.openSession('ses_3')
+    await vi.waitFor(() => expect(api.attach).toHaveBeenCalledWith('ses_3', true, 50))
+    workspace2.onFrame({ kind: 'event', session_id: 'ses_1', event: { type: 'closed' } })
+    await flushPromises()
+    gateC.resolve(snapshot([userMessage('u1', 'c')], { info: session('ses_3') }))
+    await openingC
+    await flushPromises()
+    expect(workspace2.currentId).toBe('ses_3')
+    expect(api.attach).not.toHaveBeenCalledWith('ses_2', true, 50)
+    expect(workspace2.chat('ses_3').attachment).toBe('foreground')
+  })
 })
 
 describe('E3 bounded navigation RPCs and reconnect reconciliation', () => {
@@ -3081,5 +3178,56 @@ describe('E3 bounded navigation RPCs and reconnect reconciliation', () => {
       realConnection.close()
       vi.useRealTimers()
     }
+  })
+
+  it('runs real attach(true) during early reconnect before onConnected reconciliation finishes', async () => {
+    const s1 = session('ses_1', { attached: 1 })
+    const s2 = session('ses_2', { attached: 0 })
+    const workspace = setup([s1, s2])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+
+    // 1. Single-mode early reconnect: clicking current ses_1 runs real attach(true) and applies snapshot.
+    const configGate1 = deferredPromise<void>()
+    connection.loadConfig.mockReturnValueOnce(configGate1.promise)
+    api.listSessions.mockResolvedValue([s1, s2])
+    const reconnecting1 = workspace.onConnected(true, {
+      url: 'ws://x/ws',
+      cwd: '/work',
+      sessionId: undefined,
+      split: false,
+    })
+    api.attach.mockResolvedValueOnce(snapshot([userMessage('m_re1', 'after reconnect')], { info: s1 }))
+    await workspace.openSession('ses_1')
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, 50)
+    expect(workspace.chat('ses_1').seqOf('m_re1')).toBe(0)
+    configGate1.resolve()
+    await reconnecting1
+    expect(api.attach).toHaveBeenCalledTimes(1)
+
+    // 2. Split-mode early reconnect: clicking watched tile ses_2 runs attach(true) and applies snapshot.
+    api.watchAll.mockResolvedValue([s1, s2])
+    await workspace.enterSplit()
+    expect(workspace.chat('ses_2').attachment).toBe('watching')
+    api.attach.mockClear()
+    const configGate2 = deferredPromise<void>()
+    connection.loadConfig.mockReturnValueOnce(configGate2.promise)
+    const reconnecting2 = workspace.onConnected(true, {
+      url: 'ws://x/ws',
+      cwd: '/work',
+      sessionId: undefined,
+      split: false,
+    })
+    api.attach.mockResolvedValueOnce(snapshot([userMessage('m_re2', 'offline delta')], { info: s2 }))
+    await workspace.openSession('ses_2')
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, 50)
+    expect(workspace.mode).toBe('single')
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_2').seqOf('m_re2')).toBe(0)
+    configGate2.resolve()
+    await reconnecting2
+    expect(api.attach).toHaveBeenCalledTimes(1)
   })
 })

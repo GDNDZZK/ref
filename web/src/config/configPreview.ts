@@ -175,20 +175,42 @@ export function formatConfigForEditing(raw: string): string {
   return output + trailing
 }
 
-function lineEndingStyle(raw: string): string {
+export interface ConfigTextMeta {
+  hasBom: boolean
+  eol: '\r\n' | '\r' | '\n'
+}
+
+export function configTextMeta(raw: string): ConfigTextMeta {
+  const hasBom = raw.startsWith(UTF8_BOM)
+  let eol: '\r\n' | '\r' | '\n' = '\n'
+  if (raw.includes('\r\n')) eol = '\r\n'
+  else if (raw.includes('\r')) eol = '\r'
+  return { hasBom, eol }
+}
+
+function lineEndingStyle(raw: string, fallback?: ConfigTextMeta['eol']): string {
   if (raw.includes('\r\n')) return '\r\n'
-  if (!raw.includes('\n')) return '\r'
-  return '\n'
+  if (raw.includes('\r')) return '\r'
+  if (raw.includes('\n')) return '\n'
+  return fallback ?? '\n'
 }
 
 // Map an LF textarea edit onto the previous display/source baseline while keeping
 // untouched original line endings and any leading UTF-8 BOM intact.
-export function mergeConfigEdit(previousRaw: string, nextDisplay: string): string {
+export function mergeConfigEdit(previousRaw: string, nextDisplay: string, meta?: ConfigTextMeta): string {
   if (nextDisplay.length === 0) return ''
-  const preserveBom = previousRaw.startsWith(UTF8_BOM) && !nextDisplay.startsWith(UTF8_BOM)
+  const preserveBom =
+    (previousRaw.startsWith(UTF8_BOM) || meta?.hasBom === true) && !nextDisplay.startsWith(UTF8_BOM)
   const bom = preserveBom ? UTF8_BOM : ''
-  const raw = preserveBom ? previousRaw.slice(1) : previousRaw
-  if (!raw.includes('\r')) return bom + nextDisplay
+  const raw = preserveBom && previousRaw.startsWith(UTF8_BOM) ? previousRaw.slice(1) : previousRaw
+  const fallbackEol = meta?.eol
+  if (!raw.includes('\r')) {
+    if (fallbackEol && fallbackEol !== '\n') {
+      const display = nextDisplay.includes('\r') ? nextDisplay.replace(/\r\n?/g, '\n') : nextDisplay
+      return bom + display.replaceAll('\n', fallbackEol)
+    }
+    return bom + nextDisplay
+  }
   const display = nextDisplay.includes('\r') ? nextDisplay.replace(/\r\n?/g, '\n') : nextDisplay
   let rawStart = 0
   let nextStart = 0
@@ -225,7 +247,7 @@ export function mergeConfigEdit(previousRaw: string, nextDisplay: string): strin
       break
     }
   }
-  const eol = lineEndingStyle(raw)
+  const eol = lineEndingStyle(raw, fallbackEol)
   const middle = display.slice(nextStart, nextEnd).replaceAll('\n', eol)
   return bom + raw.slice(0, rawStart) + middle + raw.slice(rawEnd)
 }

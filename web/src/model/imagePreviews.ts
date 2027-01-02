@@ -84,6 +84,7 @@ export class ImagePreviews {
   private readonly links = shallowReactive(new Map<string, ImageLink>())
   private readonly failures = shallowReactive(new Map<string, Failure>())
   private readonly active = new Map<string, Set<AbortSignal>>()
+  private readonly exports = new Map<string, Set<AbortController>>()
   private readonly autoRetried = new Set<string>()
   private readonly capacity: number
   private readonly maxBytes: number
@@ -111,15 +112,30 @@ export class ImagePreviews {
     if (link.size > this.maxBytes) {
       throw new RefError('Image too large', 'preview_limit')
     }
-    const blob = await readImageBlob(link, signal)
-    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
-    if (this.links.get(id) !== link) {
-      throw new RefError('Image expired', 'preview_unbound')
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    let active = this.exports.get(id)
+    if (!active) {
+      active = new Set<AbortController>()
+      this.exports.set(id, active)
     }
-    if (blob.size > this.maxBytes) {
-      throw new RefError('Image too large', 'preview_limit')
+    active.add(controller)
+    try {
+      const blob = await readImageBlob(link, controller.signal)
+      if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+      if (this.links.get(id) !== link) {
+        throw new RefError('Image expired', 'preview_unbound')
+      }
+      if (blob.size > this.maxBytes) {
+        throw new RefError('Image too large', 'preview_limit')
+      }
+      return blob
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      active.delete(controller)
+      if (!active.size && this.exports.get(id) === active) this.exports.delete(id)
     }
-    return blob
   }
 
   decodeFailed(id: string, url: string, allowAutoRetry = false): boolean {
@@ -192,7 +208,16 @@ export class ImagePreviews {
     this.links.set(id, link)
   }
 
+  private abortExports(id: string): void {
+    const active = this.exports.get(id)
+    if (!active) return
+    this.exports.delete(id)
+    const reason = new RefError('Image expired', 'preview_unbound')
+    for (const controller of active) controller.abort(reason)
+  }
+
   drop(id: string): void {
+    this.abortExports(id)
     this.pending.get(id)?.controller.abort()
     this.pending.delete(id)
     this.active.delete(id)
@@ -202,6 +227,11 @@ export class ImagePreviews {
   }
 
   clear(): void {
+    const reason = new RefError('Image expired', 'preview_unbound')
+    for (const active of this.exports.values()) {
+      for (const controller of active) controller.abort(reason)
+    }
+    this.exports.clear()
     for (const job of this.pending.values()) job.controller.abort()
     this.pending.clear()
     this.active.clear()

@@ -804,7 +804,8 @@ function parseAlpha(raw: string): number | undefined {
 }
 
 function toHexByte(n: number): string {
-  return Math.min(255, Math.max(0, Math.round(n))).toString(16).padStart(2, '0')
+  const clamped = Math.min(255, Math.max(0, Math.round(n)))
+  return clamped.toString(16).padStart(2, '0')
 }
 
 function parseRgbFunction(trimmed: string): PaintValue | undefined {

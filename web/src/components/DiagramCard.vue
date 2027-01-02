@@ -85,7 +85,7 @@ const containerStyle = computed(() => {
   }
 })
 
-const diagramExport = computed<ExportImage | undefined>(() => {
+const diagramExport = computed<Exclude<ExportImage, { kind: 'bitmap' }> | undefined>(() => {
   const current = props.diagram
   if (!current || !current.svg) return undefined
   const background =
@@ -177,8 +177,9 @@ function onImageError(event: Event): void {
 }
 
 function onImageMenu(event: MouseEvent): void {
+  if (!(event.target instanceof HTMLImageElement)) return
   const current = props.diagram
-  const descriptor = diagramLightboxItems.value[0]?.exportImage
+  const descriptor = diagramExport.value
   if (!showingDiagram.value || !imageReady.value || !current || !descriptor) return
   if (loadedUrl.value !== current.url) return
   const capturedUrl = current.url
@@ -195,7 +196,7 @@ function onImageMenu(event: MouseEvent): void {
       props.block.key === capturedKey &&
       props.diagram?.url === capturedUrl &&
       props.svgBackdrop === capturedBackdrop &&
-      diagramLightboxItems.value[0]?.exportImage?.background === capturedBg,
+      diagramExport.value?.background === capturedBg,
   )
 }
 

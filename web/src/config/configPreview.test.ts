@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { MAX_CHARS } from '../highlight/highlighter.ts'
 import {
+  configTextMeta,
   formatConfigForEditing,
   mergeConfigEdit,
   readConfig,
@@ -91,6 +92,9 @@ describe('config source and preview', () => {
     )
     expect(mergeConfigEdit('\uFEFF{"a":1}', '')).toBe('')
     expect(mergeConfigEdit('{"a":1}\n', '\uFEFF{"a":2}\n')).toBe('\uFEFF{"a":2}\n')
+    const meta = configTextMeta(crlf)
+    expect(mergeConfigEdit(crlf, '', meta)).toBe('')
+    expect(mergeConfigEdit('', '{\n  "a": 9\n}\n', meta)).toBe('\uFEFF{\r\n  "a": 9\r\n}\r\n')
   })
 
   it('rejects lossy visual conversions but retains raw numeric and ordered changes', () => {

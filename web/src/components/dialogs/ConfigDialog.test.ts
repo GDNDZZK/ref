@@ -3272,4 +3272,35 @@ describe('ConfigDialog', () => {
     expect((cleanResets[0]!.element as HTMLButtonElement).disabled).toBe(true)
     clean.wrapper.unmount()
   })
+
+  it('restores exact saved baseline across mode switches and keeps BOM/CRLF after clear', async () => {
+    const compact = '{"a":1,"b":2}'
+    const dialog = await setup(makeInfo({ raw_text: compact, parsed: { a: 1, b: 2 } }))
+    const radios = () => dialog.wrapper.findAll('.topbar-right [role="radio"]')
+    await radios()[1]!.trigger('click')
+    const formatted = formatConfigForEditing(compact)
+    const edited = formatted.replace('1', '9')
+    await dialog.wrapper.get('.json-pane textarea').setValue(edited)
+    expect(dialog.wrapper.findAll('.footer-actions button')).toHaveLength(2)
+    // Switch to visual mode and back to JSON, then edit back to the original formatted value.
+    await radios()[0]!.trigger('click')
+    await radios()[1]!.trigger('click')
+    await dialog.wrapper.get('.json-pane textarea').setValue(formatted)
+    expect(dialog.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+    await shortcut('s')
+    expect(dialog.saveConfigFile).not.toHaveBeenCalled()
+    dialog.wrapper.unmount()
+
+    // Clearing the whole textarea and retyping multi-line JSON preserves original BOM and CRLF.
+    const bomRaw = '\uFEFF{"a":1,"b":2}\r\n'
+    const bomDialog = await setup(makeInfo({ raw_text: bomRaw, parsed: { a: 1, b: 2 } }))
+    await bomDialog.wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    await bomDialog.wrapper.get('.json-pane textarea').setValue('')
+    await bomDialog.wrapper.get('.json-pane textarea').setValue('{\n  "a": 7,\n  "b": 2\n}\n')
+    const expected = '\uFEFF{\r\n  "a": 7,\r\n  "b": 2\r\n}\r\n'
+    bomDialog.saveConfigFile.mockResolvedValueOnce(makeInfo({ raw_text: expected, parsed: { a: 7, b: 2 } }))
+    await shortcut('s')
+    expect(bomDialog.saveConfigFile).toHaveBeenCalledWith('ref.json', expected, '/work')
+    bomDialog.wrapper.unmount()
+  })
 })

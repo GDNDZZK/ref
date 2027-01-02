@@ -13,12 +13,13 @@ import {
 } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
+  configTextMeta,
   formatConfigForEditing,
   mergeConfigEdit,
   readConfig,
   updateVisual,
 } from '../../config/configPreview.ts'
-import type { ConfigDocument } from '../../config/configPreview.ts'
+import type { ConfigDocument, ConfigTextMeta } from '../../config/configPreview.ts'
 import { parseJsoncObject } from '../../config/jsonc.ts'
 import type { JsonObject } from '../../config/jsonPatch.ts'
 import { provideConfigSubEditorHost } from '../../config/subEditorState.ts'
@@ -188,6 +189,9 @@ let entryDisplay = ''
 let entryFormatted = false
 let displayBase = ''
 let formattedDisplay = false
+let docMeta: ConfigTextMeta = { hasBom: false, eol: '\n' }
+let savedBase = ''
+let savedDisplay = ''
 let requestSerial = 0
 let draftSerial = 0
 let disposed = false
@@ -618,6 +622,7 @@ function installJsonText(formatDisplay: boolean): void {
   entryDisplay = normalizeDisplay(base)
   entryFormatted = formatDisplay
   displayBase = base
+  docMeta = configTextMeta(base)
   formattedDisplay = formatDisplay
   editorText.value = entryDisplay
 }
@@ -691,6 +696,8 @@ function applyFilesInfo(info: ConfigFilesInfo): void {
   loadedHello.value = connection.hello
   filesInfo.value = info
   savedRawText.value = info.raw_text
+  savedBase = formatConfigForEditing(info.raw_text)
+  savedDisplay = normalizeDisplay(savedBase)
   verifyBeforeWriting.value = false
   confirmingDelete.value = false
   creatingProfile.value = false
@@ -824,11 +831,19 @@ function onUpdateRawText(nextRaw: string): void {
   editorText.value = normalized
   if (normalized === entryDisplay) {
     displayBase = entryBase
+    docMeta = configTextMeta(entryBase)
     formattedDisplay = entryFormatted
     recordEdit(entryRaw, false)
     return
   }
-  const merged = mergeConfigEdit(displayBase, normalized)
+  if (savedRawText.value !== '' && normalized === savedDisplay) {
+    displayBase = savedBase
+    docMeta = configTextMeta(savedBase)
+    formattedDisplay = !filesInfo.value?.parse_error
+    recordEdit(savedRawText.value, false)
+    return
+  }
+  const merged = mergeConfigEdit(displayBase, normalized, docMeta)
   displayBase = merged
   formattedDisplay = false
   recordEdit(merged, false)
@@ -1616,6 +1631,9 @@ function invalidate(): void {
   entryFormatted = false
   displayBase = ''
   formattedDisplay = false
+  docMeta = { hasBom: false, eol: '\n' }
+  savedBase = ''
+  savedDisplay = ''
   editorText.value = ''
   editorKey.value++
   savedRawText.value = ''
