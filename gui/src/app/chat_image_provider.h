@@ -7,6 +7,7 @@
 #include <QStringList>
 
 #include <functional>
+#include <optional>
 
 class ChatSession;
 
@@ -30,6 +31,7 @@ public:
 
 	QQuickImageResponse* requestImageResponse(const QString& id, const QSize& requestedSize) override;
 	QObject* cacheHost() const;
+	std::optional<QByteArray> cachedOriginal(const QString& sessionId, const QString& imageId) const;
 	void evictMessages(const QString& sessionId, const QStringList& messageIds);
 	void evictSession(const QString& sessionId);
 	void evictPreviews(const QString& sessionId, const QStringList& parts = {});

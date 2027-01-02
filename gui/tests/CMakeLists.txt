@@ -270,6 +270,8 @@ set(tool_block_qml_names
 	TodoBody.qml
 	TodoList.qml
 	ModalPopup.qml
+	ContextMenu.qml
+	ImageActions.qml
 	TodoProgress.qml
 	CommandBox.qml
 	QueryBox.qml

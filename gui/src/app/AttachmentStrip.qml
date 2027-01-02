@@ -23,6 +23,7 @@ ListView {
 
 	signal removeRequested(int row)
 	signal previewRequested(int row)
+	ImageActions { id: imageActions }
 
 	implicitHeight: thumbSize
 	orientation: ListView.Horizontal
@@ -40,6 +41,8 @@ ListView {
 
 		width: strip.thumbSize
 		height: strip.thumbSize
+		onSourceChanged: imageActions.cancel(frame)
+		Component.onDestruction: imageActions.cancel(frame)
 
 		Rectangle {
 			id: frame
@@ -49,6 +52,7 @@ ListView {
 			clip: true
 
 			Image {
+				id: thumbImage
 				anchors.fill: parent
 				source: thumb.source
 				fillMode: Image.PreserveAspectCrop
@@ -82,6 +86,20 @@ ListView {
 				hoverEnabled: true
 				cursorShape: Qt.PointingHandCursor
 				onClicked: strip.previewRequested(thumb.index)
+			}
+			TapHandler {
+				acceptedButtons: Qt.RightButton
+				enabled: thumbImage.status === Image.Ready && Boolean(thumb.source) && imageActions.available
+				onTapped: eventPoint => {
+					if (remove.visible && remove.contains(frame.mapToItem(remove, eventPoint.position)))
+						return
+					const capturedSource = thumb.source
+					const capturedName = thumb.name
+					imageActions.openAt(frame, eventPoint.position, {
+						sourceUrl: capturedSource,
+						name: capturedName
+					}, () => thumbImage.status === Image.Ready && thumb.source === capturedSource)
+				}
 			}
 		}
 

@@ -10,6 +10,7 @@
 #include <QPointer>
 #include <QQuickTextureFactory>
 #include <QThreadPool>
+#include <QThread>
 #include <QSet>
 #include <QUrlQuery>
 
@@ -251,6 +252,22 @@ public:
 		}
 		m_queue.append(flight);
 		drain();
+	}
+
+	std::optional<QByteArray> cachedOriginal(const QString& sessionId, const QString& imageId) const
+	{
+		Q_ASSERT(QThread::currentThread() == thread());
+		if(sessionId.isEmpty() || imageId.isEmpty()
+		   || sessionId.contains(u'/') || sessionId.contains(u'?')
+		   || imageId.contains(u'/') || imageId.contains(u'?'))
+		{
+			return std::nullopt;
+		}
+		if(const QByteArray* bytes = m_cache.object(sessionId + u'/' + imageId))
+		{
+			return *bytes;
+		}
+		return std::nullopt;
 	}
 
 	void evictMessages(const QString& sessionId, const QStringList& messageIds)
@@ -545,6 +562,11 @@ ChatImageProvider::~ChatImageProvider()
 QObject* ChatImageProvider::cacheHost() const
 {
 	return m_host;
+}
+
+std::optional<QByteArray> ChatImageProvider::cachedOriginal(const QString& sessionId, const QString& imageId) const
+{
+	return m_host->cachedOriginal(sessionId, imageId);
 }
 
 void ChatImageProvider::evictMessages(const QString& sessionId, const QStringList& messageIds)

@@ -43,6 +43,7 @@ ModalDialog {
 		dialog.phase = dialog.phaseLoading
 		dialog.errorText = ""
 		dialog.file = null
+		imageActions.cancel(goalFileImage)
 		Workspace.fetchGoalFile(dialog.sessionId, dialog.messageId, dialog.callId, dialog.path, dialog.replyWhileOpen((ok, payload) => {
 			if (attempt !== dialog.loadAttempt)
 				return
@@ -75,6 +76,7 @@ ModalDialog {
 	title: dialog.fileName
 
 	Component.onCompleted: load()
+	onVisibleChanged: if (!visible) imageActions.cancel(goalFileImage)
 
 	Column {
 		id: contentColumn
@@ -193,6 +195,23 @@ ModalDialog {
 				enabled: dialog.isImageReady
 				onTapped: dialog.openImageLightbox()
 			}
+			TapHandler {
+				acceptedButtons: Qt.RightButton
+				enabled: dialog.isImageReady && goalFileImage.status === Image.Ready
+					&& Boolean(goalFileImage.source.toString()) && imageActions.available
+				onTapped: eventPoint => {
+					const capturedUrl = goalFileImage.source.toString()
+					const capturedName = dialog.fileName
+					const capturedAttempt = dialog.loadAttempt
+					imageActions.openAt(goalFileImage, eventPoint.position, {
+						sourceUrl: capturedUrl,
+						name: capturedName
+					}, () => dialog.isImageReady
+						&& dialog.loadAttempt === capturedAttempt
+						&& goalFileImage.status === Image.Ready
+						&& goalFileImage.source.toString() === capturedUrl)
+				}
+			}
 		}
 	}
 
@@ -215,4 +234,6 @@ ModalDialog {
 		hostDialog: dialog
 		sessionId: dialog.sessionId
 	}
+
+	ImageActions { id: imageActions }
 }

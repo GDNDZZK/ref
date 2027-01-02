@@ -27,6 +27,8 @@ refgui_add_test(tst_main_window
 		${PROJECT_SOURCE_DIR}/src/app/composer_model_type.h
 		${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.cpp
 		${PROJECT_SOURCE_DIR}/src/app/floating_ball_helper.h
+		${PROJECT_SOURCE_DIR}/src/app/image_export.cpp
+		${PROJECT_SOURCE_DIR}/src/app/image_export.h
 		${PROJECT_SOURCE_DIR}/src/app/smooth_wheel_item.h
 		${PROJECT_SOURCE_DIR}/src/app/line_view_document.cpp
 		${PROJECT_SOURCE_DIR}/src/app/line_view_document.h

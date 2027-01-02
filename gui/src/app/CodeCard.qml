@@ -24,6 +24,8 @@ Rectangle {
 	readonly property int mermaidTrialInterval: 250
 	readonly property int maxSvgDisplayHeight: 640
 	property string lastValidDiagramUrl: ""
+	property string lastValidMermaidBg: ""
+	property string pendingTrialMermaidBg: ""
 	property bool showMermaidSource: false
 	property string mermaidError: ""
 	property string svgError: ""
@@ -33,6 +35,9 @@ Rectangle {
 	readonly property bool svgUseDarkBackdrop: svgDarkOverride === null ? Theme.dark : Boolean(svgDarkOverride)
 	readonly property color svgBackdropColor: svgUseDarkBackdrop ? "#16171a" : "#fafaf9"
 	readonly property string svgBackdropName: svgUseDarkBackdrop ? "dark" : "light"
+	readonly property color activeDiagramBackground: isSvg
+		? svgBackdropColor
+		: (streaming && lastValidMermaidBg !== "" ? lastValidMermaidBg : mermaidTheme.bg)
 	readonly property var mermaidTheme: ({
 		bg: Theme.background.toString(),
 		fg: Theme.text.toString(),
@@ -121,19 +126,23 @@ Rectangle {
 		onTriggered: {
 			if (!card.streaming)
 				return
-			if (card.isMermaid && card.mermaidAvailable)
+			if (card.isMermaid && card.mermaidAvailable) {
+				card.pendingTrialMermaidBg = card.mermaidTheme.bg
 				Mermaid.requestTrial(card, card.content, card.mermaidTheme, card.effectiveDpr)
-			else if (card.isSvg && card.hasDiagramService)
+			} else if (card.isSvg && card.hasDiagramService) {
 				Mermaid.requestSvgTrial(card, card.content, card.effectiveDpr)
+			}
 		}
 	}
-
 	Component.onCompleted: { syncSource(); scheduleMermaidTrial(); syncSvgReadyFromImage() }
 	onLanguageChanged: {
 		mermaidTrialTimer.stop()
 		if (hasDiagramService)
 			Mermaid.cancelTrial(card)
 		lastValidDiagramUrl = ""
+		lastValidMermaidBg = ""
+		pendingTrialMermaidBg = ""
+		imageActions.cancel(diagramContainer)
 		mermaidError = ""
 		showMermaidSource = false
 		resetSvgPreview(false)
@@ -164,6 +173,8 @@ Rectangle {
 			if (hasDiagramService)
 				Mermaid.cancelTrial(card)
 			lastValidDiagramUrl = ""
+			lastValidMermaidBg = ""
+			pendingTrialMermaidBg = ""
 			showMermaidSource = false
 			if (isSvg)
 				resetSvgPreview(fenceClosed)
@@ -172,9 +183,12 @@ Rectangle {
 		}
 	}
 	onDiagramUrlChanged: {
+		imageActions.cancel(diagramContainer)
 		if (isSvg)
 			Qt.callLater(syncSvgReadyFromImage)
 	}
+	onShowDiagramChanged: if (!showDiagram) imageActions.cancel(diagramContainer)
+	onSvgDarkOverrideChanged: imageActions.cancel(diagramContainer)
 	Connections {
 		target: Theme
 		function onDarkChanged() {
@@ -190,8 +204,11 @@ Rectangle {
 			if (owner !== card || !ok || !card.streaming)
 				return
 			const svgUrl = url.startsWith("image://mermaid/svg-v1-")
-			if ((card.isMermaid && !svgUrl) || (card.isSvg && svgUrl))
+			if ((card.isMermaid && !svgUrl) || (card.isSvg && svgUrl)) {
+				if (card.isMermaid)
+					card.lastValidMermaidBg = card.pendingTrialMermaidBg
 				card.lastValidDiagramUrl = url
+			}
 		}
 		function onDiagramFailed(url, error) {
 			if (!card.isSvg || card.streaming || !card.fenceClosed)
@@ -377,13 +394,33 @@ Rectangle {
 					sourceUrl: url,
 					name: card.language || (card.isSvg ? "svg" : "mermaid"),
 					mime: "image/svg+xml",
-					size: 0
+					size: 0,
+					background: card.activeDiagramBackground.toString()
 				}
 				if (card.isSvg)
 					payload.svgBackdrop = card.svgBackdropName
 				card.imageClicked(payload)
 			}
 		}
+		TapHandler {
+			acceptedButtons: Qt.RightButton
+			enabled: card.showDiagram && diagramContainer.ready
+				&& diagramImage.source.toString() !== ""
+				&& diagramImage.source.toString() === card.diagramUrl
+				&& imageActions.available
+			onTapped: eventPoint => {
+				const capturedUrl = diagramImage.source.toString()
+				const capturedBg = card.activeDiagramBackground.toString()
+				const capturedName = card.language || (card.isSvg ? "svg" : "mermaid")
+				imageActions.openAt(diagramContainer, eventPoint.position, {
+					sourceUrl: capturedUrl,
+					name: capturedName,
+					background: capturedBg
+				}, () => card.showDiagram && diagramContainer.ready
+					&& diagramImage.source.toString() === capturedUrl)
+			}
+		}
+		ImageActions { id: imageActions }
 		Accessible.role: Accessible.Button
 		Accessible.name: card.language || (card.isSvg ? "svg" : "mermaid")
 	}

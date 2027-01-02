@@ -30,6 +30,7 @@ Flow {
 			image: modelData
 			maxWidth: strip.maxWidth
 			maxHeight: strip.maxHeight
+			exportEnabled: strip.ownerId !== "" && strip.ownerId === strip.sessionId
 			onClicked: {
 				if (strip.ownerId === strip.sessionId)
 					strip.imageClicked(modelData)

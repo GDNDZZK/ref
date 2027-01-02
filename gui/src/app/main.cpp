@@ -2,6 +2,7 @@
 #include "app/app_translator.h"
 #include "app/chat_image_provider.h"
 #include "app/chat_session.h"
+#include "app/image_export.h"
 #include "app/local_only_network.h"
 #include "app/notification_center_type.h"
 #include "app/workspace.h"
@@ -214,6 +215,8 @@ int main(int argc, char* argv[])
 		engine.rootContext()->setContextProperty(u"MathRenderer"_s, &mathService);
 		auto* chatImages = new ChatImageProvider([&workspace](const QString& sessionId) { return workspace.session(sessionId); });
 		engine.addImageProvider(u"chatimage"_s, chatImages);
+		ImageExport imageExport(workspace, *chatImages, mermaidService);
+		engine.rootContext()->setContextProperty(u"ImageExport"_s, &imageExport);
 		QObject::connect(&workspace, &Workspace::sessionMessagesEvicted, chatImages->cacheHost(),
 		                 [chatImages](const QString& sessionId, const QStringList& ids) { chatImages->evictMessages(sessionId, ids); });
 		QObject::connect(&workspace, &Workspace::sessionPreviewPartsEvicted, chatImages->cacheHost(),

@@ -105,6 +105,41 @@ TextEdit {
 		if (!markdown.activateInlineImage(link))
 			Links.open(link)
 	}
+	TapHandler {
+		acceptedButtons: Qt.RightButton
+		enabled: prose.textFormat !== TextEdit.PlainText && markdown.imageActions.length > 0 && typeof ImageExport !== "undefined" && ImageExport !== null
+		onTapped: eventPoint => {
+			const link = prose.linkAt(eventPoint.position.x, eventPoint.position.y)
+			if (!link)
+				return
+			const picture = markdown.inlineImageForExport(link, prose)
+			if (!picture || !picture.id)
+				return
+			const source = Object.assign({}, picture, {
+				inlineLink: link,
+				inlineDocument: markdown
+			})
+			if (!imageActionsLoader.item) {
+				imageActionsLoader.source = Qt.resolvedUrl("ImageActions.qml")
+				imageActionsLoader.active = true
+			}
+			if (imageActionsLoader.item) {
+				imageActionsLoader.item.openAt(prose, eventPoint.position, source, () => {
+					const current = markdown.inlineImageForExport(link, prose)
+					return Boolean(current
+						&& current.sessionId === picture.sessionId
+						&& current.id === picture.id
+						&& current.token === picture.token
+						&& current.revision === picture.revision)
+				})
+			}
+		}
+	}
+	Loader {
+		id: imageActionsLoader
+		active: false
+		source: ""
+	}
 	property bool imageResizePending: false
 	function flushImageResize() {
 		imageResizePending = false
