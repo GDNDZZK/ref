@@ -11,6 +11,7 @@ Item {
 	property int maxWidth: 160
 	property int maxHeight: 96
 
+	property bool exportEnabled: false
 	signal clicked()
 
 	readonly property bool ready: picture.status === Image.Ready
@@ -175,6 +176,37 @@ Item {
 		enabled: thumbnail.ready || thumbnail.failed
 		onTapped: thumbnail.clicked()
 	}
+	TapHandler {
+		acceptedButtons: Qt.RightButton
+		enabled: thumbnail.exportEnabled && thumbnail.ready && !thumbnail.failed
+			&& Boolean(attachment.imageId) && imageActions.available
+		onTapped: eventPoint => {
+			const capturedSessionId = attachment.sessionId
+			const capturedImageId = attachment.imageId
+			const capturedName = thumbnail.image && thumbnail.image.name ? String(thumbnail.image.name) : ""
+			const capturedCacheGen = attachment.cacheGeneration
+			const capturedSessionGen = attachment.sessionGeneration
+			const capturedMsgGen = attachment.messageGeneration
+			imageActions.openAt(thumbnail, eventPoint.position, {
+				sessionId: capturedSessionId,
+				id: capturedImageId,
+				name: capturedName,
+				preview: false,
+				cacheGeneration: capturedCacheGen,
+				sessionGeneration: capturedSessionGen,
+				messageGeneration: capturedMsgGen
+			}, () => thumbnail.exportEnabled && thumbnail.ready && !thumbnail.failed
+				&& attachment.sessionId === capturedSessionId
+				&& attachment.imageId === capturedImageId
+				&& attachment.cacheGeneration === capturedCacheGen
+				&& attachment.sessionGeneration === capturedSessionGen
+				&& attachment.messageGeneration === capturedMsgGen)
+		}
+	}
+	onExportEnabledChanged: if (!exportEnabled) imageActions.cancel(thumbnail)
+	onSessionIdChanged: imageActions.cancel(thumbnail)
+	onImageChanged: imageActions.cancel(thumbnail)
+	ImageActions { id: imageActions }
 	Accessible.role: Accessible.Button
 	Accessible.name: failed ? failureText : (thumbnail.image.name ?? qsTr("Image"))
 	Accessible.onPressAction: if (ready || failed) clicked()

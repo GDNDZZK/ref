@@ -15,6 +15,9 @@
 #include <QStringView>
 #include <QSvgRenderer>
 #include <QXmlStreamReader>
+#include <QSet>
+#include <QStringDecoder>
+#include <QXmlStreamWriter>
 
 #include <algorithm>
 #include <chrono>
@@ -1495,6 +1498,1319 @@ QSizeF resolveSvgLogicalSize(const QSvgRenderer& renderer, const QSizeF& logical
 	return baseSize;
 }
 
+constexpr qsizetype MaxMermaidExportBytes = 2 * 1024 * 1024;
+constexpr qsizetype MaxMermaidExportElements = 16384;
+constexpr int MaxMermaidExportDepth = 64;
+constexpr qsizetype MaxMermaidExportAttrs = 64;
+constexpr qsizetype MaxMermaidExportPathBytes = 256 * 1024;
+constexpr qsizetype MaxMermaidExportIdLength = 128;
+constexpr double MaxMermaidExportCoord = 1e7;
+
+const QString SvgNamespaceUri = u"http://www.w3.org/2000/svg"_s;
+const QString XmlNamespaceUri = u"http://www.w3.org/XML/1998/namespace"_s;
+
+bool isExportAsciiLetter(QChar ch)
+{
+	const char16_t u = ch.unicode();
+	return (u >= u'a' && u <= u'z') || (u >= u'A' && u <= u'Z');
+}
+
+bool isExportAsciiDigit(QChar ch)
+{
+	const char16_t u = ch.unicode();
+	return u >= u'0' && u <= u'9';
+}
+
+bool isExportHexDigit(QChar ch)
+{
+	const char16_t u = ch.unicode();
+	return (u >= u'0' && u <= u'9') || (u >= u'a' && u <= u'f') || (u >= u'A' && u <= u'F');
+}
+
+bool hasForbiddenExportCodeUnits(QStringView text)
+{
+	const qsizetype len = text.size();
+	for(qsizetype i = 0; i < len; ++i)
+	{
+		const QChar ch = text.at(i);
+		if(ch.unicode() == 0)
+		{
+			return true;
+		}
+		if(ch.isHighSurrogate())
+		{
+			if(i + 1 >= len || !text.at(i + 1).isLowSurrogate())
+			{
+				return true;
+			}
+			++i;
+		}
+		else if(ch.isLowSurrogate())
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool containsForbiddenExportMarkup(QStringView text)
+{
+	return text.contains(u"<!DOCTYPE"_s, Qt::CaseInsensitive)
+		|| text.contains(u"<!ENTITY"_s, Qt::CaseInsensitive)
+		|| text.contains(u"<?xml-stylesheet"_s, Qt::CaseInsensitive);
+}
+
+bool isAllowedExportElement(QStringView name)
+{
+	return name == u"svg" || name == u"g" || name == u"defs" || name == u"title" || name == u"desc"
+		|| name == u"rect" || name == u"circle" || name == u"ellipse"
+		|| name == u"line" || name == u"polyline" || name == u"polygon" || name == u"path"
+		|| name == u"text" || name == u"tspan"
+		|| name == u"linearGradient" || name == u"radialGradient" || name == u"stop"
+		|| name == u"marker" || name == u"clipPath";
+}
+
+bool isValidExportId(QStringView id)
+{
+	if(id.isEmpty() || id.size() > MaxMermaidExportIdLength)
+	{
+		return false;
+	}
+	const QChar first = id.at(0);
+	if(!isExportAsciiLetter(first) && first != u'_')
+	{
+		return false;
+	}
+	for(qsizetype i = 1; i < id.size(); ++i)
+	{
+		const QChar ch = id.at(i);
+		if(!isExportAsciiLetter(ch) && !isExportAsciiDigit(ch) && ch != u'_' && ch != u'-' && ch != u'.')
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+std::optional<double> parseExportNumber(QStringView raw, double maxAbs = MaxMermaidExportCoord)
+{
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > 64)
+	{
+		return std::nullopt;
+	}
+	qsizetype i = 0;
+	if(s.at(i) == u'+' || s.at(i) == u'-')
+	{
+		++i;
+	}
+	bool hasInt = false;
+	while(i < s.size() && isExportAsciiDigit(s.at(i)))
+	{
+		hasInt = true;
+		++i;
+	}
+	bool hasFrac = false;
+	if(i < s.size() && s.at(i) == u'.')
+	{
+		++i;
+		while(i < s.size() && isExportAsciiDigit(s.at(i)))
+		{
+			hasFrac = true;
+			++i;
+		}
+	}
+	if(!hasInt && !hasFrac)
+	{
+		return std::nullopt;
+	}
+	if(i < s.size() && (s.at(i) == u'e' || s.at(i) == u'E'))
+	{
+		++i;
+		if(i < s.size() && (s.at(i) == u'+' || s.at(i) == u'-'))
+		{
+			++i;
+		}
+		bool hasExp = false;
+		while(i < s.size() && isExportAsciiDigit(s.at(i)))
+		{
+			hasExp = true;
+			++i;
+		}
+		if(!hasExp)
+		{
+			return std::nullopt;
+		}
+	}
+	if(i != s.size())
+	{
+		return std::nullopt;
+	}
+	bool ok = false;
+	const double val = s.toDouble(&ok);
+	if(!ok || !std::isfinite(val) || std::abs(val) > maxAbs)
+	{
+		return std::nullopt;
+	}
+	return val;
+}
+
+bool isSafeExportLength(QStringView raw, bool allowPercent, bool allowNegative, bool allowEm = false)
+{
+	QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > 64)
+	{
+		return false;
+	}
+	if(s.endsWith(u"px"_s, Qt::CaseInsensitive))
+	{
+		s = s.chopped(2);
+	}
+	else if(allowPercent && s.endsWith(u'%'))
+	{
+		s = s.chopped(1);
+	}
+	else if(allowEm && s.endsWith(u"rem"_s, Qt::CaseInsensitive))
+	{
+		s = s.chopped(3);
+	}
+	else if(allowEm && s.endsWith(u"em"_s, Qt::CaseInsensitive))
+	{
+		s = s.chopped(2);
+	}
+	const auto num = parseExportNumber(s);
+	return num.has_value() && (allowNegative || *num >= 0.0);
+}
+
+bool isSafeExportNumberList(QStringView raw, qsizetype minCount, qsizetype maxCount, bool allowNegative = true)
+{
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > MaxMermaidExportPathBytes)
+	{
+		return false;
+	}
+	qsizetype count = 0;
+	qsizetype pos = 0;
+	while(pos < s.size())
+	{
+		while(pos < s.size() && (s.at(pos).isSpace() || s.at(pos) == u','))
+		{
+			++pos;
+		}
+		if(pos >= s.size())
+		{
+			break;
+		}
+		const qsizetype start = pos;
+		while(pos < s.size() && !s.at(pos).isSpace() && s.at(pos) != u',')
+		{
+			++pos;
+		}
+		const auto num = parseExportNumber(s.sliced(start, pos - start));
+		if(!num.has_value() || (!allowNegative && *num < 0.0))
+		{
+			return false;
+		}
+		++count;
+		if(count > maxCount)
+		{
+			return false;
+		}
+	}
+	return count >= minCount;
+}
+
+bool isSafeExportOpacity(QStringView raw)
+{
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty())
+	{
+		return false;
+	}
+	if(s.endsWith(u'%'))
+	{
+		const auto pct = parseExportNumber(s.chopped(1), 100.0);
+		return pct.has_value() && *pct >= 0.0 && *pct <= 100.0;
+	}
+	const auto val = parseExportNumber(s, 1.0);
+	return val.has_value() && *val >= 0.0 && *val <= 1.0;
+}
+
+std::optional<QString> extractLocalUrlId(QStringView raw)
+{
+	const QStringView s = raw.trimmed();
+	if(s.size() < 6 || !s.startsWith(u"url("_s, Qt::CaseInsensitive) || !s.endsWith(u')'))
+	{
+		return std::nullopt;
+	}
+	QStringView inner = s.sliced(4, s.size() - 5).trimmed();
+	if(inner.size() >= 2)
+	{
+		const QChar first = inner.front();
+		const QChar last = inner.back();
+		if((first == u'"' && last == u'"') || (first == u'\'' && last == u'\''))
+		{
+			inner = inner.sliced(1, inner.size() - 2).trimmed();
+		}
+	}
+	if(!inner.startsWith(u'#'))
+	{
+		return std::nullopt;
+	}
+	const QStringView id = inner.sliced(1);
+	if(!isValidExportId(id))
+	{
+		return std::nullopt;
+	}
+	return id.toString();
+}
+
+bool isSafeRgbFunc(QStringView raw)
+{
+	const QStringView s = raw.trimmed();
+	const bool isRgba = s.startsWith(u"rgba("_s, Qt::CaseInsensitive);
+	const bool isRgb = !isRgba && s.startsWith(u"rgb("_s, Qt::CaseInsensitive);
+	if((!isRgb && !isRgba) || !s.endsWith(u')'))
+	{
+		return false;
+	}
+	const qsizetype prefixLen = isRgba ? 5 : 4;
+	const QStringView inner = s.sliced(prefixLen, s.size() - prefixLen - 1).trimmed();
+	if(inner.isEmpty() || inner.size() > 96)
+	{
+		return false;
+	}
+	qsizetype pos = 0;
+	int tokens = 0;
+	while(pos < inner.size())
+	{
+		while(pos < inner.size() && (inner.at(pos).isSpace() || inner.at(pos) == u',' || inner.at(pos) == u'/'))
+		{
+			++pos;
+		}
+		if(pos >= inner.size())
+		{
+			break;
+		}
+		const qsizetype start = pos;
+		while(pos < inner.size() && !inner.at(pos).isSpace() && inner.at(pos) != u',' && inner.at(pos) != u'/')
+		{
+			++pos;
+		}
+		QStringView tok = inner.sliced(start, pos - start);
+		if(tok.endsWith(u'%'))
+		{
+			tok = tok.chopped(1);
+		}
+		const auto v = parseExportNumber(tok, 255.0);
+		if(!v.has_value() || *v < 0.0)
+		{
+			return false;
+		}
+		++tokens;
+		if(tokens > 4)
+		{
+			return false;
+		}
+	}
+	return tokens == 3 || tokens == 4;
+}
+
+bool isSafeColorOrPaint(QStringView raw, bool allowNone, bool allowUrl, QString& normalizedOut, std::optional<QString>& urlIdOut)
+{
+	urlIdOut.reset();
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > 160)
+	{
+		return false;
+	}
+	if(allowNone && s.compare(u"none"_s, Qt::CaseInsensitive) == 0)
+	{
+		normalizedOut = u"none"_s;
+		return true;
+	}
+	if(s.compare(u"transparent"_s, Qt::CaseInsensitive) == 0
+	   || s.compare(u"currentColor"_s, Qt::CaseInsensitive) == 0)
+	{
+		normalizedOut = s.toString();
+		return true;
+	}
+	if(s.startsWith(u'#'))
+	{
+		const QStringView hex = s.sliced(1);
+		if(hex.size() != 3 && hex.size() != 4 && hex.size() != 6 && hex.size() != 8)
+		{
+			return false;
+		}
+		for(qsizetype i = 0; i < hex.size(); ++i)
+		{
+			if(!isExportHexDigit(hex.at(i)))
+			{
+				return false;
+			}
+		}
+		normalizedOut = s.toString();
+		return true;
+	}
+	if(isSafeRgbFunc(s))
+	{
+		normalizedOut = s.toString();
+		return true;
+	}
+	if(allowUrl && s.startsWith(u"url("_s, Qt::CaseInsensitive))
+	{
+		const std::optional<QString> id = extractLocalUrlId(s);
+		if(!id.has_value())
+		{
+			return false;
+		}
+		urlIdOut = *id;
+		normalizedOut = u"url(#%1)"_s.arg(*id);
+		return true;
+	}
+	// Named CSS color: strictly ASCII letters, 3..25 chars.
+	if(s.size() >= 3 && s.size() <= 25)
+	{
+		bool allLetters = true;
+		for(qsizetype i = 0; i < s.size(); ++i)
+		{
+			if(!isExportAsciiLetter(s.at(i)))
+			{
+				allLetters = false;
+				break;
+			}
+		}
+		if(allLetters)
+		{
+			normalizedOut = s.toString().toLower();
+			return true;
+		}
+	}
+	return false;
+}
+
+bool isSafeExportPathData(QStringView raw)
+{
+	if(raw.isEmpty() || raw.size() > MaxMermaidExportPathBytes)
+	{
+		return false;
+	}
+	for(qsizetype i = 0; i < raw.size(); ++i)
+	{
+		const QChar ch = raw.at(i);
+		if(ch.isSpace() || isExportAsciiDigit(ch))
+		{
+			continue;
+		}
+		switch(ch.unicode())
+		{
+		case u'M': case u'm': case u'L': case u'l': case u'H': case u'h':
+		case u'V': case u'v': case u'C': case u'c': case u'S': case u's':
+		case u'Q': case u'q': case u'T': case u't': case u'A': case u'a':
+		case u'Z': case u'z': case u'+': case u'-': case u'.': case u',':
+		case u'e': case u'E':
+			break;
+		default:
+			return false;
+		}
+	}
+	return true;
+}
+
+bool isSafeExportTransform(QStringView raw)
+{
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > 2048)
+	{
+		return false;
+	}
+	qsizetype pos = 0;
+	int ops = 0;
+	while(pos < s.size())
+	{
+		while(pos < s.size() && (s.at(pos).isSpace() || s.at(pos) == u','))
+		{
+			++pos;
+		}
+		if(pos >= s.size())
+		{
+			break;
+		}
+		if(++ops > 32)
+		{
+			return false;
+		}
+		const qsizetype nameStart = pos;
+		while(pos < s.size() && isExportAsciiLetter(s.at(pos)))
+		{
+			++pos;
+		}
+		const QStringView fn = s.sliced(nameStart, pos - nameStart);
+		if(fn != u"translate" && fn != u"scale" && fn != u"rotate"
+		   && fn != u"skewX" && fn != u"skewY" && fn != u"matrix")
+		{
+			return false;
+		}
+		while(pos < s.size() && s.at(pos).isSpace())
+		{
+			++pos;
+		}
+		if(pos >= s.size() || s.at(pos) != u'(')
+		{
+			return false;
+		}
+		++pos;
+		const qsizetype closeParen = s.indexOf(u')', pos);
+		if(closeParen < 0)
+		{
+			return false;
+		}
+		const QStringView args = s.sliced(pos, closeParen - pos);
+		pos = closeParen + 1;
+		if(!isSafeExportNumberList(args, 1, 6))
+		{
+			return false;
+		}
+	}
+	return ops > 0;
+}
+
+bool isSafeExportFontFamily(QStringView raw)
+{
+	const QStringView s = raw.trimmed();
+	if(s.isEmpty() || s.size() > 512)
+	{
+		return false;
+	}
+	if(s.contains(u"/*"_s) || s.contains(u"*/"_s) || s.contains(u"url("_s, Qt::CaseInsensitive)
+	   || s.contains(u"expression("_s, Qt::CaseInsensitive))
+	{
+		return false;
+	}
+	for(qsizetype i = 0; i < s.size(); ++i)
+	{
+		const QChar ch = s.at(i);
+		const char16_t u = ch.unicode();
+		if(u < 0x20 || u == 0x7F || ch == u';' || ch == u'{' || ch == u'}'
+		   || ch == u'(' || ch == u')' || ch == u'<' || ch == u'>'
+		   || ch == u'@' || ch == u'\\' || ch == u':')
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool isSafeExportMetadataValue(QStringView raw)
+{
+	if(raw.size() > 512)
+	{
+		return false;
+	}
+	if(raw.contains(u"javascript:"_s, Qt::CaseInsensitive)
+	   || raw.contains(u"url("_s, Qt::CaseInsensitive)
+	   || raw.contains(u"expression("_s, Qt::CaseInsensitive))
+	{
+		return false;
+	}
+	for(qsizetype i = 0; i < raw.size(); ++i)
+	{
+		const char16_t u = raw.at(i).unicode();
+		if(u < 0x20 || u == 0x7F || u == u'<' || u == u'>')
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool isSafePreserveAspectRatio(QStringView raw)
+{
+	const QString simplified = raw.trimmed().toString().simplified();
+	if(simplified == u"none"_s)
+	{
+		return true;
+	}
+	const QStringList parts = simplified.split(u' ', Qt::SkipEmptyParts);
+	if(parts.isEmpty() || parts.size() > 2)
+	{
+		return false;
+	}
+	const QString& align = parts.at(0);
+	const bool validAlign = align == u"xMinYMin"_s || align == u"xMidYMin"_s || align == u"xMaxYMin"_s
+		|| align == u"xMinYMid"_s || align == u"xMidYMid"_s || align == u"xMaxYMid"_s
+		|| align == u"xMinYMax"_s || align == u"xMidYMax"_s || align == u"xMaxYMax"_s;
+	if(!validAlign)
+	{
+		return false;
+	}
+	return parts.size() == 1 || parts.at(1) == u"meet"_s || parts.at(1) == u"slice"_s;
+}
+
+enum class ExportRefKind
+{
+	PaintServer,
+	Marker,
+	ClipPath,
+};
+
+struct ExportIdRef
+{
+	QString id;
+	ExportRefKind kind;
+};
+
+struct ExportNode
+{
+	bool isText = false;
+	QString tag;
+	QString text;
+	QList<SvgAttr> attrs;
+	QList<qsizetype> children;
+};
+
+bool validateExportPresentationAttr(const QString& name,
+                                    QStringView rawVal,
+                                    QList<SvgAttr>& outAttrs,
+                                    QList<ExportIdRef>& refs)
+{
+	const QStringView v = rawVal.trimmed();
+	if(v.isEmpty() || v.size() > 512)
+	{
+		return false;
+	}
+	if(name == u"fill"_s || name == u"stroke"_s)
+	{
+		QString norm;
+		std::optional<QString> refId;
+		if(!isSafeColorOrPaint(v, true, true, norm, refId))
+		{
+			return false;
+		}
+		if(refId.has_value())
+		{
+			refs.push_back(ExportIdRef{*refId, ExportRefKind::PaintServer});
+		}
+		setAttr(outAttrs, name, norm);
+		return true;
+	}
+	if(name == u"color"_s || name == u"stop-color"_s)
+	{
+		QString norm;
+		std::optional<QString> refId;
+		if(!isSafeColorOrPaint(v, false, false, norm, refId))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, norm);
+		return true;
+	}
+	if(name == u"opacity"_s || name == u"fill-opacity"_s || name == u"stroke-opacity"_s || name == u"stop-opacity"_s)
+	{
+		if(!isSafeExportOpacity(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"fill-rule"_s || name == u"clip-rule"_s)
+	{
+		if(v != u"nonzero" && v != u"evenodd")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-width"_s)
+	{
+		if(!isSafeExportLength(v, false, false))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-linecap"_s)
+	{
+		if(v != u"butt" && v != u"round" && v != u"square")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-linejoin"_s)
+	{
+		if(v != u"miter" && v != u"round" && v != u"bevel" && v != u"arcs" && v != u"miter-clip")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-miterlimit"_s)
+	{
+		const auto ml = parseExportNumber(v, 1000.0);
+		if(!ml.has_value() || *ml < 1.0)
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-dasharray"_s)
+	{
+		if(v.compare(u"none"_s, Qt::CaseInsensitive) != 0 && !isSafeExportNumberList(v, 1, 64, false))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"stroke-dashoffset"_s)
+	{
+		if(!isSafeExportLength(v, true, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"marker-start"_s || name == u"marker-mid"_s || name == u"marker-end"_s)
+	{
+		if(v.compare(u"none"_s, Qt::CaseInsensitive) == 0)
+		{
+			setAttr(outAttrs, name, u"none"_s);
+			return true;
+		}
+		const std::optional<QString> id = extractLocalUrlId(v);
+		if(!id.has_value())
+		{
+			return false;
+		}
+		refs.push_back(ExportIdRef{*id, ExportRefKind::Marker});
+		setAttr(outAttrs, name, u"url(#%1)"_s.arg(*id));
+		return true;
+	}
+	if(name == u"clip-path"_s)
+	{
+		if(v.compare(u"none"_s, Qt::CaseInsensitive) == 0)
+		{
+			setAttr(outAttrs, name, u"none"_s);
+			return true;
+		}
+		const std::optional<QString> id = extractLocalUrlId(v);
+		if(!id.has_value())
+		{
+			return false;
+		}
+		refs.push_back(ExportIdRef{*id, ExportRefKind::ClipPath});
+		setAttr(outAttrs, name, u"url(#%1)"_s.arg(*id));
+		return true;
+	}
+	if(name == u"font-family"_s)
+	{
+		if(!isSafeExportFontFamily(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"font-size"_s)
+	{
+		if(!isSafeExportLength(v, true, false, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"font-weight"_s)
+	{
+		const QString lower = v.toString().toLower();
+		bool ok = false;
+		const int weight = lower.toInt(&ok);
+		if(lower != u"normal"_s && lower != u"bold"_s && lower != u"bolder"_s && lower != u"lighter"_s
+		   && !(ok && weight >= 1 && weight <= 1000))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, lower);
+		return true;
+	}
+	if(name == u"font-style"_s)
+	{
+		const QString lower = v.toString().toLower();
+		if(lower != u"normal"_s && lower != u"italic"_s && lower != u"oblique"_s)
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, lower);
+		return true;
+	}
+	if(name == u"text-anchor"_s)
+	{
+		if(v != u"start" && v != u"middle" && v != u"end")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"dominant-baseline"_s || name == u"alignment-baseline"_s)
+	{
+		if(v != u"auto" && v != u"middle" && v != u"central" && v != u"hanging"
+		   && v != u"alphabetic" && v != u"text-before-edge" && v != u"text-after-edge"
+		   && v != u"ideographic" && v != u"mathematical" && v != u"baseline")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"text-decoration"_s)
+	{
+		const QString lower = v.toString().toLower();
+		if(lower != u"none"_s && lower != u"underline"_s && lower != u"line-through"_s && lower != u"overline"_s)
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, lower);
+		return true;
+	}
+	if(name == u"letter-spacing"_s || name == u"word-spacing"_s)
+	{
+		if(v.compare(u"normal"_s, Qt::CaseInsensitive) != 0 && !isSafeExportLength(v, false, true, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"direction"_s)
+	{
+		if(v != u"ltr" && v != u"rtl")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"visibility"_s)
+	{
+		if(v != u"visible" && v != u"hidden" && v != u"collapse")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"display"_s)
+	{
+		if(v != u"none" && v != u"inline" && v != u"block")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"overflow"_s)
+	{
+		if(v != u"visible" && v != u"hidden" && v != u"auto" && v != u"scroll")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"vector-effect"_s)
+	{
+		if(v != u"none" && v != u"non-scaling-stroke")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"shape-rendering"_s)
+	{
+		if(v != u"auto" && v != u"optimizeSpeed" && v != u"crispEdges" && v != u"geometricPrecision")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"paint-order"_s)
+	{
+		const QStringList parts = v.toString().simplified().split(u' ', Qt::SkipEmptyParts);
+		if(parts.isEmpty() || parts.size() > 3)
+		{
+			return false;
+		}
+		for(const QString& part : parts)
+		{
+			if(part != u"normal"_s && part != u"fill"_s && part != u"stroke"_s && part != u"markers"_s)
+			{
+				return false;
+			}
+		}
+		setAttr(outAttrs, name, parts.join(u' '));
+		return true;
+	}
+	if(name == u"rx"_s || name == u"ry"_s)
+	{
+		if(!isSafeExportLength(v, true, false))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	return false;
+}
+
+bool parseExportInlineStyle(QStringView rawStyle,
+                            const QString& tag,
+                            QList<SvgAttr>& outAttrs,
+                            QList<ExportIdRef>& refs)
+{
+	if(rawStyle.size() > 4096)
+	{
+		return false;
+	}
+	if(rawStyle.contains(u"/*"_s) || rawStyle.contains(u"*/"_s)
+	   || rawStyle.contains(u'\\') || rawStyle.contains(u'@')
+	   || rawStyle.contains(u"!important"_s, Qt::CaseInsensitive)
+	   || rawStyle.contains(u"expression("_s, Qt::CaseInsensitive)
+	   || rawStyle.contains(u"javascript:"_s, Qt::CaseInsensitive)
+	   || rawStyle.contains(u"var("_s, Qt::CaseInsensitive))
+	{
+		return false;
+	}
+
+	const qsizetype len = rawStyle.size();
+	qsizetype pos = 0;
+	while(pos < len)
+	{
+		const qsizetype start = pos;
+		QChar quote{};
+		while(pos < len)
+		{
+			const QChar ch = rawStyle.at(pos);
+			if(quote.isNull())
+			{
+				if(ch == u'\'' || ch == u'"')
+				{
+					quote = ch;
+				}
+				else if(ch == u';')
+				{
+					break;
+				}
+				else if(ch == u'{' || ch == u'}')
+				{
+					return false;
+				}
+			}
+			else if(ch == quote)
+			{
+				quote = QChar{};
+			}
+			++pos;
+		}
+		if(!quote.isNull())
+		{
+			return false;
+		}
+		const QStringView decl = rawStyle.sliced(start, pos - start).trimmed();
+		if(pos < len && rawStyle.at(pos) == u';')
+		{
+			++pos;
+		}
+		if(decl.isEmpty())
+		{
+			continue;
+		}
+		const qsizetype colon = decl.indexOf(u':');
+		if(colon <= 0)
+		{
+			return false;
+		}
+		const QString prop = decl.sliced(0, colon).trimmed().toString().toLower();
+		const QStringView val = decl.sliced(colon + 1).trimmed();
+		if(val.isEmpty())
+		{
+			return false;
+		}
+		// Benign browser layout hints emitted by pele on <svg> or diagram elements: validate and omit.
+		if(prop == u"max-width"_s || prop == u"max-height"_s)
+		{
+			if(val != u"none" && !isSafeExportLength(val, true, false))
+			{
+				return false;
+			}
+			continue;
+		}
+		if((prop == u"width"_s || prop == u"height"_s) && tag == u"svg"_s)
+		{
+			if(val != u"auto" && !isSafeExportLength(val, true, false))
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"text-transform"_s)
+		{
+			if(val != u"none" && val != u"uppercase" && val != u"lowercase" && val != u"capitalize")
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"pointer-events"_s)
+		{
+			if(val != u"none" && val != u"auto" && val != u"all" && val != u"visiblePainted")
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"user-select"_s)
+		{
+			if(val != u"none" && val != u"auto" && val != u"text")
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"touch-action"_s)
+		{
+			if(val != u"none" && val != u"auto" && val != u"manipulation")
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"cursor"_s)
+		{
+			if(val != u"default" && val != u"pointer" && val != u"auto")
+			{
+				return false;
+			}
+			continue;
+		}
+		if(prop == u"white-space"_s)
+		{
+			if(val != u"normal" && val != u"nowrap" && val != u"pre" && val != u"pre-wrap")
+			{
+				return false;
+			}
+			continue;
+		}
+		// Promote safe SVG presentation properties to standalone attributes.
+		if(!validateExportPresentationAttr(prop, val, outAttrs, refs))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool validateExportGeometryAttr(const QString& tag,
+                                const QString& name,
+                                QStringView val,
+                                QList<SvgAttr>& outAttrs)
+{
+	const QStringView v = val.trimmed();
+	if(v.isEmpty())
+	{
+		return false;
+	}
+	if((tag == u"svg"_s || tag == u"marker"_s) && name == u"viewBox"_s)
+	{
+		if(!isSafeExportNumberList(v, 4, 4, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"svg"_s || tag == u"marker"_s) && name == u"preserveAspectRatio"_s)
+	{
+		if(!isSafePreserveAspectRatio(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString().simplified());
+		return true;
+	}
+	if(tag == u"svg"_s && name == u"version"_s)
+	{
+		if(v != u"1.1" && v != u"1.2" && v != u"2.0")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"svg"_s || tag == u"rect"_s) && (name == u"width"_s || name == u"height"_s))
+	{
+		if(!isSafeExportLength(v, true, false))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"svg"_s || tag == u"rect"_s) && (name == u"x"_s || name == u"y"_s))
+	{
+		if(!isSafeExportLength(v, true, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"circle"_s && (name == u"cx"_s || name == u"cy"_s || name == u"r"_s))
+	{
+		if(!isSafeExportLength(v, true, name != u"r"_s))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"ellipse"_s && (name == u"cx"_s || name == u"cy"_s || name == u"rx"_s || name == u"ry"_s))
+	{
+		if(!isSafeExportLength(v, true, name == u"cx"_s || name == u"cy"_s))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"line"_s || tag == u"linearGradient"_s)
+	   && (name == u"x1"_s || name == u"y1"_s || name == u"x2"_s || name == u"y2"_s))
+	{
+		if(!isSafeExportLength(v, true, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"radialGradient"_s
+	   && (name == u"cx"_s || name == u"cy"_s || name == u"r"_s || name == u"fx"_s || name == u"fy"_s || name == u"fr"_s))
+	{
+		if(!isSafeExportLength(v, true, name != u"r"_s && name != u"fr"_s))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"linearGradient"_s || tag == u"radialGradient"_s) && name == u"gradientUnits"_s)
+	{
+		if(v != u"userSpaceOnUse" && v != u"objectBoundingBox")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"linearGradient"_s || tag == u"radialGradient"_s) && name == u"gradientTransform"_s)
+	{
+		if(!isSafeExportTransform(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"linearGradient"_s || tag == u"radialGradient"_s) && name == u"spreadMethod"_s)
+	{
+		if(v != u"pad" && v != u"reflect" && v != u"repeat")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"stop"_s && name == u"offset"_s)
+	{
+		if(!isSafeExportOpacity(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"polyline"_s || tag == u"polygon"_s) && name == u"points"_s)
+	{
+		if(!isSafeExportNumberList(v, 2, 16384, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"path"_s && name == u"d"_s)
+	{
+		if(!isSafeExportPathData(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"path"_s && name == u"pathLength"_s)
+	{
+		const auto pl = parseExportNumber(v);
+		if(!pl.has_value() || *pl < 0.0)
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"text"_s || tag == u"tspan"_s)
+	   && (name == u"x"_s || name == u"y"_s || name == u"dx"_s || name == u"dy"_s))
+	{
+		if(!isSafeExportLength(v, true, true, true) && !isSafeExportNumberList(v, 1, 256, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"text"_s || tag == u"tspan"_s) && name == u"textLength"_s)
+	{
+		if(!isSafeExportLength(v, true, false, true))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if((tag == u"text"_s || tag == u"tspan"_s) && name == u"lengthAdjust"_s)
+	{
+		if(v != u"spacing" && v != u"spacingAndGlyphs")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(tag == u"marker"_s)
+	{
+		if(name == u"refX"_s || name == u"refY"_s)
+		{
+			if(v != u"left" && v != u"center" && v != u"right"
+			   && v != u"top" && v != u"bottom"
+			   && !isSafeExportLength(v, false, true))
+			{
+				return false;
+			}
+			setAttr(outAttrs, name, v.toString());
+			return true;
+		}
+		if(name == u"markerWidth"_s || name == u"markerHeight"_s)
+		{
+			if(!isSafeExportLength(v, false, false))
+			{
+				return false;
+			}
+			setAttr(outAttrs, name, v.toString());
+			return true;
+		}
+		if(name == u"orient"_s)
+		{
+			if(v != u"auto" && v != u"auto-start-reverse")
+			{
+				QStringView num = v;
+				if(num.endsWith(u"deg"_s, Qt::CaseInsensitive) || num.endsWith(u"rad"_s, Qt::CaseInsensitive))
+				{
+					num = num.chopped(3);
+				}
+				else if(num.endsWith(u"grad"_s, Qt::CaseInsensitive) || num.endsWith(u"turn"_s, Qt::CaseInsensitive))
+				{
+					num = num.chopped(4);
+				}
+				if(!parseExportNumber(num).has_value())
+				{
+					return false;
+				}
+			}
+			setAttr(outAttrs, name, v.toString());
+			return true;
+		}
+		if(name == u"markerUnits"_s)
+		{
+			if(v != u"strokeWidth" && v != u"userSpaceOnUse")
+			{
+				return false;
+			}
+			setAttr(outAttrs, name, v.toString());
+			return true;
+		}
+	}
+	if(tag == u"clipPath"_s && name == u"clipPathUnits"_s)
+	{
+		if(v != u"userSpaceOnUse" && v != u"objectBoundingBox")
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	if(name == u"transform"_s
+	   && (tag == u"svg"_s || tag == u"g"_s || tag == u"rect"_s || tag == u"circle"_s
+	       || tag == u"ellipse"_s || tag == u"line"_s || tag == u"polyline"_s
+	       || tag == u"polygon"_s || tag == u"path"_s || tag == u"text"_s
+	       || tag == u"tspan"_s || tag == u"clipPath"_s))
+	{
+		if(!isSafeExportTransform(v))
+		{
+			return false;
+		}
+		setAttr(outAttrs, name, v.toString());
+		return true;
+	}
+	return false;
+}
+
+void writeExportNode(const QList<ExportNode>& nodes, qsizetype idx, QXmlStreamWriter& writer)
+{
+	const ExportNode& node = nodes.at(idx);
+	if(node.isText)
+	{
+		writer.writeCharacters(node.text);
+		return;
+	}
+	if(idx == 0)
+	{
+		writer.writeDefaultNamespace(SvgNamespaceUri);
+		writer.writeStartElement(SvgNamespaceUri, u"svg"_s);
+	}
+	else
+	{
+		writer.writeStartElement(SvgNamespaceUri, node.tag);
+	}
+	for(const SvgAttr& attr : node.attrs)
+	{
+		writer.writeAttribute(attr.name, attr.value);
+	}
+	for(const qsizetype childIdx : node.children)
+	{
+		writeExportNode(nodes, childIdx, writer);
+	}
+	writer.writeEndElement();
+}
+
 } // namespace
 
 QString MermaidTheme::cacheKey() const
@@ -1580,6 +2896,280 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme)
 
 	// 7. Strip root font shorthand, ensure explicit font attributes, and prepend solid theme backdrop.
 	return finalizeRootSvg(withExpandedTspans, fontFamily, theme.bg).toUtf8();
+}
+
+std::optional<QByteArray> safeMermaidExport(const QByteArray& processed)
+{
+	if(processed.isEmpty() || processed.size() > MaxMermaidExportBytes || processed.contains('\0'))
+	{
+		return std::nullopt;
+	}
+	QStringDecoder decoder(QStringDecoder::Utf8);
+	const QString text = decoder.decode(processed);
+	if(decoder.hasError() || text.isEmpty() || hasForbiddenExportCodeUnits(text) || containsForbiddenExportMarkup(text))
+	{
+		return std::nullopt;
+	}
+
+	QXmlStreamReader xml(text);
+	xml.setNamespaceProcessing(true);
+	xml.setEntityExpansionLimit(1);
+	QList<ExportNode> nodes;
+	QList<qsizetype> stack;
+	QHash<QString, QString> definedIds;
+	QList<ExportIdRef> refs;
+	qsizetype elementCount = 0;
+	bool seenRoot = false;
+
+	while(!xml.atEnd())
+	{
+		const QXmlStreamReader::TokenType token = xml.readNext();
+		switch(token)
+		{
+		case QXmlStreamReader::StartDocument:
+		case QXmlStreamReader::EndDocument:
+		case QXmlStreamReader::Comment:
+			break;
+		case QXmlStreamReader::DTD:
+		case QXmlStreamReader::EntityReference:
+		case QXmlStreamReader::ProcessingInstruction:
+		case QXmlStreamReader::Invalid:
+			return std::nullopt;
+		case QXmlStreamReader::StartElement:
+		{
+			if(xml.isCDATA() || ++elementCount > MaxMermaidExportElements
+			   || stack.size() >= MaxMermaidExportDepth)
+			{
+				return std::nullopt;
+			}
+			const QStringView nsUri = xml.namespaceUri();
+			if(!nsUri.isEmpty() && nsUri != SvgNamespaceUri)
+			{
+				return std::nullopt;
+			}
+			for(const QXmlStreamNamespaceDeclaration& decl : xml.namespaceDeclarations())
+			{
+				const QStringView uri = decl.namespaceUri();
+				if(!decl.prefix().isEmpty() || (uri != SvgNamespaceUri && !uri.isEmpty()))
+				{
+					return std::nullopt;
+				}
+			}
+			const QString tag = xml.name().toString();
+			if(!isAllowedExportElement(tag))
+			{
+				return std::nullopt;
+			}
+			if(stack.isEmpty())
+			{
+				if(seenRoot || tag != u"svg"_s)
+				{
+					return std::nullopt;
+				}
+				seenRoot = true;
+			}
+
+			ExportNode node;
+			node.tag = tag;
+			const QXmlStreamAttributes xmlAttrs = xml.attributes();
+			if(xmlAttrs.size() > MaxMermaidExportAttrs)
+			{
+				return std::nullopt;
+			}
+			QSet<QString> seenAttrNames;
+			QString deferredStyle;
+			bool hasStyle = false;
+
+			for(const QXmlStreamAttribute& attr : xmlAttrs)
+			{
+				const QStringView attrNs = attr.namespaceUri();
+				const QString attrName = attr.name().toString();
+				const QString lowerName = attrName.toLower();
+				if(!attrNs.isEmpty())
+				{
+					if(attrNs == XmlNamespaceUri && attrName == u"space"_s)
+					{
+						const QStringView sp = attr.value().trimmed();
+						if(sp != u"preserve" && sp != u"default")
+						{
+							return std::nullopt;
+						}
+						if(seenAttrNames.contains(u"xml:space"_s))
+						{
+							return std::nullopt;
+						}
+						seenAttrNames.insert(u"xml:space"_s);
+						setAttr(node.attrs, u"xml:space"_s, sp.toString());
+						continue;
+					}
+					return std::nullopt;
+				}
+				if(!attr.prefix().isEmpty() || attrName.contains(u':'))
+				{
+					return std::nullopt;
+				}
+				if(lowerName.startsWith(u"on"_s) || lowerName == u"href"_s || lowerName == u"data-href"_s
+				   || lowerName == u"src"_s || lowerName == u"action"_s || lowerName == u"formaction"_s)
+				{
+					return std::nullopt;
+				}
+				if(seenAttrNames.contains(attrName))
+				{
+					return std::nullopt;
+				}
+				seenAttrNames.insert(attrName);
+
+				const QStringView attrVal = attr.value();
+				if(attrName == u"id"_s)
+				{
+					const QStringView idView = attrVal.trimmed();
+					if(!isValidExportId(idView))
+					{
+						return std::nullopt;
+					}
+					const QString idStr = idView.toString();
+					if(definedIds.contains(idStr))
+					{
+						return std::nullopt;
+					}
+					definedIds.insert(idStr, tag);
+					setAttr(node.attrs, u"id"_s, idStr);
+					continue;
+				}
+				if(attrName == u"class"_s || attrName == u"role"_s
+				   || attrName == u"data-id"_s || attrName == u"data-icon"_s
+				   || attrName == u"aria-roledescription"_s || attrName == u"aria-labelledby"_s
+				   || attrName == u"aria-describedby"_s || attrName == u"aria-hidden"_s)
+				{
+					if(!isSafeExportMetadataValue(attrVal))
+					{
+						return std::nullopt;
+					}
+					continue;
+				}
+				if(attrName == u"style"_s)
+				{
+					deferredStyle = attrVal.toString();
+					hasStyle = true;
+					continue;
+				}
+				if(validateExportGeometryAttr(tag, attrName, attrVal, node.attrs))
+				{
+					continue;
+				}
+				if(validateExportPresentationAttr(attrName, attrVal, node.attrs, refs))
+				{
+					continue;
+				}
+				return std::nullopt;
+			}
+
+			if(hasStyle && !parseExportInlineStyle(deferredStyle, tag, node.attrs, refs))
+			{
+				return std::nullopt;
+			}
+
+			const qsizetype nodeIdx = nodes.size();
+			if(!stack.isEmpty())
+			{
+				nodes[stack.back()].children.push_back(nodeIdx);
+			}
+			nodes.push_back(std::move(node));
+			stack.push_back(nodeIdx);
+			break;
+		}
+		case QXmlStreamReader::EndElement:
+			if(stack.isEmpty())
+			{
+				return std::nullopt;
+			}
+			stack.pop_back();
+			break;
+		case QXmlStreamReader::Characters:
+		{
+			if(xml.isCDATA())
+			{
+				return std::nullopt;
+			}
+			if(stack.isEmpty())
+			{
+				if(!xml.isWhitespace())
+				{
+					return std::nullopt;
+				}
+				break;
+			}
+			const QString chars = xml.text().toString();
+			const QString& parentTag = nodes.at(stack.back()).tag;
+			if(parentTag == u"text"_s || parentTag == u"tspan"_s
+			   || parentTag == u"title"_s || parentTag == u"desc"_s)
+			{
+				ExportNode textNode;
+				textNode.isText = true;
+				textNode.text = chars;
+				const qsizetype textIdx = nodes.size();
+				nodes[stack.back()].children.push_back(textIdx);
+				nodes.push_back(std::move(textNode));
+			}
+			else if(!xml.isWhitespace())
+			{
+				return std::nullopt;
+			}
+			break;
+		}
+		case QXmlStreamReader::NoToken:
+			break;
+		}
+	}
+
+	if(xml.hasError() || !seenRoot || !stack.isEmpty() || nodes.isEmpty())
+	{
+		return std::nullopt;
+	}
+
+	for(const ExportIdRef& ref : std::as_const(refs))
+	{
+		const auto it = definedIds.constFind(ref.id);
+		if(it == definedIds.cend())
+		{
+			return std::nullopt;
+		}
+		const QString& targetTag = it.value();
+		if(ref.kind == ExportRefKind::Marker && targetTag != u"marker"_s)
+		{
+			return std::nullopt;
+		}
+		if(ref.kind == ExportRefKind::ClipPath && targetTag != u"clipPath"_s)
+		{
+			return std::nullopt;
+		}
+		if(ref.kind == ExportRefKind::PaintServer
+		   && targetTag != u"linearGradient"_s && targetTag != u"radialGradient"_s)
+		{
+			return std::nullopt;
+		}
+	}
+
+	QByteArray out;
+	QXmlStreamWriter writer(&out);
+	writer.setAutoFormatting(false);
+	writeExportNode(nodes, 0, writer);
+	if(writer.hasError() || out.isEmpty() || out.size() > MaxMermaidExportBytes)
+	{
+		return std::nullopt;
+	}
+
+	QSvgRenderer probe;
+	if(!loadStaticSvgRenderer(probe, out, DiagramKind::Mermaid))
+	{
+		return std::nullopt;
+	}
+	const QSizeF size = resolveSvgLogicalSize(probe, {});
+	if(!size.isValid() || size.isEmpty())
+	{
+		return std::nullopt;
+	}
+	return out;
 }
 
 bool loadStaticSvgRenderer(QSvgRenderer& renderer, const QByteArray& bytes, DiagramKind kind)

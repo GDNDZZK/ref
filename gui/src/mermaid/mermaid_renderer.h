@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 class QPainter;
 class QRectF;
@@ -58,6 +59,11 @@ bool loadStaticSvgRenderer(QSvgRenderer& renderer, const QByteArray& bytes, Diag
 // Rewrites pele's CSS-variable/color-mix SVG output into standalone SVG attributes
 // compatible with QSvgRenderer and embeds a solid theme backdrop rectangle.
 QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme);
+
+// Structurally validates and re-serializes a post-processed Mermaid SVG into a safe
+// standalone static SVG (no DTD/entities, scripts, event handlers, external references,
+// animations, foreignObject, unknown namespaces, or arbitrary CSS).
+std::optional<QByteArray> safeMermaidExport(const QByteArray& processed);
 
 // Rasterizes a post-processed SVG to an ARGB32 premultiplied image at `dpr`,
 // bounded by MaxRasterDim on each edge.

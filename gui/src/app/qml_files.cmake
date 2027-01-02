@@ -59,6 +59,7 @@ set(REFGUI_APP_QML_NAMES
 	SessionDot.qml
 	ModalPopup.qml
 	ContextMenu.qml
+	ImageActions.qml
 	ThemedScrollBar.qml
 	Crossfade.qml
 	ToastHost.qml

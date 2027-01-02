@@ -297,6 +297,136 @@ private slots:
 		QVERIFY(seqImg.height() > 0);
 	}
 
+	void exportsSafeDiagramAndRaster()
+	{
+		// 1. Safe Mermaid SVG with marker, gradient, internal url(#id), xml:space, and root style hints.
+		const QByteArray safeProcessed = QByteArrayLiteral(
+			"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 100\" width=\"200\" height=\"100\" "
+			"class=\"pele-diagram\" role=\"graphics-document document\" aria-roledescription=\"flowchart\" "
+			"style=\"max-width:100%;height:auto;color:#1d1d1f;direction:ltr;font-family:Inter, sans-serif;text-transform:none\">"
+			"<rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"#ffffff\" />"
+			"<defs>"
+			"<marker id=\"arrow-head\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto\">"
+			"<path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#222222\" />"
+			"</marker>"
+			"<linearGradient id=\"node-grad\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\">"
+			"<stop offset=\"0%\" stop-color=\"#f1f1ef\" />"
+			"<stop offset=\"100%\" stop-color=\"#e7e7e4\" />"
+			"</linearGradient>"
+			"</defs>"
+			"<g data-id=\"A\" transform=\"translate(10, 10)\">"
+			"<rect x=\"0\" y=\"0\" width=\"80\" height=\"40\" rx=\"4\" ry=\"4\" fill=\"url(#node-grad)\" stroke=\"#c8c8c4\" />"
+			"<path d=\"M 80 20 L 140 20\" fill=\"none\" stroke=\"#222222\" stroke-width=\"1.5\" marker-end=\"url(#arrow-head)\" />"
+			"<text x=\"40\" y=\"24\" text-anchor=\"middle\" xml:space=\"preserve\" style=\"font-weight:bold;fill:#1d1d1f\">中文 &amp; 标签</text>"
+			"</g>"
+			"</svg>");
+		const std::optional<QByteArray> exported = safeMermaidExport(safeProcessed);
+		QVERIFY(exported.has_value());
+		const QString exportedText = QString::fromUtf8(*exported);
+		QVERIFY(exportedText.contains(u"<svg"_s));
+		QVERIFY(exportedText.contains(u"<marker"_s));
+		QVERIFY(exportedText.contains(u"marker-end=\"url(#arrow-head)\""_s));
+		QVERIFY(exportedText.contains(u"fill=\"url(#node-grad)\""_s));
+		QVERIFY(exportedText.contains(u"font-weight=\"bold\""_s));
+		QVERIFY(exportedText.contains(u"中文 &amp; 标签"_s));
+		QVERIFY(!exportedText.contains(u"style="_s));
+		QVERIFY(!exportedText.contains(u"<script"_s));
+		// 2. Reject dangerous payloads.
+		const QList<QByteArray> dangerousPayloads = {
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><script>alert(1)</script></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\" onload=\"alert(1)\"><rect width=\"10\" height=\"10\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" onclick=\"evil()\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><foreignObject width=\"10\" height=\"10\"><div>hi</div></foreignObject></svg>"),
+			QByteArrayLiteral("<!DOCTYPE svg [<!ENTITY x \"y\">]><svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><a href=\"https://example.com\"><rect width=\"10\" height=\"10\"/></a></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><image href=\"https://example.com/a.png\" width=\"10\" height=\"10\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"><animate attributeName=\"x\" from=\"0\" to=\"5\" dur=\"1s\"/></rect></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"url(https://evil.test/x#g)\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"url(#missing)\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><style>rect{fill:red}</style><rect width=\"10\" height=\"10\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" style=\"background-image:url(https://evil.test/x)\"/></svg>"),
+			QByteArrayLiteral("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://evil.test/ns\" viewBox=\"0 0 10 10\"><x:bad/></svg>"),
+		};
+		for(const QByteArray& bad : dangerousPayloads)
+		{
+			QVERIFY2(!safeMermaidExport(bad).has_value(), bad.constData());
+		}
+
+		// 3. 2x rasterization dimensions and corner pixel backdrop compositing (light and dark).
+		const QString transparentSvg =
+			u"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 320 180\" width=\"320\" height=\"180\">"
+			u"<rect x=\"100\" y=\"50\" width=\"120\" height=\"80\" fill=\"#356889\"/>"
+			u"</svg>"_s;
+		const MermaidRenderResult staticRes = prepareSvgPreview(transparentSvg);
+		QVERIFY2(staticRes.ok, qPrintable(staticRes.error));
+		QCOMPARE(staticRes.logicalSize, QSizeF(320.0, 180.0));
+
+		auto compositeAt2x = [&](const QColor& backdrop, QString& err) {
+			QImage img = rasterizeMermaidSvg(staticRes.svg, staticRes.logicalSize, 2.0, {}, &err, DiagramKind::StaticSvg);
+			if(img.isNull())
+			{
+				return img;
+			}
+			img.setDevicePixelRatio(1.0);
+			QPainter painter(&img);
+			painter.setCompositionMode(QPainter::CompositionMode_DestinationOver);
+			painter.fillRect(img.rect(), backdrop);
+			painter.end();
+			return img;
+		};
+
+		const QColor lightBg(u"#fafaf9"_s);
+		QString lightErr;
+		const QImage lightImg = compositeAt2x(lightBg, lightErr);
+		QVERIFY2(!lightImg.isNull(), qPrintable(lightErr));
+		QCOMPARE(lightImg.size(), QSize(640, 360));
+		QCOMPARE(lightImg.pixelColor(2, 2), lightBg);
+		QCOMPARE(lightImg.pixelColor(637, 357), lightBg);
+		QCOMPARE(lightImg.pixelColor(320, 180), QColor(0x35, 0x68, 0x89));
+
+		const QColor darkBg(u"#16171a"_s);
+		QString darkErr;
+		const QImage darkImg = compositeAt2x(darkBg, darkErr);
+		QVERIFY2(!darkImg.isNull(), qPrintable(darkErr));
+		QCOMPARE(darkImg.size(), QSize(640, 360));
+		QCOMPARE(darkImg.pixelColor(2, 2), darkBg);
+		QCOMPARE(darkImg.pixelColor(637, 357), darkBg);
+		QCOMPARE(darkImg.pixelColor(320, 180), QColor(0x35, 0x68, 0x89));
+
+		// 4. Oversized diagram (> 4096 max edge at 2x) scales down proportionally.
+		const QByteArray hugeSvg = QByteArrayLiteral(
+			"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 3000 1500\" width=\"3000\" height=\"1500\">"
+			"<rect x=\"0\" y=\"0\" width=\"3000\" height=\"1500\" fill=\"#ffffff\"/>"
+			"</svg>");
+		QVERIFY(safeMermaidExport(hugeSvg).has_value());
+		QString hugeErr;
+		const QImage hugeImg = rasterizeMermaidSvg(hugeSvg, QSizeF(3000.0, 1500.0), 2.0, {}, &hugeErr, DiagramKind::Mermaid);
+		QVERIFY2(!hugeImg.isNull(), qPrintable(hugeErr));
+		QCOMPARE(hugeImg.size(), QSize(4096, 2048));
+		// 5. Real Mermaid diagrams from pele pass safeMermaidExport when the bundle is embedded.
+		MermaidRenderer renderer;
+		if(renderer.isAvailable())
+		{
+			for(const MermaidTheme& theme : {lightTheme(), darkTheme()})
+			{
+				const MermaidRenderResult flow = renderer.renderSync(u"flowchart TD\n  A[开始] --> B[结束]"_s, theme);
+				QVERIFY2(flow.ok, qPrintable(flow.error));
+				const std::optional<QByteArray> flowSafe = safeMermaidExport(flow.svg);
+				QVERIFY(flowSafe.has_value());
+				QVERIFY(QString::fromUtf8(*flowSafe).contains(u"开始"_s));
+				QVERIFY(!flowSafe->contains("style="));
+				const QImage flowImg = rasterizeMermaidSvg(*flowSafe, flow.logicalSize, 2.0, {});
+				QVERIFY(!flowImg.isNull());
+
+				const MermaidRenderResult seq = renderer.renderSync(u"sequenceDiagram\n  Alice->>Bob: 你好"_s, theme);
+				QVERIFY2(seq.ok, qPrintable(seq.error));
+				const std::optional<QByteArray> seqSafe = safeMermaidExport(seq.svg);
+				QVERIFY(seqSafe.has_value());
+				QVERIFY(QString::fromUtf8(*seqSafe).contains(u"你好"_s));
+			}
+		}
+	}
+
 	void returnsErrorOnInvalidSyntax()
 	{
 		MermaidRenderer renderer;

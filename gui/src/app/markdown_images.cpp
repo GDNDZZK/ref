@@ -415,6 +415,41 @@ QString MarkdownDocument::inlineImageTip(const QString& link) const
 	return {};
 }
 
+QVariantMap MarkdownDocument::inlineImageForExport(const QString& link, QQuickItem* view) const
+{
+	if(link.isEmpty() || !view || !m_enabled || m_streaming || !m_textDocument
+	   || !m_importedPreview || m_imageContext.isEmpty() || m_imageContext != m_importedImageContext)
+	{
+		return {};
+	}
+	const QString sessionId = m_imageContext.value(u"sessionId"_s).toString();
+	if(sessionId.isEmpty())
+	{
+		return {};
+	}
+	const QRectF visible = previewVisibleRect(view);
+	if(visible.isEmpty())
+	{
+		return {};
+	}
+	for(const auto& span : std::as_const(m_images))
+	{
+		if(span.link != link)
+		{
+			continue;
+		}
+		if(span.thumbnail.isNull() || !span.error.isEmpty() || !span.cursor.hasSelection()
+		   || !intersectsImage(span.cursor, visible))
+		{
+			return {};
+		}
+		QVariantMap out = span.picture;
+		out.insert(u"sessionId"_s, sessionId);
+		return out;
+	}
+	return {};
+}
+
 bool MarkdownDocument::activateInlineImage(const QString& link)
 {
 	if(inlineImageTip(link).isEmpty())

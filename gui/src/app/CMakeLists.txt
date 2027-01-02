@@ -25,6 +25,8 @@ qt_add_qml_module(ref-gui
 		composer_model_type.h
 		floating_ball_helper.cpp
 		floating_ball_helper.h
+		image_export.cpp
+		image_export.h
 		smooth_wheel_item.h
 		line_view_document.cpp
 		line_view_document.h

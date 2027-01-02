@@ -12,11 +12,18 @@ Item {
 	property var images: []
 	property int currentIndex: -1
 	property int retrySerial: 0
-	onImageChanged: retrySerial = 0
+	onImageChanged: {
+		retrySerial = 0
+		imageActions.cancel(lightbox)
+	}
 	property var previewSession: null
 	property bool previewsAllowed: false
 	property string viewTicket: ""
-	onViewTicketChanged: retrySerial = 0
+	onViewTicketChanged: {
+		retrySerial = 0
+		imageActions.cancel(lightbox)
+	}
+	onSessionIdChanged: imageActions.cancel(lightbox)
 	readonly property string previewToken: previewsAllowed && previewSession && previewSession.previewsReady
 		&& image && image.preview && visible && Window.window && Window.window.visible && Window.window.visibility !== Window.Minimized
 		? image.token : ""
@@ -106,6 +113,7 @@ Item {
 	}
 
 	function open(session, picture, list) {
+		imageActions.cancel(lightbox)
 		if (session !== sessionId)
 			image = null // never request the old image ID from the new session
 		sessionId = session
@@ -148,6 +156,7 @@ Item {
 	}
 
 	function prev() {
+		imageActions.cancel(lightbox)
 		if (images.length <= 1)
 			return
 		currentIndex = (currentIndex - 1 + images.length) % images.length
@@ -156,6 +165,7 @@ Item {
 	}
 
 	function next() {
+		imageActions.cancel(lightbox)
 		if (images.length <= 1)
 			return
 		currentIndex = (currentIndex + 1) % images.length
@@ -164,6 +174,7 @@ Item {
 	}
 
 	function close() {
+		imageActions.cancel(lightbox)
 		if (image === null)
 			return
 		image = null
@@ -186,7 +197,76 @@ Item {
 			return true
 		if (nextButton.visible && nextButton.contains(lightbox.mapToItem(nextButton, p)))
 			return true
+		if (exportStatusPill.visible && exportStatusPill.contains(lightbox.mapToItem(exportStatusPill, p)))
+			return true
 		return false
+	}
+
+	function pointInPaintedImage(stageX, stageY) {
+		if (lightbox.isMermaidSource) {
+			return mermaidSvg.ready && stage.width > 0 && stage.height > 0
+				&& stageX >= 0 && stageX <= stage.width && stageY >= 0 && stageY <= stage.height
+		}
+		if (picture.status !== Image.Ready)
+			return false
+		const pw = picture.paintedWidth * lightbox.zoom
+		const ph = picture.paintedHeight * lightbox.zoom
+		if (pw <= 0 || ph <= 0)
+			return false
+		const rx = (stage.width - pw) / 2
+		const ry = (stage.height - ph) / 2
+		return stageX >= rx && stageX <= rx + pw && stageY >= ry && stageY <= ry + ph
+	}
+
+	function currentExportSource() {
+		if (!lightbox.shown || !lightbox.image || !imageActions.available)
+			return null
+		const current = lightbox.image
+		const name = current.name ? String(current.name) : ""
+		if (lightbox.isMermaidSource) {
+			if (!mermaidSvg.ready || mermaidSvg.sourceUrl === "")
+				return null
+			const bg = lightbox.hasSvgBackdrop
+				? lightbox.svgBackdropColor.toString()
+				: (current.background ? String(current.background) : Theme.background.toString())
+			return {
+				sourceUrl: mermaidSvg.sourceUrl,
+				name: name,
+				background: bg
+			}
+		}
+		if (picture.status !== Image.Ready)
+			return null
+		if (lightbox.isExternalSource) {
+			return {
+				sourceUrl: String(current.sourceUrl),
+				name: name
+			}
+		}
+		if (current.preview === true) {
+			if (!lightbox.sessionId || !current.id || !lightbox.viewTicket)
+				return null
+			return {
+				sessionId: lightbox.sessionId,
+				id: String(current.id),
+				name: name,
+				preview: true,
+				token: String(current.token ?? ""),
+				revision: current.revision,
+				viewTicket: lightbox.viewTicket
+			}
+		}
+		if (!lightbox.sessionId || !current.id || attachment.errorCode !== "")
+			return null
+		return {
+			sessionId: lightbox.sessionId,
+			id: String(current.id),
+			name: name,
+			preview: false,
+			cacheGeneration: attachment.cacheGeneration,
+			sessionGeneration: attachment.sessionGeneration,
+			messageGeneration: attachment.messageGeneration
+		}
 	}
 
 	anchors.fill: parent
@@ -196,7 +276,14 @@ Item {
 
 	Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 
-	Keys.onEscapePressed: close()
+	Keys.onEscapePressed: event => {
+		if (imageActions.menuOpen) {
+			imageActions.closeMenu()
+			event.accepted = true
+			return
+		}
+		close()
+	}
 	Keys.onLeftPressed: prev()
 	Keys.onRightPressed: next()
 	Keys.onPressed: event => {
@@ -420,6 +507,29 @@ Item {
 					lastX = pt.x
 					lastY = pt.y
 				}
+				onClicked: mouse => {
+					if (mouse.button !== Qt.RightButton)
+						return
+					if (pinchHandler.active || lightbox.pointOverControls(panArea.mapToItem(lightbox, mouse.x, mouse.y)))
+						return
+					if (!viewport.contains(panArea.mapToItem(viewport, mouse.x, mouse.y)))
+						return
+					if (!lightbox.pointInPaintedImage(mouse.x, mouse.y))
+						return
+					const source = lightbox.currentExportSource()
+					if (!source)
+						return
+					const capturedIndex = lightbox.currentIndex
+					const capturedImage = lightbox.image
+					const capturedSessionId = lightbox.sessionId
+					const capturedTicket = lightbox.viewTicket
+					imageActions.openAt(lightbox, panArea.mapToItem(lightbox, mouse.x, mouse.y), source, () => {
+						if (!lightbox.shown || lightbox.image !== capturedImage || lightbox.currentIndex !== capturedIndex
+							|| lightbox.sessionId !== capturedSessionId || lightbox.viewTicket !== capturedTicket)
+							return false
+						return lightbox.isMermaidSource ? mermaidSvg.ready : picture.status === Image.Ready
+					})
+				}
 				onDoubleClicked: mouse => {
 					if (mouse.button !== Qt.LeftButton)
 						return
@@ -588,5 +698,36 @@ Item {
 		iconName: "close"
 		Accessible.name: qsTr("Close")
 		onClicked: lightbox.close()
+	}
+
+	Rectangle {
+		id: exportStatusPill
+		objectName: "lightboxExportStatus"
+		z: 10
+		visible: lightbox.shown && (imageActions.errorText !== "" || imageActions.noticeText !== "")
+		anchors { horizontalCenter: parent.horizontalCenter; bottom: zoomToolbar.top; bottomMargin: 10 }
+		width: Math.min(parent.width - 2 * lightbox.navMargin, exportStatusText.implicitWidth + 24)
+		height: Math.max(28, exportStatusText.implicitHeight + 10)
+		radius: height / 2
+		color: Theme.surface
+		border.color: imageActions.errorText !== "" ? Theme.danger : Theme.border
+
+		Text {
+			id: exportStatusText
+			objectName: "lightboxExportStatusText"
+			textFormat: Text.PlainText
+			anchors.centerIn: parent
+			width: Math.min(implicitWidth, parent.width - 20)
+			elide: Text.ElideRight
+			text: imageActions.errorText !== "" ? imageActions.errorText : imageActions.noticeText
+			color: imageActions.errorText !== "" ? Theme.dangerText : Theme.text
+			font.pixelSize: Theme.smallFontSize
+		}
+	}
+
+	ImageActions {
+		id: imageActions
+		overLightbox: true
+		onMenuClosed: if (lightbox.shown) lightbox.forceActiveFocus()
 	}
 }

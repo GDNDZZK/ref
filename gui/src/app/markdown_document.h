@@ -112,6 +112,7 @@ public:
 	Q_INVOKABLE void resizeImages(qreal width);
 	Q_INVOKABLE bool activateInlineImage(const QString& link);
 	Q_INVOKABLE QString inlineImageTip(const QString& link) const;
+	Q_INVOKABLE QVariantMap inlineImageForExport(const QString& link, QQuickItem* view) const;
 	Q_INVOKABLE QString copyText(int start, int end) const;
 	Q_INVOKABLE void previewRetrying(const QString& id);
 	Q_INVOKABLE void trackPosition(int position);
