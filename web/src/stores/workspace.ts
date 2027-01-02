@@ -8,7 +8,6 @@
 import { defineStore } from 'pinia'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { clamp } from '../clamp.ts'
-import { crossfade } from '../composables/crossfade.ts'
 import { emitDraftRestored } from '../composer/draftBus.ts'
 import { translate } from '../i18n/index.ts'
 import { ChatSession } from '../model/chatSession.ts'
@@ -149,9 +148,13 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   let openChain: Promise<void> = Promise.resolve()
   let latestOpen = 0
   let latestOpenTarget: string | undefined
+  let connectionEpoch = 0
+  let pendingEnterSplit = 0
+  let opening: { id: string; mine: number; epoch: number; session: ChatSession } | undefined
+  const watchedTiles = new Set<ChatSession>()
+  const tileJobs = new Map<ChatSession, Promise<void>>()
+  const syncedEpoch = new WeakMap<ChatSession, number>()
   const goneListeners = new Set<(id: string) => void>()
-  const attachingTiles = new Set<string>() // tiles whose first Attach has not been answered yet
-  const detachingTiles = new Set<string>()
   const pendingRestoreOrderIds = new Set<string>()
   let historySerial = 0
   let sidebarHistorySerial = 0
@@ -296,6 +299,10 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     () => connection.state,
     (next, prev) => {
       if (prev !== 'open' || next === 'open') return
+      connectionEpoch++
+      opening = undefined
+      pendingEnterSplit = 0
+      tileJobs.clear()
       invalidateResolvedSessions()
       for (const session of chats.values()) suspendImages(session)
     },
@@ -508,18 +515,172 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     return false
   }
 
+  function enqueueOpen(task: () => Promise<void>): Promise<void> {
+    const settle = () => undefined
+    const run = openChain.then(task)
+    openChain = run.then(settle, settle)
+    return run
+  }
+
+  function throwFirstRejected(results: readonly PromiseSettledResult<void>[]): void {
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+    }
+  }
+  }
+
+  function isCurrentConnection(epoch: number): boolean {
+    return epoch === connectionEpoch && connection.state === 'open'
+  }
+
+  function isCurrentOpen(session: ChatSession, mine: number, epoch: number): boolean {
+    return mine === latestOpen && chats.get(session.id) === session && isCurrentConnection(epoch)
+  }
+
+  function isProtectedOpening(session: ChatSession): boolean {
+    return opening?.session === session
+  }
+
+  function isCurrentSession(session: ChatSession): boolean {
+    return currentId.value === session.id && chats.get(session.id) === session
+  }
+
+  function isSplitWanted(session: ChatSession): boolean {
+    return (
+      mode.value === 'split' &&
+      chats.get(session.id) === session &&
+      !isCurrentSession(session) &&
+      !isProtectedOpening(session) &&
+      tileIds.value.includes(session.id)
+    )
+  }
+
+  function isSplitRetained(session: ChatSession): boolean {
+    return (
+      mode.value === 'split' &&
+      chats.get(session.id) === session &&
+      !isCurrentSession(session) &&
+      !isProtectedOpening(session) &&
+      allSplitTileIds.value.includes(session.id)
+    )
+  }
+
+  function isTimeoutError(error: unknown): boolean {
+    return error instanceof RefError && error.code === 'session_rpc_timeout'
+  }
+
+  async function waitTileJob(session: ChatSession): Promise<void> {
+    while (true) {
+      const existing = tileJobs.get(session)
+      if (!existing) return
+      await existing.catch(() => undefined)
+    }
+  }
+
+  async function detachTracked(session: ChatSession, epoch: number): Promise<void> {
+    await waitTileJob(session)
+    if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+    if (isCurrentSession(session) || isProtectedOpening(session)) return
+    if (session.attachment === 'detached') {
+      watchedTiles.delete(session)
+      syncedEpoch.delete(session)
+      return
+    }
+    let job!: Promise<void>
+    job = (async () => {
+      try {
+        if (
+          !isCurrentConnection(epoch) ||
+          chats.get(session.id) !== session ||
+          isCurrentSession(session) ||
+          isProtectedOpening(session) ||
+          session.attachment === 'detached'
+        ) {
+          return
+        }
+        await session.detach()
+        if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
+          watchedTiles.delete(session)
+          syncedEpoch.delete(session)
+        }
+      } finally {
+        if (tileJobs.get(session) === job) tileJobs.delete(session)
+      }
+    })()
+    tileJobs.set(session, job)
+    await job
+  }
+
+  async function cleanupAfterLeavingSplit(
+    kept: ChatSession | undefined,
+    previous: ChatSession | undefined,
+    epoch: number,
+  ): Promise<void> {
+    if (!isCurrentConnection(epoch)) return
+    const toDetach = new Set<ChatSession>()
+    for (const candidate of watchedTiles) {
+      if (candidate !== kept && chats.get(candidate.id) === candidate) toDetach.add(candidate)
+    }
+    if (previous && previous !== kept && chats.get(previous.id) === previous) {
+      toDetach.add(previous)
+    }
+    const tasks: Promise<void>[] = [
+      connection.getApi().watchAll(false).then(() => undefined),
+      ...[...toDetach].map((candidate) => detachTracked(candidate, epoch)),
+    ]
+    const results = await Promise.allSettled(tasks)
+    for (const result of results) {
+      if (result.status === 'rejected') notices.pushError(result.reason)
+    }
+  }
+
+  async function finishOpen(
+    session: ChatSession,
+    mine: number,
+    acquired: boolean,
+    committed: boolean,
+  ): Promise<void> {
+    const active = opening
+    const isMine = active !== undefined && active.session === session && active.mine === mine
+    const epoch = isMine ? active.epoch : -1
+    try {
+      if (
+        !committed &&
+        isMine &&
+        acquired &&
+        isCurrentConnection(epoch) &&
+        chats.get(session.id) === session &&
+        !isCurrentSession(session) &&
+        session.attachment === 'foreground'
+      ) {
+        await session.detach()
+        if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
+          syncedEpoch.delete(session)
+        }
+      }
+    } finally {
+      if (isMine && opening === active) opening = undefined
+    }
+    if (!committed && isMine && isCurrentConnection(epoch) && mode.value === 'split') {
+      if (chats.get(session.id) === session && isSplitWanted(session)) {
+        await ensureTile(session)
+      }
+      void syncTiles().catch(notices.pushError)
+    }
+  }
+
   // Focuses or switches the zoomed tile to a live session in observer split view without foreground attach.
   async function openReadonly(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
-    if (mine !== latestOpen) return
+    const epoch = connectionEpoch
+    if (mine !== latestOpen || !isCurrentConnection(epoch)) return
     if (!live.value.some((session) => session.id === id)) return
     if (!tileIds.value.includes(id)) splitFilter.value = 'all'
     if (!tileIds.value.includes(id)) return
-    await syncTiles()
-    if (mine !== latestOpen) return
     const session = chat(id)
-    if (session.attachment === 'detached') await session.attach(false)
-    if (mine !== latestOpen) return
-    if (!(await applyJumpTarget(session, target, mine, false))) return
+    await ensureTile(session)
+    if (!isCurrentOpen(session, mine, epoch)) return
+    if (target && !(await applyJumpTarget(session, target, mine, epoch))) return
+    if (!isCurrentOpen(session, mine, epoch)) return
     tileFocusId.value = id
     if (zoomedId.value !== undefined) zoomedId.value = id
   }
@@ -530,103 +691,162 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   function openSession(id: string, target?: SessionJumpTarget): Promise<void> {
     const mine = ++latestOpen
     latestOpenTarget = id
-    const run = openChain.then(() => {
+    const queuedEpoch = connectionEpoch
+    return enqueueOpen(async () => {
+      if (mine !== latestOpen) return
+      if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
+        throw new RefError('not connected')
+      }
       if (connection.readonly) return openReadonly(id, mine, target)
       return mode.value === 'split' ? openFromSplit(id, mine, target) : openOne(id, mine, target)
     })
-    openChain = run.catch(() => undefined)
-    return run
   }
 
   async function applyJumpTarget(
     session: ChatSession,
-    target: SessionJumpTarget | undefined,
+    target: SessionJumpTarget,
     mine: number,
-    detachOnCancel: boolean,
+    epoch: number,
   ): Promise<boolean> {
-    if (!target) return true
-    const seq = await session.resolveMessageSeq(target)
-    if (mine !== latestOpen) {
-      session.consumePendingScrollSeq()
-      if (detachOnCancel) {
-        const stillWanted = session.id === latestOpenTarget || session.id === currentId.value
-        if (!stillWanted) await session.detach()
-      }
-      return false
-    }
-    if (seq === undefined) return true
-    session.requestScrollToSeq(seq)
+    const stillWanted = () => isCurrentOpen(session, mine, epoch)
+    let setPending = false
     try {
-      await session.jumpToMessage(seq + 1)
+      const seq = await session.resolveMessageSeq(target, stillWanted)
+      if (!stillWanted()) return false
+      if (seq === undefined) return true
+      session.requestScrollToSeq(seq)
+      setPending = true
+      await session.jumpToMessage(seq + 1, stillWanted)
+      if (!stillWanted()) {
+        session.consumePendingScrollSeq()
+        return false
+      }
+      if (seq < session.loadedStart || seq >= session.loadedEnd) {
+        session.consumePendingScrollSeq()
+      }
+      return true
     } catch (error) {
-      session.consumePendingScrollSeq()
+      if (setPending) session.consumePendingScrollSeq()
+      if (isTimeoutError(error)) {
+        if (!stillWanted()) return false
+        notices.pushError(error)
+        return true
+      }
       throw error
     }
-    if (mine !== latestOpen) {
-      session.consumePendingScrollSeq()
-      if (detachOnCancel) {
-        const stillWanted = session.id === latestOpenTarget || session.id === currentId.value
-        if (!stillWanted) await session.detach()
-      }
-      return false
-    }
-    if (seq < session.loadedStart || seq >= session.loadedEnd) {
-      session.consumePendingScrollSeq()
-    }
-    return true
   }
 
   async function openOne(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
-    if (mine !== latestOpen) return // a later click replaced this one before it began
+    const epoch = connectionEpoch
+    if (mine !== latestOpen || !isCurrentConnection(epoch)) return
     const session = chat(id)
     const alreadyCurrent =
       currentId.value === id &&
       mode.value === 'single' &&
       session.attachment === 'foreground' &&
-      session.loaded
-    if (!alreadyCurrent) {
-      await attachUndeferred(id, () => session.attach(true))
-      if (mine !== latestOpen) {
-        const stillWanted = id === latestOpenTarget || id === currentId.value
-        if (!stillWanted) await session.detach()
+      session.loaded &&
+      !deferred.has(id)
+    opening = { id, mine, epoch, session }
+    let acquired = false
+    let committed = false
+    let hasPrimaryError = false
+    try {
+      await waitTileJob(session)
+      if (!isCurrentOpen(session, mine, epoch)) return
+      if (!alreadyCurrent) {
+        await attachUndeferred(id, () => session.attach(true))
+        acquired = true
+        if (!isCurrentOpen(session, mine, epoch)) return
+        if (session.attachment !== 'foreground') {
+          throw new RefError('Session is not attached in the foreground')
+        }
+        watchedTiles.delete(session)
+        syncedEpoch.set(session, epoch)
+      }
+      if (session.info?.live) showInfo(session.info)
+      if (target && !(await applyJumpTarget(session, target, mine, epoch))) return
+      if (!isCurrentOpen(session, mine, epoch)) return
+      if (session.attachment !== 'foreground') {
+        throw new RefError('Session is not attached in the foreground')
+      }
+      if (alreadyCurrent) {
+        committed = true
         return
       }
+      const previousId = currentId.value
+      const previous = previousId !== undefined && previousId !== id ? chats.get(previousId) : undefined
+      currentId.value = id
+      committed = true
+      if (previous && previous !== session && previous.attachment !== 'detached') {
+        try {
+          await detachTracked(previous, epoch)
+        } catch (error) {
+          notices.pushError(error)
+        }
+      }
+    } catch (error) {
+      hasPrimaryError = true
+      throw error
+    } finally {
+      try {
+        await finishOpen(session, mine, acquired, committed)
+      } catch (cleanupError) {
+        if (hasPrimaryError) notices.pushError(cleanupError)
+        else throw cleanupError
+      }
     }
-    if (session.info?.live) showInfo(session.info)
-    if (!(await applyJumpTarget(session, target, mine, !alreadyCurrent))) return
-    if (alreadyCurrent) return
-    const previousId = currentId.value
-    await crossfade(() => (currentId.value = id), 'standard')
-    if (previousId === undefined || previousId === id) return
-    await chat(previousId).detach()
   }
 
   async function openFromSplit(id: string, mine: number, target?: SessionJumpTarget): Promise<void> {
-    if (mine !== latestOpen) return
+    const epoch = connectionEpoch
+    if (mine !== latestOpen || !isCurrentConnection(epoch)) return
     const session = chat(id)
-    // A view that waited for the offer loads again as it attaches: its state is from before the stop.
-    if (deferred.has(id)) await attachUndeferred(id, () => session.attach(true))
-    else if (session.attachment !== 'foreground') await session.setForeground(true)
-    if (mine !== latestOpen) {
-      const stillWanted = id === latestOpenTarget || id === currentId.value
-      if (!stillWanted) await session.detach()
-      return
+    opening = { id, mine, epoch, session }
+    let acquired = false
+    let committed = false
+    let hasPrimaryError = false
+    try {
+      await waitTileJob(session)
+      if (!isCurrentOpen(session, mine, epoch)) return
+      // A view that waited for the offer loads again as it attaches: its state is from before the stop.
+      if (deferred.has(id)) {
+        await attachUndeferred(id, () => session.attach(true))
+        acquired = true
+      } else if (session.attachment !== 'foreground') {
+        await session.setForeground(true)
+        acquired = true
+      }
+      if (!isCurrentOpen(session, mine, epoch)) return
+      if (session.attachment !== 'foreground') {
+        throw new RefError('Session is not attached in the foreground')
+      }
+      watchedTiles.delete(session)
+      syncedEpoch.set(session, epoch)
+      if (session.info?.live) showInfo(session.info)
+      if (target && !(await applyJumpTarget(session, target, mine, epoch))) return
+      if (!isCurrentOpen(session, mine, epoch)) return
+      if (session.attachment !== 'foreground') {
+        throw new RefError('Session is not attached in the foreground')
+      }
+      const previousId = currentId.value
+      const previous = previousId !== undefined && previousId !== id ? chats.get(previousId) : undefined
+      currentId.value = id
+      mode.value = 'single'
+      zoomedId.value = undefined
+      tileFocusId.value = undefined
+      committed = true
+      await cleanupAfterLeavingSplit(session, previous, epoch)
+    } catch (error) {
+      hasPrimaryError = true
+      throw error
+    } finally {
+      try {
+        await finishOpen(session, mine, acquired, committed)
+      } catch (cleanupError) {
+        if (hasPrimaryError) notices.pushError(cleanupError)
+        else throw cleanupError
+      }
     }
-    if (session.info?.live) showInfo(session.info)
-    if (!(await applyJumpTarget(session, target, mine, true))) return
-    const previousId = currentId.value
-    currentId.value = id
-    mode.value = 'single'
-    zoomedId.value = undefined
-    tileFocusId.value = undefined
-    await connection.getApi().watchAll(false)
-    const others = [...chats.values()].filter(
-      (candidate) =>
-        candidate !== session &&
-        (candidate.attachment === 'watching' ||
-          (candidate.id === previousId && candidate.attachment !== 'detached')),
-    )
-    await Promise.all(others.map((candidate) => candidate.detach()))
   }
 
   async function newSession(options: NewSessionOptions = {}): Promise<string> {
@@ -648,19 +868,26 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       if (zoomedId.value) unzoom()
       return
     }
+    const epoch = connectionEpoch
     if (mode.value === 'split') {
       if (zoomedId.value) unzoom()
       const previousId = currentId.value
       if (!previousId) return
-      if (chat(previousId).attachment !== 'detached') await chat(previousId).detach()
+      const previous = chats.get(previousId)
       currentId.value = undefined
-      await syncTiles()
+      if (previous && previous.attachment !== 'detached' && isCurrentConnection(epoch)) {
+        await detachTracked(previous, epoch)
+      }
+      if (isCurrentConnection(epoch) && mode.value === 'split') await syncTiles()
       return
     }
     const previousId = currentId.value
     if (!previousId) return
-    await crossfade(() => (currentId.value = undefined), 'standard')
-    await chat(previousId).detach()
+    const previous = chats.get(previousId)
+    currentId.value = undefined
+    if (previous && previous.attachment !== 'detached' && isCurrentConnection(epoch)) {
+      await detachTracked(previous, epoch)
+    }
   }
 
   // A session is gone (closed here, by another client, or by the backend). When it was the open one in
@@ -671,16 +898,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   async function discard(id: string): Promise<void> {
-    const known = chats.has(id) || live.value.some((session) => session.id === id)
+    const session = chats.get(id)
+    const known = session !== undefined || live.value.some((entry) => entry.id === id)
     if (!known) return // already handled: the closed event and the response of Close both end here
-    if (latestOpenTarget === id) {
+    if (latestOpenTarget === id || opening?.id === id) {
       latestOpen++
       latestOpenTarget = undefined
     }
-    chats.get(id)?.dispose()
-    chats.delete(id)
+    if (session) {
+      if (opening?.session === session) opening = undefined
+      watchedTiles.delete(session)
+      tileJobs.delete(session)
+      syncedEpoch.delete(session)
+      chats.delete(id)
+      session.dispose()
+    }
+    deferred.delete(id)
     for (const listener of goneListeners) listener(id)
-    live.value = live.value.filter((session) => session.id !== id)
+    live.value = live.value.filter((entry) => entry.id !== id)
     if (!connection.readonly) {
       if (historyAtTop.value) {
         void refreshAllHistory().catch(notices.pushError)
@@ -690,6 +925,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
     }
     if (zoomedId.value === id) zoomedId.value = undefined
+    if (tileFocusId.value === id) tileFocusId.value = undefined
     if (currentId.value !== id) return
     currentId.value = undefined
     if (mode.value === 'split') return
@@ -1273,69 +1509,284 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     await Promise.all([refreshHistory(), refreshSidebarHistory()])
   }
 
+  async function ensureTile(session: ChatSession): Promise<void> {
+    const epoch = connectionEpoch
+    const existing = tileJobs.get(session)
+    if (existing) {
+      let failed: unknown
+      let didFail = false
+      try {
+        await existing
+      } catch (error) {
+        failed = error
+        didFail = true
+      }
+      if (!isCurrentConnection(epoch)) return
+      if (didFail) {
+        if (session.attachment === 'watching' && isSplitWanted(session)) {
+          watchedTiles.add(session)
+          return
+        }
+        throw failed
+      }
+    }
+    if (!isCurrentConnection(epoch) || !isSplitWanted(session)) return
+    if (session.attachment === 'watching') {
+      watchedTiles.add(session)
+      return
+    }
+    if (session.attachment !== 'detached') return
+
+    let job!: Promise<void>
+    job = (async () => {
+      try {
+        if (!isCurrentConnection(epoch) || !isSplitWanted(session) || session.attachment !== 'detached') {
+          return
+        }
+        await session.attach(false)
+        if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+        if (session.attachment !== 'watching') return
+        watchedTiles.add(session)
+        syncedEpoch.set(session, epoch)
+        if (isProtectedOpening(session) || isCurrentSession(session)) return
+        if (!isSplitRetained(session)) {
+          await session.detach()
+          if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
+            watchedTiles.delete(session)
+            syncedEpoch.delete(session)
+          }
+        }
+      } finally {
+        if (tileJobs.get(session) === job) tileJobs.delete(session)
+      }
+    })()
+    tileJobs.set(session, job)
+    await job
+  }
+
+  async function releaseTile(session: ChatSession): Promise<void> {
+    const epoch = connectionEpoch
+    const existing = tileJobs.get(session)
+    if (existing) {
+      let failed: unknown
+      let didFail = false
+      try {
+        await existing
+      } catch (error) {
+        failed = error
+        didFail = true
+      }
+      if (!isCurrentConnection(epoch)) return
+      if (didFail) {
+        if (session.attachment === 'detached') {
+          watchedTiles.delete(session)
+          return
+        }
+        throw failed
+      }
+    }
+    if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+    if (isProtectedOpening(session) || isCurrentSession(session) || isSplitRetained(session)) return
+    if (session.attachment === 'detached') {
+      watchedTiles.delete(session)
+      syncedEpoch.delete(session)
+      return
+    }
+    if (session.attachment !== 'watching') return
+
+    let job!: Promise<void>
+    job = (async () => {
+      try {
+        if (
+          !isCurrentConnection(epoch) ||
+          chats.get(session.id) !== session ||
+          isProtectedOpening(session) ||
+          isCurrentSession(session) ||
+          isSplitRetained(session) ||
+          session.attachment !== 'watching'
+        ) {
+          return
+        }
+        await session.detach()
+        if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+        watchedTiles.delete(session)
+        syncedEpoch.delete(session)
+        if (!isSplitWanted(session) || session.attachment !== 'detached') return
+        await session.attach(false)
+        if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+        if (session.attachment !== 'watching') return
+        watchedTiles.add(session)
+        syncedEpoch.set(session, epoch)
+        if (!isProtectedOpening(session) && !isCurrentSession(session) && !isSplitRetained(session)) {
+          await session.detach()
+          if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
+            watchedTiles.delete(session)
+            syncedEpoch.delete(session)
+          }
+        }
+      } finally {
+        if (tileJobs.get(session) === job) tileJobs.delete(session)
+      }
+    })()
+    tileJobs.set(session, job)
+    await job
+  }
+
   // Watches the tiles' sessions and lets go of those that no longer have a tile (keeping the hidden foreground session).
   async function syncTiles(): Promise<void> {
-    if (mode.value !== 'split') return
+    if (mode.value !== 'split' || connection.state !== 'open') return
     const wanted = new Set(tileIds.value)
     const retained = new Set(allSplitTileIds.value)
     const jobs: Promise<void>[] = []
     for (const id of wanted) {
-      if (chat(id).attachment !== 'detached' || attachingTiles.has(id)) continue
-      attachingTiles.add(id)
-      jobs.push(
-        chat(id)
-          .attach(false)
-          .finally(() => attachingTiles.delete(id)),
-      )
-    }
-    for (const [id, session] of chats) {
-      const isCurrent = id === currentId.value
-      if (retained.has(id) || isCurrent || session.attachment === 'detached' || detachingTiles.has(id)) {
+      const session = chat(id)
+      if (isCurrentSession(session) || isProtectedOpening(session)) continue
+      if (session.attachment === 'watching') {
+        watchedTiles.add(session)
         continue
       }
-      detachingTiles.add(id)
-      jobs.push(session.detach().finally(() => detachingTiles.delete(id)))
+      if (session.attachment === 'detached' || tileJobs.has(session)) {
+        jobs.push(ensureTile(session))
+      }
+    }
+    for (const session of [...watchedTiles]) {
+      if (chats.get(session.id) !== session) {
+        watchedTiles.delete(session)
+        continue
+      }
+      if (session.attachment === 'detached') {
+        if (!tileJobs.has(session)) watchedTiles.delete(session)
+        continue
+      }
+      if (
+        retained.has(session.id) ||
+        isCurrentSession(session) ||
+        isProtectedOpening(session) ||
+        session.attachment !== 'watching'
+      ) {
+        continue
+      }
+      jobs.push(releaseTile(session))
     }
     if (tileFocusId.value !== undefined && !wanted.has(tileFocusId.value)) {
       tileFocusId.value = undefined
     }
-    await Promise.all(jobs)
+    throwFirstRejected(await Promise.allSettled(jobs))
   }
 
   async function enterSplit(): Promise<void> {
     if (mode.value === 'split') return
-    // Subscribing first, so that entering split view loses none of the background events.
-    setLive(await connection.getApi().watchAll(true))
-    // Not under a crossfade: mounting every tile's conversation inside a view transition holds
-    // the page frozen for the snapshot. The tiles have their own entrance animation.
-    mode.value = 'split'
-    tileFocusId.value = undefined
-    await syncTiles()
+    const mine = ++latestOpen
+    latestOpenTarget = undefined
+    const queuedEpoch = connectionEpoch
+    pendingEnterSplit++
+    let entered = false
+    let epoch = -1
+    try {
+      await enqueueOpen(async () => {
+        if (mine !== latestOpen) return
+        if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
+          throw new RefError('not connected')
+        }
+        if (mode.value === 'split') return
+        epoch = connectionEpoch
+        // Subscribing first, so that entering split view loses none of the background events.
+        const sessions = await connection.getApi().watchAll(true)
+        if (!isCurrentConnection(epoch)) return
+        if (mine !== latestOpen) {
+          if (mode.value !== 'split' && !connection.readonly) {
+            try {
+              await connection.getApi().watchAll(false)
+            } catch (error) {
+              notices.pushError(error)
+            }
+          }
+          return
+        }
+        setLive(sessions)
+        // Not under a crossfade: mounting every tile's conversation inside a view transition holds
+        // the page frozen for the snapshot. The tiles have their own entrance animation.
+        mode.value = 'split'
+        tileFocusId.value = undefined
+        entered = true
+      })
+    } finally {
+      pendingEnterSplit = Math.max(0, pendingEnterSplit - 1)
+    }
+    if (entered && isCurrentConnection(epoch) && mode.value === 'split') {
+      await syncTiles()
+    }
   }
 
-  async function leaveSplit(): Promise<void> {
-    if (connection.readonly || mode.value === 'single') return
-    if (zoomedId.value) currentId.value = zoomedId.value
-    const targetId = currentId.value
+  function leaveSplit(): Promise<void> {
+    if (connection.readonly) return Promise.resolve()
+    if (mode.value === 'single') {
+      if (pendingEnterSplit > 0) {
+        latestOpen++
+        latestOpenTarget = undefined
+      }
+      return Promise.resolve()
+    }
+    const previousId = currentId.value
+    const targetId = zoomedId.value ?? previousId
     const mine = ++latestOpen
     latestOpenTarget = targetId
-    mode.value = 'single'
-    zoomedId.value = undefined
-    tileFocusId.value = undefined
-    const run = openChain.then(async () => {
-      const open = targetId ? chat(targetId) : undefined
-      await connection.getApi().watchAll(false)
-      const others = [...chats.values()].filter(
-        (session) => session !== open && session.attachment !== 'detached',
-      )
-      const attachOpen =
-        open && mine === latestOpen && open.attachment !== 'foreground'
-          ? open.setForeground(true)
-          : Promise.resolve()
-      await Promise.all([attachOpen, ...others.map((session) => session.detach())])
+    const queuedEpoch = connectionEpoch
+    return enqueueOpen(async () => {
+      if (mine !== latestOpen) return
+      if (queuedEpoch !== connectionEpoch || connection.state !== 'open') {
+        throw new RefError('not connected')
+      }
+      if (connection.readonly || mode.value === 'single') return
+      const epoch = connectionEpoch
+      const previous = previousId !== undefined ? chats.get(previousId) : undefined
+      if (!targetId) {
+        currentId.value = undefined
+        mode.value = 'single'
+        zoomedId.value = undefined
+        tileFocusId.value = undefined
+        await cleanupAfterLeavingSplit(undefined, previous, epoch)
+        return
+      }
+      const session = chat(targetId)
+      opening = { id: targetId, mine, epoch, session }
+      let acquired = false
+      let committed = false
+      let hasPrimaryError = false
+      try {
+        await waitTileJob(session)
+        if (!isCurrentOpen(session, mine, epoch)) return
+        if (deferred.has(targetId)) {
+          await attachUndeferred(targetId, () => session.attach(true))
+          acquired = true
+        } else if (session.attachment !== 'foreground') {
+          await session.setForeground(true)
+          acquired = true
+        }
+        if (!isCurrentOpen(session, mine, epoch)) return
+        if (session.attachment !== 'foreground') {
+          throw new RefError('Session is not attached in the foreground')
+        }
+        watchedTiles.delete(session)
+        syncedEpoch.set(session, epoch)
+        currentId.value = targetId
+        mode.value = 'single'
+        zoomedId.value = undefined
+        tileFocusId.value = undefined
+        committed = true
+        await cleanupAfterLeavingSplit(session, previous, epoch)
+      } catch (error) {
+        hasPrimaryError = true
+        throw error
+      } finally {
+        try {
+          await finishOpen(session, mine, acquired, committed)
+        } catch (cleanupError) {
+          if (hasPrimaryError) notices.pushError(cleanupError)
+          else throw cleanupError
+        }
+      }
     })
-    openChain = run.catch(() => undefined)
-    return run
   }
 
   async function toggleSplit(): Promise<void> {
@@ -1831,8 +2282,11 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   }
 
   function resetForBackendSwitch(options: { resetMode?: boolean } = {}): void {
+    connectionEpoch++
     latestOpen++
     latestOpenTarget = undefined
+    opening = undefined
+    pendingEnterSplit = 0
     openChain = Promise.resolve()
     historySerial++
     sidebarHistorySerial++
@@ -1843,8 +2297,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     notices.clear()
     for (const session of chats.values()) session.dispose()
     chats.clear()
-    attachingTiles.clear()
-    detachingTiles.clear()
+    watchedTiles.clear()
+    tileJobs.clear()
     pendingRestoreOrderIds.clear()
     restoreOffer.value = undefined
     deferred.clear()
@@ -1877,20 +2331,174 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     splitFilter.value = 'all'
   }
 
+  async function resyncTile(session: ChatSession, epoch: number): Promise<void> {
+    if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+    if (isCurrentSession(session) || isProtectedOpening(session)) return
+    const existing = tileJobs.get(session)
+    if (existing) {
+      await existing.catch(() => undefined)
+      return
+    }
+    if (syncedEpoch.get(session) === epoch && session.attachment === 'watching') {
+      watchedTiles.add(session)
+      return
+    }
+    let job!: Promise<void>
+    job = (async () => {
+      try {
+        if (
+          !isCurrentConnection(epoch) ||
+          chats.get(session.id) !== session ||
+          isCurrentSession(session) ||
+          isProtectedOpening(session) ||
+          !isSplitRetained(session)
+        ) {
+          return
+        }
+        if (session.attachment === 'watching') {
+          await session.resync()
+        } else {
+          await session.attach(false)
+        }
+        if (!isCurrentConnection(epoch) || chats.get(session.id) !== session) return
+        if (session.attachment !== 'watching') return
+        watchedTiles.add(session)
+        syncedEpoch.set(session, epoch)
+        if (!isProtectedOpening(session) && !isCurrentSession(session) && !isSplitRetained(session)) {
+          await session.detach()
+          if (isCurrentConnection(epoch) && chats.get(session.id) === session) {
+            watchedTiles.delete(session)
+            syncedEpoch.delete(session)
+          }
+        }
+      } finally {
+        if (tileJobs.get(session) === job) tileJobs.delete(session)
+      }
+    })()
+    tileJobs.set(session, job)
+    await job
+  }
+
+  async function reconcileAfterReconnect(epoch: number): Promise<void> {
+    const targetId = currentId.value
+    const currentSession = targetId !== undefined && !deferred.has(targetId) ? chats.get(targetId) : undefined
+    const retainedSplitIds = mode.value === 'split' ? new Set(allSplitTileIds.value) : new Set<string>()
+    const wantedSplitIds = mode.value === 'split' ? new Set(tileIds.value) : new Set<string>()
+
+    for (const session of [...chats.values()]) {
+      if (deferred.has(session.id) || session === currentSession || isProtectedOpening(session)) continue
+      const keepAsTile =
+        mode.value === 'split' &&
+        retainedSplitIds.has(session.id) &&
+        (watchedTiles.has(session) || wantedSplitIds.has(session.id))
+      if (keepAsTile) continue
+      watchedTiles.delete(session)
+      syncedEpoch.delete(session)
+      if (session.attachment !== 'detached') session.releaseAfterDisconnect()
+    }
+
+    const tasks: Promise<void>[] = []
+    const isCurrentSynced = (session: ChatSession): boolean =>
+      syncedEpoch.get(session) === epoch && session.attachment === 'foreground'
+    if (currentSession && chats.get(currentSession.id) === currentSession && !isCurrentSynced(currentSession)) {
+      const mine = latestOpen
+      tasks.push(
+        enqueueOpen(async () => {
+          if (!isCurrentOpen(currentSession, mine, epoch) || !isCurrentSession(currentSession)) return
+          if (isCurrentSynced(currentSession)) return
+          const active = { id: currentSession.id, mine, epoch, session: currentSession }
+          opening = active
+          let acquired = false
+          try {
+            await waitTileJob(currentSession)
+            if (!isCurrentOpen(currentSession, mine, epoch) || !isCurrentSession(currentSession)) return
+            if (currentSession.attachment === 'foreground') {
+              await currentSession.resync()
+              acquired = true
+            } else {
+              await currentSession.attach(true)
+              acquired = true
+            }
+            if (!isCurrentOpen(currentSession, mine, epoch) || !isCurrentSession(currentSession)) {
+              if (
+                acquired &&
+                isCurrentConnection(epoch) &&
+                chats.get(currentSession.id) === currentSession &&
+                !isCurrentSession(currentSession) &&
+                currentSession.attachment === 'foreground'
+              ) {
+                await currentSession.detach()
+              }
+              return
+            }
+            watchedTiles.delete(currentSession)
+            syncedEpoch.set(currentSession, epoch)
+          } finally {
+            if (opening === active) opening = undefined
+          }
+        }),
+      )
+    }
+
+    if (mode.value === 'split') {
+      const tilesToRestore = new Set<ChatSession>()
+      for (const session of [...watchedTiles]) {
+        if (chats.get(session.id) !== session || deferred.has(session.id)) {
+          watchedTiles.delete(session)
+          continue
+        }
+        if (session === currentSession || !retainedSplitIds.has(session.id)) {
+          watchedTiles.delete(session)
+          continue
+        }
+        tilesToRestore.add(session)
+      }
+      for (const id of wantedSplitIds) {
+        if (deferred.has(id)) continue
+        const session = chat(id)
+        if (session === currentSession) continue
+        tilesToRestore.add(session)
+      }
+      for (const session of tilesToRestore) {
+        tasks.push(resyncTile(session, epoch))
+      }
+    }
+
+    throwFirstRejected(await Promise.allSettled(tasks))
+  }
+
   // Called when the connection opens. The first time, opens the requested session if given.
   async function onConnected(isReconnect: boolean, start: Startup): Promise<void> {
+    if (isReconnect) connectionEpoch++
+    const epoch = connectionEpoch
     resolveUnsupported = false
     invalidateResolvedSessions()
     const api = connection.getApi()
     if (connection.readonly) {
       if (isReconnect) {
         const sessions = await api.watchAll(true)
+        if (!isCurrentConnection(epoch)) return
         setLive(sessions)
+        const liveIds = new Set(sessions.map((session) => session.id))
         for (const id of [...chats.keys()]) {
-          if (sessions.some((session) => session.id === id)) continue
+          if (liveIds.has(id)) continue
           await discard(id)
         }
-        await Promise.all([...chats.values()].map((session) => session.resync()))
+        if (!isCurrentConnection(epoch)) return
+        const retained = new Set(allSplitTileIds.value)
+        const resyncs: Promise<void>[] = []
+        for (const session of [...chats.values()]) {
+          if (chats.get(session.id) !== session) continue
+          if (retained.has(session.id) && session.attachment !== 'detached') {
+            resyncs.push(resyncTile(session, epoch))
+          } else if (session.attachment !== 'detached') {
+            session.releaseAfterDisconnect()
+            watchedTiles.delete(session)
+            syncedEpoch.delete(session)
+          }
+        }
+        throwFirstRejected(await Promise.allSettled(resyncs))
+        if (!isCurrentConnection(epoch)) return
         await syncTiles()
         return
       }
@@ -1901,20 +2509,24 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       tileFocusId.value = undefined
       zoomedId.value = undefined
       setLive(await api.watchAll(true))
+      if (!isCurrentConnection(epoch)) return
       await syncTiles()
       return
     }
     restoreOffer.value = connection.hello?.restore_offer ?? undefined
     if (isReconnect) {
       await connection.loadConfig(effectiveCwd.value)
+      if (!isCurrentConnection(epoch)) return
       const sessions = mode.value === 'split' ? await api.watchAll(true) : await api.listSessions()
+      if (!isCurrentConnection(epoch)) return
       setLive(sessions)
       // A session closed while the connection was down never sent its `closed` event. One that the
       // offer brings back keeps its view until the offer is answered, shown as the backend left it,
       // and is attached again then.
       deferred.clear()
+      const liveIds = new Set(sessions.map((session) => session.id))
       for (const id of [...chats.keys()]) {
-        if (sessions.some((session) => session.id === id)) continue
+        if (liveIds.has(id)) continue
         const candidate = offered(id)
         if (!candidate) {
           await discard(id)
@@ -1923,8 +2535,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         deferred.add(id)
         chat(id).markStopped(candidate.info)
       }
-      const attached = [...chats.values()].filter((session) => !deferred.has(session.id))
-      await Promise.all(attached.map((session) => session.resync()))
+      if (!isCurrentConnection(epoch)) return
+      await reconcileAfterReconnect(epoch)
+      if (!isCurrentConnection(epoch)) return
       void refreshGroups().catch(notices.pushError)
       // The address named a session that was still waiting for the offer. With no offer left it is
       // live again or in the history, and opens as at startup.
@@ -2030,10 +2643,22 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   // and the view waiting for it.
   async function attachUndeferred<T>(id: string, attach: () => Promise<T>): Promise<T> {
     const wasDeferred = deferred.delete(id)
+    const epoch = connectionEpoch
+    const offer = restoreOffer.value
+    const session = chats.get(id)
     try {
       return await attach()
     } catch (error) {
-      if (wasDeferred) deferred.add(id)
+      if (
+        wasDeferred &&
+        epoch === connectionEpoch &&
+        restoreOffer.value === offer &&
+        offer !== undefined &&
+        chats.get(id) === session &&
+        isOffered(id)
+      ) {
+        deferred.add(id)
+      }
       throw error
     }
   }

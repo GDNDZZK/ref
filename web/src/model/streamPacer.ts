@@ -52,6 +52,7 @@ export class StreamPacer {
   private credit = 0 // code units due but not taken yet
 
   push(chunk: PacedText, now: number): void {
+    if (chunk.text.length === 0) return
     this.accrue(now)
     this.merge(chunk)
     this.backlog += chunk.text.length
@@ -78,13 +79,13 @@ export class StreamPacer {
     while (this.pending.length > 0) {
       const first = this.pending[0]!
       const length = graphemePrefix(first.text, Math.floor(this.credit))
-      if (length === 0) break // the next grapheme is not due yet
-
-      due.push({ stream: first.stream, text: first.text.slice(0, length) })
-      first.text = first.text.slice(length)
-      this.credit -= length
-      this.backlog -= length
-      if (first.text.length > 0) break // the rest of this chunk is not due yet
+      if (length > 0) {
+        due.push({ stream: first.stream, text: first.text.slice(0, length) })
+        first.text = first.text.slice(length)
+        this.credit -= length
+        this.backlog -= length
+      }
+      if (first.text.length > 0) break // the next grapheme is not due yet
       this.pending.shift()
     }
     return due

@@ -166,6 +166,8 @@ export class ChatSession {
   private readonly previews = new ImagePreviews()
   private readonly forms = new Map<string, QuestionForm>() // call id -> what the user chose so far
   private windowSerial = 0
+  private attachmentSerial = 0
+  private disposed = false
   private windowSize = DEFAULT_MESSAGE_WINDOW_SIZE
   private olderMeta: MessageLayoutMeta[] = []
 
@@ -354,7 +356,11 @@ export class ChatSession {
     return seq
   }
 
-  async resolveMessageSeq(target: SessionJumpTarget): Promise<number | undefined> {
+  async resolveMessageSeq(
+    target: SessionJumpTarget,
+    stillWanted?: () => boolean,
+  ): Promise<number | undefined> {
+    if (stillWanted && !stillWanted()) return undefined
     if (target.seq !== undefined) return target.seq
     if (target.messageId) {
       const inWindow = this.transcript.seqOf(target.messageId)
@@ -362,7 +368,7 @@ export class ChatSession {
       const inOlder = this.olderMeta.find((entry) => entry.id === target.messageId)?.seq
       if (inOlder !== undefined) return inOlder
       if (this.olderMeta.length === 0 && this.transcript.loadedStart > 0) {
-        return this.scanBackwardForSeq((message) => message.id === target.messageId)
+        return this.scanBackwardForSeq((message) => message.id === target.messageId, stillWanted)
       }
       return undefined
     }
@@ -371,10 +377,10 @@ export class ChatSession {
       const inWindow = this.transcript.findMessageSeq((message) => matchesToolTarget(message, toolMatch))
       if (inWindow !== undefined) return inWindow
       if (this.olderMeta.length > 0) {
-        return this.probeOlderMetaForTool(toolMatch)
+        return this.probeOlderMetaForTool(toolMatch, stillWanted)
       }
       if (this.transcript.loadedStart > 0) {
-        return this.scanBackwardForSeq((message) => matchesToolTarget(message, toolMatch))
+        return this.scanBackwardForSeq((message) => matchesToolTarget(message, toolMatch), stillWanted)
       }
     }
     return undefined
@@ -424,8 +430,11 @@ export class ChatSession {
 
   // Attaches (or changes how it is attached) and shows the history the backend sends.
   async attach(foreground: boolean): Promise<void> {
+    if (this.disposed) return
+    const serial = ++this.attachmentSerial
     const effectiveForeground = this.isReadonly ? false : foreground
     const snapshot = await this.deps.api().attach(this.id, effectiveForeground, this.transcript.pageSize)
+    if (this.disposed || serial !== this.attachmentSerial) return
     this.cancelWindowLoads()
     this.state.pendingScrollSeq = undefined
     this.transcript = markRaw(this.newTranscript())
@@ -437,12 +446,16 @@ export class ChatSession {
   // Moves between foreground and watching. While the window already receives the session's events
   // (split view subscribes to all of them) the history stays as it is; otherwise it is loaded again.
   async setForeground(foreground: boolean): Promise<void> {
-    if (this.isReadonly) return
+    if (this.disposed || this.isReadonly) return
     const receivingEvents = this.state.loaded && this.state.attachment !== 'detached'
     if (!receivingEvents) return this.attach(foreground)
-    if (foreground) await this.deps.api().attach(this.id, true, this.transcript.pageSize)
-    else {
+    const serial = ++this.attachmentSerial
+    if (foreground) {
+      await this.deps.api().attach(this.id, true, this.transcript.pageSize)
+      if (this.disposed || serial !== this.attachmentSerial) return
+    } else {
       await this.deps.api().detach(this.id)
+      if (this.disposed || serial !== this.attachmentSerial) return
       this.invalidateImagePreviews()
       this.invalidateStoredImages()
     }
@@ -450,21 +463,41 @@ export class ChatSession {
   }
 
   async detach(): Promise<void> {
+    if (this.disposed) return
+    const serial = ++this.attachmentSerial
     this.cancelWindowLoads()
     await this.deps.api().detach(this.id)
+    if (this.disposed || serial !== this.attachmentSerial) return
+    this.finishDetach()
+  }
+
+  // Drops a subscription locally after a confirmed disconnect without sending a detach RPC.
+  releaseAfterDisconnect(): void {
+    if (this.disposed) return
+    this.attachmentSerial++
+    this.finishDetach()
+  }
+
+  private finishDetach(): void {
+    this.cancelWindowLoads()
+    this.state.pendingScrollSeq = undefined
     this.state.attachment = 'detached'
     this.suspendImagePreviews()
     this.clearCompactionStream()
     this.invalidateStoredImages()
     this.messageImages.clear()
     if (this.state.loaded) {
-      const evicted = this.transcript.trimToTail(this.transcript.pageSize)
-      if (evicted.length > 0) {
-        this.transcript.flush(performance.now())
-        this.state.blocks = this.transcript.blocks
+      this.transcript.settle()
+      this.transcript.trimToTail(this.transcript.pageSize)
+      if (this.transcript.needsFlush) {
+        if (this.transcript.flush(performance.now())) {
+          this.state.blocks = this.transcript.blocks
+        }
         this.publish()
       }
     }
+    this.removedBeforeFlush.clear()
+    this.flushing.value = false
   }
 
   // The session list changed: keeps the status, name and the like fresh, also before the first attach.
@@ -477,7 +510,10 @@ export class ChatSession {
   }
 
   applyEvent(event: SessionEvent): void {
-    if (!this.state.loaded) return // before the snapshot: the snapshot already has it
+    if (this.disposed || !this.state.loaded) return // before the snapshot: the snapshot already has it
+    if (this.state.attachment === 'detached' && event.type !== 'info' && event.type !== 'closed') {
+      return
+    }
     if (event.type === 'compaction_stream') {
       this.applyCompactionStream(event)
       return
@@ -532,11 +568,14 @@ export class ChatSession {
 
   // The connection came back: the history may have moved on without us.
   async resync(): Promise<void> {
-    if (this.state.attachment === 'detached') return
+    if (this.disposed || this.state.attachment === 'detached') return
+    const serial = ++this.attachmentSerial
     const foreground = this.isReadonly ? false : this.state.attachment === 'foreground'
     const snapshot = await this.deps.api().attach(this.id, foreground, this.transcript.pageSize)
+    if (this.disposed || serial !== this.attachmentSerial) return
     this.cancelWindowLoads()
     this.state.pendingScrollSeq = undefined
+    this.state.attachment = foreground ? 'foreground' : 'watching'
     this.applySnapshot(snapshot)
   }
 
@@ -630,7 +669,8 @@ export class ChatSession {
   }
 
   // Replaces the active window around a 1-based message number, unless already loaded.
-  async jumpToMessage(target1Based: number): Promise<void> {
+  async jumpToMessage(target1Based: number, stillWanted?: () => boolean): Promise<void> {
+    if (stillWanted && !stillWanted()) return
     const total = this.transcript.totalMessages
     if (total <= 0) return
     const clamped1Based = Math.max(1, Math.min(Math.round(target1Based), total))
@@ -642,12 +682,12 @@ export class ChatSession {
     let startSeq = Math.max(0, targetSeq - half)
     const endSeq = Math.min(total, startSeq + pageSize)
     if (endSeq === total) startSeq = Math.max(0, endSeq - pageSize)
-    await this.replaceWithRange(startSeq, endSeq, total, targetSeq)
+    await this.replaceWithRange(startSeq, endSeq, total, targetSeq, stillWanted)
   }
 
   // Jumps directly to the newest page of messages.
   async jumpToLatest(): Promise<void> {
-    if (this.state.attachment === 'detached' || !this.state.hasNewer) return
+    if (this.disposed || this.state.attachment === 'detached' || !this.state.hasNewer) return
     const generation = this.state.generation
     const serial = ++this.windowSerial
     this.state.loadingOlder = false
@@ -675,8 +715,10 @@ export class ChatSession {
     endSeq: number,
     total: number,
     ensureSeq?: number,
+    stillWanted?: () => boolean,
   ): Promise<void> {
     if (endSeq <= startSeq) return
+    if (stillWanted && !stillWanted()) return
     const generation = this.state.generation
     const serial = ++this.windowSerial
     this.state.loadingOlder = false
@@ -687,7 +729,13 @@ export class ChatSession {
     try {
       let requestStart = startSeq
       let page = await this.deps.api().messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
-      if (generation !== this.state.generation || serial !== this.windowSerial) return
+      if (
+        generation !== this.state.generation ||
+        serial !== this.windowSerial ||
+        (stillWanted && !stillWanted())
+      ) {
+        return
+      }
       const actualStart = page.start_seq ?? startSeq
       if (
         ensureSeq !== undefined &&
@@ -696,11 +744,19 @@ export class ChatSession {
       ) {
         const retryEnd = Math.min(total, ensureSeq + this.transcript.pageSize)
         if (retryEnd > ensureSeq) {
+          if (stillWanted && !stillWanted()) return
           requestStart = ensureSeq
           page = await this.deps.api().messagesRange(this.id, ensureSeq, retryEnd, this.transcript.pageSize)
-          if (generation !== this.state.generation || serial !== this.windowSerial) return
+          if (
+            generation !== this.state.generation ||
+            serial !== this.windowSerial ||
+            (stillWanted && !stillWanted())
+          ) {
+            return
+          }
         }
       }
+      if (stillWanted && !stillWanted()) return
       this.invalidateImagePreviews()
       this.invalidateStoredImages()
       this.messageImages.clear()
@@ -713,6 +769,7 @@ export class ChatSession {
       )
       this.showHistory()
     } catch (error) {
+      if (stillWanted !== undefined) throw error
       if (generation === this.state.generation && serial === this.windowSerial) {
         this.deps.notify('error', describeError(error))
       }
@@ -926,13 +983,19 @@ export class ChatSession {
   }
 
   dispose(): void {
+    this.disposed = true
+    this.attachmentSerial++
     this.cancelWindowLoads()
     this.state.attachment = 'detached'
     this.suspendImagePreviews()
+    this.clearCompactionStream()
     this.state.pendingScrollSeq = undefined
     this.olderMeta = []
     this.invalidateStoredImages()
     this.messageImages.clear()
+    this.removedBeforeFlush.clear()
+    this.transcript.settle()
+    this.flushing.value = false
     this.scope.stop()
   }
 
@@ -1146,7 +1209,8 @@ export class ChatSession {
     this.state.questions = [...this.transcript.questions.values()]
     this.forgetAnsweredQuestions()
     this.state.queued = this.transcript.queued
-    this.flushing.value = true
+    const active = !this.disposed && this.state.attachment !== 'detached'
+    this.flushing.value = active && this.transcript.needsFlush
   }
 
   private applyCompactionStream(event: Extract<SessionEvent, { type: 'compaction_stream' }>): void {
@@ -1187,6 +1251,7 @@ export class ChatSession {
 
   private async probeOlderMetaForTool(
     toolMatch: NonNullable<SessionJumpTarget['toolMatch']>,
+    stillWanted?: () => boolean,
   ): Promise<number | undefined> {
     const api = this.deps.api()
     const toolNames = toolMatch.kind === 'peer_msg' ? PEER_MSG_TOOLS : SPAWN_CHILD_TOOLS
@@ -1208,24 +1273,35 @@ export class ChatSession {
     const probedExact = new Set<number>()
     let requests = 0
     for (const candidateSeq of candidates) {
-      if (requests >= MAX_RESOLVE_REQUESTS || generation !== this.state.generation) break
+      if (
+        requests >= MAX_RESOLVE_REQUESTS ||
+        generation !== this.state.generation ||
+        (stillWanted && !stillWanted())
+      ) {
+        break
+      }
       if (covered.some((range) => candidateSeq >= range.start && candidateSeq < range.end)) continue
       const endSeq = Math.max(1, candidateSeq + 1)
       const startSeq = Math.max(0, endSeq - pageSize)
       requests += 1
       const page = await api.messagesRange(this.id, startSeq, endSeq, endSeq - startSeq)
-      if (generation !== this.state.generation) return undefined
+      if (generation !== this.state.generation || (stillWanted && !stillWanted())) return undefined
       const actualStart = page.start_seq ?? startSeq
       const actualEnd = actualStart + page.messages.length
       if (page.messages.length > 0) covered.push({ start: actualStart, end: actualEnd })
       for (let i = page.messages.length - 1; i >= 0; i--) {
         if (matchesToolTarget(page.messages[i]!, toolMatch)) return actualStart + i
       }
-      if (candidateSeq >= actualEnd && requests < MAX_RESOLVE_REQUESTS && !probedExact.has(candidateSeq)) {
+      if (
+        candidateSeq >= actualEnd &&
+        requests < MAX_RESOLVE_REQUESTS &&
+        !probedExact.has(candidateSeq) &&
+        (!stillWanted || stillWanted())
+      ) {
         probedExact.add(candidateSeq)
         requests += 1
         const exactPage = await api.messagesRange(this.id, candidateSeq, candidateSeq + 1, 1)
-        if (generation !== this.state.generation) return undefined
+        if (generation !== this.state.generation || (stillWanted && !stillWanted())) return undefined
         const exactStart = exactPage.start_seq ?? candidateSeq
         for (let i = exactPage.messages.length - 1; i >= 0; i--) {
           if (matchesToolTarget(exactPage.messages[i]!, toolMatch)) return exactStart + i
@@ -1235,17 +1311,25 @@ export class ChatSession {
     return undefined
   }
 
-  private async scanBackwardForSeq(predicate: (message: Message) => boolean): Promise<number | undefined> {
+  private async scanBackwardForSeq(
+    predicate: (message: Message) => boolean,
+    stillWanted?: () => boolean,
+  ): Promise<number | undefined> {
     const api = this.deps.api()
     const generation = this.state.generation
     const pageSize = this.transcript.pageSize
     let cursor = this.transcript.loadedStart
     let requests = 0
-    while (cursor > 0 && requests < MAX_RESOLVE_REQUESTS && generation === this.state.generation) {
+    while (
+      cursor > 0 &&
+      requests < MAX_RESOLVE_REQUESTS &&
+      generation === this.state.generation &&
+      (!stillWanted || stillWanted())
+    ) {
       const startSeq = Math.max(0, cursor - pageSize)
       requests += 1
       const page = await api.messagesRange(this.id, startSeq, cursor, cursor - startSeq)
-      if (generation !== this.state.generation) return undefined
+      if (generation !== this.state.generation || (stillWanted && !stillWanted())) return undefined
       if (page.messages.length === 0) break
       const actualStart = page.start_seq ?? startSeq
       for (let i = page.messages.length - 1; i >= 0; i--) {

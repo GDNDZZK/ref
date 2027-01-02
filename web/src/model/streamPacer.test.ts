@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { StreamPacer } from './streamPacer.ts'
 import type { PacedText } from './streamPacer.ts'
 
@@ -121,5 +121,59 @@ describe('StreamPacer', () => {
 
     expect(pacer.hasPending('text')).toBe(false)
     expect(render(pacer.takeAll())).toEqual(['reasoning:cd'])
+  })
+
+  it('ignores empty chunks at start, middle, and end without stalling across streams', () => {
+    const pacer = new StreamPacer()
+    pacer.push(text(''), START)
+    pacer.push(reasoning(''), START + 5)
+    expect(pacer.isEmpty()).toBe(true)
+    expect(pacer.hasPending('text')).toBe(false)
+    expect(pacer.hasPending('reasoning')).toBe(false)
+    expect(pacer.take(START + 10)).toEqual([])
+
+    pacer.push(reasoning(''), START + 20)
+    pacer.push(text('hi'), START + 20)
+    pacer.push(text(''), START + 25)
+    pacer.push(reasoning(''), START + 30)
+    pacer.push(text('!'), START + 30)
+    pacer.push(text(''), START + 35)
+    expect(pacer.hasPending('reasoning')).toBe(false)
+    expect(pacer.hasPending('text')).toBe(true)
+    expect(render(pacer.take(START + 1000))).toEqual(['text:hi!'])
+    expect(pacer.isEmpty()).toBe(true)
+  })
+
+  it('holds combining characters and emoji when credit is insufficient without dropping them', () => {
+    const pacer = new StreamPacer()
+    const combined = 'e\u0301\u{1F600}'
+    pacer.push(text(combined), START)
+    // With very small elapsed time credit is 0 < grapheme length: chunk stays queued.
+    expect(pacer.take(START + 1)).toEqual([])
+    expect(pacer.isEmpty()).toBe(false)
+    expect(pacer.hasPending('text')).toBe(true)
+
+    let shown = ''
+    for (let now = START + 2; !pacer.isEmpty() && now < START + 1000; now += 2) {
+      for (const chunk of pacer.take(now)) {
+        expect(chunk.text.length).toBeGreaterThan(0)
+        shown += chunk.text
+      }
+    }
+    expect(shown).toBe(combined)
+    expect(pacer.isEmpty()).toBe(true)
+  })
+
+  it('drains immediately when reduced motion is preferred', () => {
+    const spy = vi.spyOn(window, 'matchMedia').mockReturnValue({ matches: true } as MediaQueryList)
+    try {
+      const pacer = new StreamPacer()
+      pacer.push(reasoning(''), START)
+      pacer.push(text('instant'), START)
+      expect(render(pacer.take(START))).toEqual(['text:instant'])
+      expect(pacer.isEmpty()).toBe(true)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

@@ -71,9 +71,13 @@ export interface ConnectionOptions {
 
 const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, 8000]
 const BRIDGE_BUSY_MIN_DELAY_MS = 5000
+const SESSION_STATE_RPC_TIMEOUT_MS = 15_000
+const SESSION_MESSAGES_RPC_TIMEOUT_MS = 8_000
+const MAX_TIMED_OUT_MESSAGES = 128
 
 interface Pending {
   configReply: boolean
+  timer?: ReturnType<typeof setTimeout>
   resolve(result: JsonValue): void
   reject(error: Error): void
 }
@@ -93,6 +97,7 @@ export class RefConnection {
   private transport: Transport | undefined
   private nextId = 1
   private pending = new Map<number, Pending>()
+  private readonly timedOutMessageIds = new Set<number>()
   private currentState: ConnectionState = 'connecting'
   private attempt = 0
   private retryTimer: ReturnType<typeof setTimeout> | undefined
@@ -131,6 +136,7 @@ export class RefConnection {
     clearTimeout(this.retryTimer)
     this.retryTimer = undefined
     this.bridgeIssue = undefined
+    this.timedOutMessageIds.clear()
     this.setState('closed', detail)
     this.failPending(new RefError('the connection was closed'))
     const transport = this.transport
@@ -164,6 +170,44 @@ export class RefConnection {
     return this.send(transport, request)
   }
 
+  private deadlineFor(request: Request): number | undefined {
+    if (request.op === 'attach' || request.op === 'watch_all' || request.op === 'detach') {
+      return SESSION_STATE_RPC_TIMEOUT_MS
+    }
+    if (request.op === 'messages') return SESSION_MESSAGES_RPC_TIMEOUT_MS
+    return undefined
+  }
+
+  private takePending(id: number): Pending | undefined {
+    const pending = this.pending.get(id)
+    if (!pending) return undefined
+    this.pending.delete(id)
+    if (pending.timer !== undefined) clearTimeout(pending.timer)
+    return pending
+  }
+
+  private rememberTimedOutMessage(id: number): void {
+    this.timedOutMessageIds.delete(id)
+    this.timedOutMessageIds.add(id)
+    if (this.timedOutMessageIds.size > MAX_TIMED_OUT_MESSAGES) {
+      const oldest = this.timedOutMessageIds.values().next().value
+      if (oldest !== undefined) this.timedOutMessageIds.delete(oldest)
+    }
+  }
+
+  private expire(transport: Transport, id: number, op: Request['op']): void {
+    if (transport !== this.transport) return
+    const pending = this.takePending(id)
+    if (!pending) return
+    pending.reject(new RefError('Session request timed out', 'session_rpc_timeout'))
+    if (op === 'messages') {
+      this.rememberTimedOutMessage(id)
+      return
+    }
+    this.lost(transport, `${op} timed out`)
+    transport.close()
+  }
+
   private send(transport: Transport, request: Request): Promise<JsonValue> {
     const id = this.nextId++
     return new Promise((resolve, reject) => {
@@ -171,8 +215,18 @@ export class RefConnection {
         request.op === 'get_config_files' ||
         request.op === 'save_config_file' ||
         request.op === 'preview_config_reset'
-      this.pending.set(id, { resolve, reject, configReply })
-      transport.send(JSON.stringify({ id, ...request }))
+      const deadline = this.deadlineFor(request)
+      const entry: Pending = { resolve, reject, configReply }
+      if (deadline !== undefined) {
+        entry.timer = setTimeout(() => this.expire(transport, id, request.op), deadline)
+      }
+      this.pending.set(id, entry)
+      try {
+        transport.send(JSON.stringify({ id, ...request }))
+      } catch (error) {
+        const failed = this.takePending(id)
+        failed?.reject(error instanceof Error ? error : new RefError(String(error)))
+      }
     })
   }
 
@@ -221,6 +275,7 @@ export class RefConnection {
   private lost(transport: Transport, reason: string, issue?: BridgeIssue): void {
     if (transport !== this.transport) return // an old socket closing late
     this.transport = undefined
+    this.timedOutMessageIds.clear()
     abortImageBindings(transport.info)
     this.failPending(new RefError(`the connection was lost: ${reason}`))
     if (this.currentState === 'closed') return
@@ -283,12 +338,12 @@ export class RefConnection {
   }
 
   private settle(frame: Extract<ServerFrame, { kind: 'response' }>): void {
-    const pending = this.pending.get(frame.id)
+    const pending = this.takePending(frame.id)
     if (!pending) {
+      if (typeof frame.id === 'number' && this.timedOutMessageIds.delete(frame.id)) return
       this.reportError(new RefFrameError('unmatched'))
       return
     }
-    this.pending.delete(frame.id)
     if (pending.configReply && !validConfigEnvelope(frame)) {
       pending.reject(new RefError('invalid response'))
       return
@@ -305,7 +360,10 @@ export class RefConnection {
   private failPending(error: Error): void {
     const failed = [...this.pending.values()]
     this.pending.clear()
-    for (const pending of failed) pending.reject(error)
+    for (const pending of failed) {
+      if (pending.timer !== undefined) clearTimeout(pending.timer)
+      pending.reject(error)
+    }
   }
 
   private setState(state: ConnectionState, detail: string): void {

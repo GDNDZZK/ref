@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { computed } from 'vue'
+import { computed, nextTick } from 'vue'
 import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { ImageLink } from '../net/imageGet.ts'
@@ -2162,5 +2162,187 @@ describe('ChatSession', () => {
       text: 'plan',
     })
     expect(api.getGoalFile).toHaveBeenCalledWith('ses_ro', 'msg_1', 'call_1', '/repo/plan.md')
+  })
+
+  it('stops RAF flushing on empty deltas, detach, dispose, and ignores detached chat deltas', async () => {
+    const callbacks = new Map<number, FrameRequestCallback>()
+    let nextRafId = 1
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++
+      callbacks.set(id, cb)
+      return id
+    })
+    const cafSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation((id) => {
+      callbacks.delete(id)
+    })
+    const step = async (now: number) => {
+      await nextTick()
+      const batch = [...callbacks.entries()]
+      callbacks.clear()
+      for (const [, cb] of batch) cb(now)
+      await nextTick()
+    }
+    const textDelta = (message_id: string, text: string): SessionEvent => ({
+      type: 'delta',
+      message_id,
+      index: 0,
+      delta: { type: 'text', text },
+    })
+    const busyInfo = info({ id: 'ses_1', status: { state: 'busy' } })
+    const { api, session } = setup(busyInfo)
+    const { session: other } = setup(info({ id: 'ses_other', status: { state: 'busy' } }))
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u1', 'hi'), assistantMessage('a1', [textPart('')])], { info: busyInfo }),
+    )
+    try {
+      const baseNow = performance.now()
+      // Snapshot flushes synchronously without scheduling an extra RAF frame.
+      await session.attach(true)
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Empty delta on an existing part schedules zero frames.
+      session.applyEvent(textDelta('a1', ''))
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Empty delta creating a new part allows one structural frame, then pending drops to 0.
+      session.applyEvent({
+        type: 'delta',
+        message_id: 'a1',
+        index: 1,
+        delta: { type: 'reasoning', text: '' },
+      })
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 100)
+      expect(callbacks.size).toBe(0)
+
+      // Non-empty delta drives frames until drained, then pending drops to 0.
+      session.applyEvent(textDelta('a1', 'hello'))
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 1_000)
+      await step(baseNow + 2_000)
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello')).toBe(true)
+
+      // Failed detach keeps attachment and event processing intact.
+      api.detach.mockRejectedValueOnce(new Error('detach failed'))
+      await expect(session.detach()).rejects.toThrow('detach failed')
+      expect(session.attachment).toBe('foreground')
+
+      // Successful detach settles, stops flushing, ignores detached chat deltas, keeps info/closed.
+      session.applyEvent(textDelta('a1', ' world'))
+      await session.detach()
+      await nextTick()
+      expect(session.attachment).toBe('detached')
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello world')).toBe(true)
+
+      session.applyEvent(textDelta('a1', ' ignored'))
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello world')).toBe(true)
+
+      session.applyEvent({ type: 'info', info: info({ id: 'ses_1', status: { state: 'idle' } }) })
+      await nextTick()
+      expect(session.busy).toBe(false)
+      expect(callbacks.size).toBe(0)
+      session.applyEvent({ type: 'closed' })
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Re-attaching resumes normal playback; disposing one session leaves another playing.
+      await session.attach(true)
+      await other.attach(true)
+      session.applyEvent(textDelta('a1', 'first'))
+      other.applyEvent({ type: 'message', message: assistantMessage('b1', [textPart('')]) })
+      other.applyEvent(textDelta('b1', 'second'))
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      session.dispose()
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 5_000)
+      await step(baseNow + 10_000)
+      expect(callbacks.size).toBe(0)
+      expect(other.blocks.some((b) => b.kind === 'markdown' && b.text === 'second')).toBe(true)
+    } finally {
+      session.dispose()
+      other.dispose()
+      callbacks.clear()
+      rafSpy.mockRestore()
+      cafSpy.mockRestore()
+    }
+  })
+
+  it('honors stillWanted during resolve/jump and propagates navigation range errors', async () => {
+    const { api, notify, session } = setup()
+    session.setWindowSize(2)
+    api.attach.mockResolvedValueOnce(
+      snapshot([userMessage('m10', 'ten'), userMessage('m11', 'eleven')], {
+        more_before: true,
+        start_seq: 10,
+        total_messages: 12,
+      }),
+    )
+    let wanted = true
+    const messagesRange = vi.fn(async (_id: string, start: number, end: number) => {
+      wanted = false
+      return {
+        messages: [userMessage(`m${start}`, 'msg')],
+        more_before: start > 0,
+        start_seq: start,
+        end_seq: end,
+      }
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+
+    // Backward scan stops after the single in-flight page once stillWanted turns false.
+    await expect(session.resolveMessageSeq({ messageId: 'm0' }, () => wanted)).resolves.toBeUndefined()
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+
+    // Jump stops before installing window when stillWanted turns false in flight.
+    messagesRange.mockClear()
+    wanted = true
+    const beforeGen = session.generation
+    await session.jumpToMessage(2, () => wanted)
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+    expect(session.generation).toBe(beforeGen)
+
+    // Navigation jump (with stillWanted) propagates errors without calling notify; manual jump notifies.
+    messagesRange.mockRejectedValueOnce(new Error('nav range failed'))
+    await expect(session.jumpToMessage(2, () => true)).rejects.toThrow('nav range failed')
+    expect(notify).not.toHaveBeenCalled()
+
+    messagesRange.mockRejectedValueOnce(new Error('manual range failed'))
+    await expect(session.jumpToMessage(2)).resolves.toBeUndefined()
+    expect(notify).toHaveBeenCalledWith('error', 'manual range failed')
+    session.dispose()
+  })
+
+  it('releaseAfterDisconnect detaches locally without RPC and blocks stale attach replies', async () => {
+    const { api, session } = setup()
+    await session.attach(true)
+    api.detach.mockClear()
+
+    let finishAttach!: (value: SessionSnapshot) => void
+    api.attach.mockReturnValueOnce(
+      new Promise<SessionSnapshot>((resolve) => {
+        finishAttach = resolve
+      }),
+    )
+    const pendingResync = session.resync()
+    session.releaseAfterDisconnect()
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(session.attachment).toBe('detached')
+
+    finishAttach(snapshot([userMessage('u_late', 'late')], { info: info({ id: 'ses_1' }) }))
+    await pendingResync
+    expect(session.attachment).toBe('detached')
+    expect(session.seqOf('u_late')).toBeUndefined()
+    session.dispose()
   })
 })
