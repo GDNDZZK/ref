@@ -19,6 +19,17 @@
       "preview_limit": "图片超出资源限制",
       "preview_invalid_image": "图片损坏或格式不受支持"
     },
+    "imageExport": {
+      "copy": "复制图片",
+      "save": "图片另存为…",
+      "savePng": "另存为 PNG…",
+      "saveSvg": "另存为 SVG…",
+      "insecure": "复制图片需要 HTTPS 或 localhost 环境，请改用另存为。",
+      "denied": "剪贴板权限被拒绝。",
+      "expired": "该图片已失效，请重新打开后再试。",
+      "failed": "无法导出该图片。",
+      "limit": "图片过大，无法复制，请改用另存为。"
+    },
     "empty": "我们要做点什么？",
     "jumpToLatest": "回到最新",
     "thinking": "思考中",
@@ -152,7 +163,8 @@
     "closed": "已断开：{reason}",
     "noDirectory": "没有工作目录：请通过 ref-web 打开此页面，或在直连 ref-server 时设置 ?cwd=（或 VITE_REF_CWD）。",
     "invalidServer": "无效的 ?server= WebSocket 地址。",
-    "switchBackend": "切换后端…"
+    "switchBackend": "切换后端…",
+    "sessionRpcTimeout": "会话请求超时，请重试。"
   },
   "key": {
     "title": "输入密钥",
@@ -762,8 +774,6 @@
       "saved": "已保存 {file}，点击重载生效",
       "savedBackup": "已保存配置 {file}",
       "saveContinue": "保存并继续",
-      "preview": "缩进预览 · 只读",
-      "editOriginal": "编辑原文",
       "unsafeVisual": "请在 JSON 原文中编辑，以保留数字精度、重复键和键顺序。",
       "invalidJson": "请检查 JSON 对象及文档大小或深度。",
       "pendingAddition": "请先添加此项，或清空名称/取消新增。",

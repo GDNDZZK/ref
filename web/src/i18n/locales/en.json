@@ -19,6 +19,17 @@
       "preview_limit": "Image exceeds resource limits",
       "preview_invalid_image": "Invalid or unsupported image"
     },
+    "imageExport": {
+      "copy": "Copy image",
+      "save": "Save image as…",
+      "savePng": "Save as PNG…",
+      "saveSvg": "Save as SVG…",
+      "insecure": "Copying images requires HTTPS or localhost. Use Save instead.",
+      "denied": "Clipboard permission was denied.",
+      "expired": "This image is no longer available. Reopen it and try again.",
+      "failed": "Could not export the image.",
+      "limit": "This image is too large to copy. Use Save instead."
+    },
     "empty": "What are we building?",
     "jumpToLatest": "Jump to latest",
     "thinking": "Thinking",
@@ -152,7 +163,8 @@
     "closed": "Disconnected: {reason}",
     "noDirectory": "No working directory: open this page through ref-web, or set ?cwd= (or VITE_REF_CWD) when connecting to ref-server directly.",
     "invalidServer": "Invalid ?server= WebSocket URL.",
-    "switchBackend": "Switch Backend…"
+    "switchBackend": "Switch Backend…",
+    "sessionRpcTimeout": "Session request timed out. Try again."
   },
   "key": {
     "title": "Enter the key",
@@ -762,8 +774,6 @@
       "saved": "Saved {file} — click Reload to apply",
       "savedBackup": "Saved profile {file}",
       "saveContinue": "Save and continue",
-      "preview": "Indented preview · read only",
-      "editOriginal": "Edit original",
       "unsafeVisual": "Use JSON to preserve numbers, duplicate keys and key order.",
       "invalidJson": "Check the JSON object and document limits.",
       "pendingAddition": "Add this item first, or clear the name or cancel the addition.",

@@ -1,16 +1,23 @@
 // Long-conversation check in headless Chromium: puts synthetic blocks into the open ChatSession's state
 // of a page connected to `ref-web --mock`, then measures first render, scrolling and streaming at
 // the end. Software rendering, so read the numbers as relative.
-//   node scripts/perf.mjs [blockCount]
-import { withMockPage } from './smokeLib.mjs'
+//   node scripts/perf.mjs [blockCount] [switchIterations]
+import { errors } from 'playwright-core'
+import { INPUT, SEND_BUSY, SEND_IDLE, WAIT_MS, sendPrompt, withMockPage } from './smokeLib.mjs'
 
 const RENDER_LIMIT_MS = 40000
 const COUNT = Number(process.argv[2] ?? 5000)
+const SWITCH_ITERATIONS = Number(process.argv[3] ?? 20)
 const BYTES_PER_MB = 1048576
 const DRIFT_STEPS = 40
 const PROBE_MIN_TOP_PX = 200 // the probe row starts below the top edge, so it stays in view while scrolling up
 const SCROLL_FRAMES = 200
 const STREAM_FRAMES = 120
+const BUSY_WAIT_MS = 3000
+const SWITCH_SETTLE_MS = 200
+const RUNNING_ROWS = '.sidebar .running .row'
+const INACTIVE_ROW = '.sidebar .running .row:not(.current)'
+const WAIT_OPTIONS = { timeout: WAIT_MS }
 
 // Runs in the page, so it cannot use the module constants: they come in as `settings`.
 function measure({
@@ -199,7 +206,155 @@ function measure({
   })()
 }
 
+function summarizeTimings(values) {
+  if (values.length === 0) return { p50: 0, p95: 0, max: 0 }
+  const sorted = [...values].sort((a, b) => a - b)
+  const at = (p) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]
+  return { p50: at(0.5), p95: at(0.95), max: sorted.at(-1) }
+}
+
+async function waitForRunningCount(page, minCount) {
+  await page.waitForFunction(
+    ([sel, wanted]) => document.querySelectorAll(sel).length >= wanted,
+    [RUNNING_ROWS, minCount],
+    WAIT_OPTIONS,
+  )
+}
+
+async function sendAndWait(page, prompt) {
+  await sendPrompt(page, prompt)
+  try {
+    await page.waitForSelector(SEND_BUSY, { timeout: BUSY_WAIT_MS })
+  } catch (error) {
+    if (!(error instanceof errors.TimeoutError)) throw error
+  }
+  await page.waitForSelector(SEND_IDLE, WAIT_OPTIONS)
+  await page.waitForSelector('.frame', WAIT_OPTIONS)
+}
+
+function installSessionSwitchObserver() {
+  const tasks = []
+  let observer = null
+  try {
+    observer = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        tasks.push({ start: entry.startTime, duration: entry.duration })
+      }
+    })
+    observer.observe({ entryTypes: ['longtask'] })
+  } catch {
+    observer = null
+  }
+  window.__refPerfSwitch = { tasks, observer }
+}
+
+function cleanupSessionSwitchProbe() {
+  window.__refPerfSwitch?.observer?.disconnect()
+  delete window.__refPerfSwitch
+  delete window.__refSwitchDone
+}
+
+// Runs in the page to capture click -> active-row response -> painted interactive frame for one switch.
+function armSessionSwitchProbe([selector, timeoutMs]) {
+  const target = document.querySelector(selector)
+  if (!target) return false
+  let clickAt = performance.now()
+  const onClick = () => {
+    clickAt = performance.now()
+  }
+  target.addEventListener('click', onClick, { capture: true, once: true })
+  window.__refSwitchDone = new Promise((resolve, reject) => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      observer.disconnect()
+      clearTimeout(timer)
+      const responseAt = performance.now()
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const interactiveAt = performance.now()
+          const tasks = window.__refPerfSwitch?.tasks ?? []
+          const overlapping = tasks.filter(
+            (task) => task.start + task.duration >= clickAt && task.start <= interactiveAt,
+          )
+          resolve({
+            clickToResponseMs: Math.max(0, responseAt - clickAt),
+            responseToInteractiveMs: Math.max(0, interactiveAt - responseAt),
+            totalMs: Math.max(0, interactiveAt - clickAt),
+            longTaskCount: overlapping.length,
+            maxLongTaskMs: overlapping.reduce((max, task) => Math.max(max, task.duration), 0),
+          })
+        })
+      })
+    }
+    const observer = new MutationObserver(() => {
+      if (target.classList.contains('current')) finish()
+    })
+    observer.observe(target, { attributes: true, attributeFilter: ['class'] })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      observer.disconnect()
+      target.removeEventListener('click', onClick, { capture: true })
+      reject(new Error('session switch timed out'))
+    }, timeoutMs)
+  })
+  return true
+}
+
+// Measures real UI session switching across live sessions populated via the mock backend:
+// click -> active session response -> painted interactive frame, plus overlapping long tasks.
+async function measureSessionSwitches(page, iterations = SWITCH_ITERATIONS) {
+  if (iterations <= 0) {
+    return {
+      iterations: 0,
+      clickToResponseMs: summarizeTimings([]),
+      responseToInteractiveMs: summarizeTimings([]),
+      totalMs: summarizeTimings([]),
+      longTaskCount: 0,
+      maxLongTaskMs: 0,
+    }
+  }
+
+  await sendAndWait(page, 'markdown')
+  await page.keyboard.press('Alt+KeyN')
+  await waitForRunningCount(page, 2)
+  await page.waitForSelector(INPUT, WAIT_OPTIONS)
+  await sendAndWait(page, 'tools')
+  await page.waitForTimeout(SWITCH_SETTLE_MS)
+
+  await page.evaluate(installSessionSwitchObserver)
+
+  const samples = []
+  try {
+    for (let step = 0; step < iterations; step++) {
+      const armed = await page.evaluate(armSessionSwitchProbe, [INACTIVE_ROW, WAIT_MS])
+      if (!armed) throw new Error('expected at least two running sessions to switch between')
+      await page.locator(INACTIVE_ROW).first().click()
+      const sample = await page.evaluate(() => window.__refSwitchDone)
+      samples.push(sample)
+    }
+  } finally {
+    await page.evaluate(cleanupSessionSwitchProbe).catch(() => undefined)
+  }
+
+  return {
+    iterations: samples.length,
+    clickToResponseMs: summarizeTimings(samples.map((s) => s.clickToResponseMs)),
+    responseToInteractiveMs: summarizeTimings(samples.map((s) => s.responseToInteractiveMs)),
+    totalMs: summarizeTimings(samples.map((s) => s.totalMs)),
+    longTaskCount: samples.reduce((sum, s) => sum + s.longTaskCount, 0),
+    maxLongTaskMs: samples.reduce((max, s) => Math.max(max, s.maxLongTaskMs), 0),
+  }
+}
+
 const passed = await withMockPage(async (page) => {
+  const sessionSwitches = await measureSessionSwitches(page, SWITCH_ITERATIONS)
+  const beforeRows = await page.locator(RUNNING_ROWS).count()
+  await page.keyboard.press('Alt+KeyN')
+  await waitForRunningCount(page, beforeRows + 1)
+  await page.waitForSelector(INPUT, WAIT_OPTIONS)
   const result = await page.evaluate(measure, {
     count: COUNT,
     RENDER_LIMIT_MS,
@@ -209,6 +364,6 @@ const passed = await withMockPage(async (page) => {
     SCROLL_FRAMES,
     STREAM_FRAMES,
   })
-  console.log(JSON.stringify({ blocks: COUNT, ...result }, null, 2))
+  console.log(JSON.stringify({ blocks: COUNT, ...result, sessionSwitches }, null, 2))
 })
 process.exit(passed ? 0 : 1)
