@@ -19,7 +19,7 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn validate_proxy_url(raw: &str) -> Result<Url> {
+pub(crate) fn validate_proxy_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|e| anyhow!("invalid proxy URL: {e}"))?;
     if !matches!(
         url.scheme(),
@@ -95,6 +95,39 @@ fn apply_system_proxy(
     builder
 }
 
+/// Applies `ProxyConfig` and an optional Linux desktop proxy snapshot to a client builder.
+pub(crate) fn apply_proxy(
+    mut builder: reqwest::ClientBuilder,
+    target_url: &Url,
+    proxy: &ProxyConfig,
+    desktop_proxy: Option<&ref_sys::proxy::SystemProxy>,
+) -> Result<reqwest::ClientBuilder> {
+    if is_loopback(target_url) {
+        return Ok(builder.no_proxy());
+    }
+    match proxy {
+        ProxyConfig::System => {
+            if let Some(desktop) = desktop_proxy {
+                builder = apply_system_proxy(builder, desktop);
+            }
+        }
+        ProxyConfig::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyConfig::Custom(raw) => {
+            let proxy_url = validate_proxy_url(raw)?;
+            let redacted = redact_proxy_url(&proxy_url);
+            let req_proxy = reqwest::Proxy::all(proxy_url)
+                .map_err(|e| anyhow!("invalid proxy {redacted}: {}", e.without_url()))?;
+            builder = builder.no_proxy().proxy(req_proxy);
+        }
+        ProxyConfig::Invalid(reason) => {
+            bail!("invalid proxy configuration: {reason}");
+        }
+    }
+    Ok(builder)
+}
+
 fn http_builder(
     target_url: &Url,
     proxy: &ProxyConfig,
@@ -107,31 +140,7 @@ fn http_builder(
     if let Some(t) = request_timeout {
         builder = builder.timeout(t);
     }
-    if is_loopback(target_url) {
-        builder = builder.no_proxy();
-    } else {
-        match proxy {
-            ProxyConfig::System => {
-                if let Some(desktop) = desktop_proxy {
-                    builder = apply_system_proxy(builder, desktop);
-                }
-            }
-            ProxyConfig::Direct => {
-                builder = builder.no_proxy();
-            }
-            ProxyConfig::Custom(raw) => {
-                let proxy_url = validate_proxy_url(raw)?;
-                let redacted = redact_proxy_url(&proxy_url);
-                let req_proxy = reqwest::Proxy::all(proxy_url)
-                    .map_err(|e| anyhow!("invalid proxy {redacted}: {}", e.without_url()))?;
-                builder = builder.no_proxy().proxy(req_proxy);
-            }
-            ProxyConfig::Invalid(reason) => {
-                bail!("invalid proxy configuration: {reason}");
-            }
-        }
-    }
-    Ok(builder)
+    apply_proxy(builder, target_url, proxy, desktop_proxy)
 }
 
 /// Builds a `reqwest::Client` using an already-resolved desktop proxy snapshot.

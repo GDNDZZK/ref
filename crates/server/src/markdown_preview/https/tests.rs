@@ -12,6 +12,7 @@ struct Mock {
     dns: RefCell<Vec<String>>,
     answers: RefCell<VecDeque<Vec<SocketAddr>>>,
     requests: RefCell<Vec<(String, Vec<SocketAddr>)>>,
+    proxied_requests: RefCell<Vec<(String, ProxyConfig)>>,
     replies: RefCell<VecDeque<Result<Response>>>,
 }
 
@@ -27,9 +28,13 @@ impl Mock {
     }
 
     async fn run(&self, config: &Config) -> Result<Vec<u8>> {
+        self.run_url(ORIGIN, config).await
+    }
+
+    async fn run_url(&self, raw: &str, config: &Config) -> Result<Vec<u8>> {
         follow(
-            parse(ORIGIN)?,
-            ORIGIN.into(),
+            parse(raw)?,
+            raw.into(),
             config,
             "build",
             self,
@@ -59,6 +64,23 @@ impl Transport for Mock {
             .borrow_mut()
             .pop_front()
             .expect("unexpected GET")
+    }
+
+    async fn send_proxied(
+        &self,
+        request: Request,
+        proxy: &ProxyConfig,
+        _desktop_proxy: Option<&SystemProxy>,
+    ) -> Result<Response> {
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert!(request.headers().is_empty());
+        self.proxied_requests
+            .borrow_mut()
+            .push((request.url().to_string(), proxy.clone()));
+        self.replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected proxied GET")
     }
 }
 
@@ -117,8 +139,190 @@ async fn https_policy() {
         assert_eq!(addresses(&url, &mock).await.unwrap()[0].port(), 8443);
     }
     assert!(mock.dns.borrow().is_empty());
-    let proxy = ProxyConfig::Custom("http://proxy.example.org".into());
-    assert_eq!(direct(&parse(ORIGIN).unwrap(), &proxy), Err(Permission));
+    let origin = parse(ORIGIN).unwrap();
+    assert_eq!(resolve_route(&origin, &ProxyConfig::Direct), Ok(Route::Direct));
+    for custom in [
+        "http://proxy.example.org",
+        "https://user:pass@proxy.example.org:8443",
+        "socks5h://127.0.0.1:1080",
+    ] {
+        let proxy = ProxyConfig::Custom(custom.into());
+        assert_eq!(resolve_route(&origin, &proxy), Ok(Route::Proxy(None)));
+        assert!(proxied_client(&origin, &proxy, None).is_ok());
+    }
+    for bad in [
+        ProxyConfig::Invalid("bad proxy".into()),
+        ProxyConfig::Custom("ftp://proxy.example.org".into()),
+    ] {
+        assert_eq!(resolve_route(&origin, &bad), Err(Permission));
+        assert!(matches!(proxied_client(&origin, &bad, None), Err(Permission)));
+    }
+    let desktop = SystemProxy {
+        http: None,
+        https: Some("http://127.0.0.1:7890".into()),
+        all: None,
+        no_proxy: Vec::new(),
+    };
+    let system = ProxyConfig::System;
+    assert!(desktop_proxy_intercepts(&origin, &desktop));
+    assert!(proxied_client(&origin, &system, Some(&desktop)).is_ok());
+    let all_desktop = SystemProxy {
+        http: None,
+        https: None,
+        all: Some("socks5h://127.0.0.1:1080".into()),
+        no_proxy: Vec::new(),
+    };
+    assert!(desktop_proxy_intercepts(&origin, &all_desktop));
+    let http_only_desktop = SystemProxy {
+        http: Some("http://127.0.0.1:7890".into()),
+        https: None,
+        all: None,
+        no_proxy: Vec::new(),
+    };
+    assert!(!desktop_proxy_intercepts(&origin, &http_only_desktop));
+    let bypassed_desktop = SystemProxy {
+        http: None,
+        https: Some("http://127.0.0.1:7890".into()),
+        all: None,
+        no_proxy: vec!["*.example.org".into()],
+    };
+    assert!(!desktop_proxy_intercepts(&origin, &bypassed_desktop));
+}
+
+#[tokio::test]
+async fn custom_proxy_allows_https_and_preserves_guards() {
+    use crate::markdown_preview::PreviewError::Unbound;
+    use std::cell::Cell;
+
+    let proxy = ProxyConfig::Custom("http://127.0.0.1:7890".into());
+    let mut config = Config {
+        proxy: proxy.clone(),
+        ..Default::default()
+    };
+
+    let mock = Mock::default();
+    mock.redirect(302, "/next");
+    mock.redirect(307, "//cdn.example.org/img?sig=a%2Fb&k=2");
+    mock.redirect(308, "https://store.example.org:8443/raw?token=x");
+    let jpeg = sample(image::ImageFormat::Jpeg);
+    let response = HttpResponse::builder()
+        .header("content-type", "application/octet-stream")
+        .body(jpeg.clone())
+        .unwrap();
+    mock.replies.borrow_mut().push_back(Ok(response.into()));
+    let bytes = mock.run(&config).await.unwrap();
+    assert_eq!(bytes, jpeg);
+    assert!(mock.dns.borrow().is_empty());
+    assert!(mock.requests.borrow().is_empty());
+    {
+        let calls = mock.proxied_requests.borrow();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, ORIGIN);
+        assert_eq!(calls[1].0, "https://files.example.org/next");
+        assert_eq!(calls[2].0, "https://cdn.example.org/img?sig=a%2Fb&k=2");
+        assert_eq!(calls[3].0, "https://store.example.org:8443/raw?token=x");
+        assert!(calls.iter().all(|(_, used)| used == &proxy));
+    }
+
+    for public_ip in [
+        "https://1.1.1.1/img.png",
+        "https://[2606:4700:4700::1111]:8443/img.png",
+    ] {
+        let mock = Mock::default();
+        let response = HttpResponse::builder().body(jpeg.clone()).unwrap();
+        mock.replies.borrow_mut().push_back(Ok(response.into()));
+        assert_eq!(mock.run_url(public_ip, &config).await.unwrap(), jpeg);
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert_eq!(mock.proxied_requests.borrow().len(), 1);
+    }
+
+    for blocked in [
+        "https://localhost/img.png",
+        "https://printer.local/img.png",
+        "https://svc.internal/img.png",
+        "https://127.0.0.1/img.png",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]/img.png",
+        "https://10.0.0.1/img.png",
+    ] {
+        let mock = Mock::default();
+        assert_eq!(mock.run_url(blocked, &config).await, Err(Permission));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert!(mock.proxied_requests.borrow().is_empty());
+    }
+
+    for (next, expected) in [
+        (ORIGIN, Redirect),
+        ("http://example.org/img.png", Redirect),
+        ("file:///tmp/img.png", Redirect),
+        ("https://localhost/", Permission),
+        ("https://printer.local/", Permission),
+        ("https://127.0.0.1/", Permission),
+        ("https://169.254.169.254/", Permission),
+        ("https://[::1]/", Permission),
+    ] {
+        let mock = Mock::default();
+        mock.redirect(301, next);
+        assert_eq!(mock.run(&config).await, Err(expected));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert_eq!(mock.proxied_requests.borrow().len(), 1);
+    }
+
+    for invalid_proxy in [
+        ProxyConfig::Invalid("invalid proxy".into()),
+        ProxyConfig::Custom("ftp://proxy.example.org".into()),
+    ] {
+        let bad_cfg = Config {
+            proxy: invalid_proxy,
+            ..Default::default()
+        };
+        let mock = Mock::default();
+        assert_eq!(mock.run(&bad_cfg).await, Err(Permission));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert!(mock.proxied_requests.borrow().is_empty());
+    }
+
+    for stop in 1..=2 {
+        let mock = Mock::default();
+        let checks = Cell::new(0);
+        let recheck = || {
+            checks.set(checks.get() + 1);
+            std::future::ready(if checks.get() == stop {
+                Err(Unbound)
+            } else {
+                Ok(())
+            })
+        };
+        let url = parse(ORIGIN).unwrap();
+        let result = follow(url, ORIGIN.into(), &config, "build", &mock, recheck).await;
+        assert_eq!(result, Err(Unbound));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert!(mock.proxied_requests.borrow().is_empty());
+    }
+
+    for action in ["deny", "ask"] {
+        let mock = Mock::default();
+        let rules = json!({"webfetch": action});
+        config.permission = ref_config::PermissionRules::from_value(&rules).0;
+        assert_eq!(mock.run(&config).await, Err(Permission));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert!(mock.proxied_requests.borrow().is_empty());
+
+        let mock = Mock::default();
+        mock.redirect(307, "https://cdn.example.org/a");
+        let rules = json!({"webfetch": {"https://cdn.example.org/*": action}});
+        config.permission = ref_config::PermissionRules::from_value(&rules).0;
+        assert_eq!(mock.run(&config).await, Err(Permission));
+        assert!(mock.dns.borrow().is_empty());
+        assert!(mock.requests.borrow().is_empty());
+        assert_eq!(mock.proxied_requests.borrow().len(), 1);
+    }
 }
 
 #[tokio::test]

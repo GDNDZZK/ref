@@ -4,8 +4,9 @@ mod tests;
 use super::{Config, MAX_BYTES, Preview, Result, authorize, blocking, limited_read};
 use super::{Limit, Permission, Redirect, Timeout, Unavailable};
 use ref_config::ProxyConfig;
+use ref_sys::proxy::SystemProxy;
 use reqwest::header::{CONTENT_ENCODING, CONTENT_RANGE, LOCATION};
-use reqwest::{Client, Request, Response, StatusCode, Url};
+use reqwest::{Client, ClientBuilder, Request, Response, StatusCode, Url};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -98,19 +99,64 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
-fn direct(url: &Url, proxy: &ProxyConfig) -> Result<()> {
+fn validate_host_or_public_ip(url: &Url) -> Result<()> {
+    let host = url.host_str().ok_or(Permission)?;
+    if url.port_or_known_default().is_none() {
+        return Err(Permission);
+    }
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) if public(ip) => Ok(()),
+        Ok(_) => Err(Permission),
+        Err(_) => validate_host(host),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    Direct,
+    Proxy(Option<SystemProxy>),
+}
+
+fn desktop_proxy_intercepts(url: &Url, desktop: &SystemProxy) -> bool {
+    let Ok(uri) = url.as_str().parse() else {
+        return false;
+    };
+    let mut builder = hyper_util::client::proxy::matcher::Matcher::builder();
+    if let Some(http) = desktop.http.as_deref() {
+        builder = builder.http(http);
+    }
+    if let Some(https) = desktop.https.as_deref() {
+        builder = builder.https(https);
+    }
+    if let Some(all) = desktop.all.as_deref() {
+        builder = builder.all(all);
+    }
+    if let Some(no) = desktop.no_proxy_csv() {
+        builder = builder.no(no);
+    }
+    builder.build().intercept(&uri).is_some()
+}
+
+fn resolve_route(url: &Url, proxy: &ProxyConfig) -> Result<Route> {
     match proxy {
-        ProxyConfig::Direct => Ok(()),
-        ProxyConfig::Custom(_) | ProxyConfig::Invalid(_) => Err(Permission),
+        ProxyConfig::Direct => Ok(Route::Direct),
+        ProxyConfig::Invalid(_) => Err(Permission),
+        ProxyConfig::Custom(raw) => {
+            crate::http::validate_proxy_url(raw).map_err(|_| Permission)?;
+            Ok(Route::Proxy(None))
+        }
         ProxyConfig::System => {
             let uri = url.as_str().parse().map_err(|_| Permission)?;
             let matcher = hyper_util::client::proxy::matcher::Matcher::from_system();
-            if matcher.intercept(&uri).is_some()
-                || crate::http::resolve_desktop_proxy(url, proxy).is_some()
-            {
-                return Err(Permission);
+            if matcher.intercept(&uri).is_some() {
+                return Ok(Route::Proxy(None));
             }
-            Ok(())
+            if let Some(desktop) = crate::http::resolve_desktop_proxy(url, proxy)
+                && desktop_proxy_intercepts(url, &desktop)
+            {
+                return Ok(Route::Proxy(Some(desktop)));
+            }
+            Ok(Route::Direct)
         }
     }
 }
@@ -118,15 +164,23 @@ fn direct(url: &Url, proxy: &ProxyConfig) -> Result<()> {
 trait Transport {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>>;
     async fn send(&self, request: Request, pinned: &[SocketAddr]) -> Result<Response>;
+    async fn send_proxied(
+        &self,
+        request: Request,
+        proxy: &ProxyConfig,
+        desktop_proxy: Option<&SystemProxy>,
+    ) -> Result<Response>;
 }
 
-struct Direct;
+struct NoDns;
 
-impl reqwest::dns::Resolve for Direct {
+impl reqwest::dns::Resolve for NoDns {
     fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
         Box::pin(async { Err("unpinned host".into()) })
     }
 }
+
+struct Live;
 
 fn network_error(err: reqwest::Error) -> super::PreviewError {
     if err.is_timeout() {
@@ -136,7 +190,31 @@ fn network_error(err: reqwest::Error) -> super::PreviewError {
     }
 }
 
-impl Transport for Direct {
+fn base_client_builder() -> ClientBuilder {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .referer(false)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+}
+
+fn proxied_client(
+    url: &Url,
+    proxy: &ProxyConfig,
+    desktop_proxy: Option<&SystemProxy>,
+) -> Result<Client> {
+    crate::http::apply_proxy(base_client_builder(), url, proxy, desktop_proxy)
+        .map_err(|_| Permission)?
+        .build()
+        .map_err(network_error)
+}
+
+impl Transport for Live {
     async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
         let name = host.to_owned();
         blocking(move || {
@@ -150,18 +228,9 @@ impl Transport for Direct {
 
     async fn send(&self, request: Request, pinned: &[SocketAddr]) -> Result<Response> {
         let name = request.url().host_str().ok_or(Permission)?;
-        let client = Client::builder()
-            .https_only(true)
+        let client = base_client_builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .no_zstd()
-            .dns_resolver(Direct)
+            .dns_resolver(NoDns)
             .resolve_to_addrs(name, pinned)
             .build()
             .map_err(network_error)?;
@@ -174,17 +243,25 @@ impl Transport for Direct {
         }
         Ok(response)
     }
+
+    async fn send_proxied(
+        &self,
+        request: Request,
+        proxy: &ProxyConfig,
+        desktop_proxy: Option<&SystemProxy>,
+    ) -> Result<Response> {
+        let client = proxied_client(request.url(), proxy, desktop_proxy)?;
+        client.execute(request).await.map_err(network_error)
+    }
 }
 
 async fn addresses(url: &Url, transport: &impl Transport) -> Result<Vec<SocketAddr>> {
+    validate_host_or_public_ip(url)?;
     let host = url.host_str().ok_or(Permission)?;
     let port = url.port_or_known_default().ok_or(Permission)?;
     let addrs = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => {
-            validate_host(host)?;
-            transport.resolve(host, port).await?
-        }
+        Err(_) => transport.resolve(host, port).await?,
     };
     if addrs.is_empty() {
         return Err(Unavailable);
@@ -276,13 +353,24 @@ async fn follow<F: Future<Output = Result<()>>>(
         recheck().await?;
         authorize(cfg, agent, "webfetch", &raw)?;
         authorize(cfg, agent, "webfetch", url.as_str())?;
+        validate_host_or_public_ip(&url)?;
         let (target, proxy) = (url.clone(), cfg.proxy.clone());
-        blocking(move || direct(&target, &proxy)).await?;
+        let route = blocking(move || resolve_route(&target, &proxy)).await?;
         recheck().await?;
-        let pinned = addresses(&url, transport).await?;
-        recheck().await?;
-        let request = Request::new(reqwest::Method::GET, url.clone());
-        let response = transport.send(request, &pinned).await?;
+        let response = match route {
+            Route::Direct => {
+                let pinned = addresses(&url, transport).await?;
+                recheck().await?;
+                let request = Request::new(reqwest::Method::GET, url.clone());
+                transport.send(request, &pinned).await?
+            }
+            Route::Proxy(desktop_proxy) => {
+                let request = Request::new(reqwest::Method::GET, url.clone());
+                transport
+                    .send_proxied(request, &cfg.proxy, desktop_proxy.as_ref())
+                    .await?
+            }
+        };
         match response.status() {
             StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
@@ -302,7 +390,7 @@ async fn follow<F: Future<Output = Result<()>>>(
 
 pub(super) async fn fetch_https(url: Url, raw: String, preview: &Arc<Preview>) -> Result<Vec<u8>> {
     let b = &preview.binding;
-    let work = follow(url, raw, &b.cfg, &b.agent, &Direct, || {
+    let work = follow(url, raw, &b.cfg, &b.agent, &Live, || {
         let p = preview.clone();
         blocking(move || p.recheck())
     });
