@@ -25,6 +25,7 @@ use crate::tunnel::PendingImage;
 
 const PREFIX: &str = "/api/image/v1/";
 const COOKIE_NAME: &str = "ref_img";
+const EXPORT_HEADER: &str = "x-ref-image-export";
 const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
 const BIND_TTL: Duration = Duration::from_secs(60);
 const COOKIE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -557,6 +558,14 @@ fn single<'a>(headers: &'a HeaderMap, name: &'static str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
+fn is_export_request(headers: &HeaderMap) -> bool {
+    headers.contains_key(EXPORT_HEADER)
+}
+
+fn optional_header_is(headers: &HeaderMap, name: &'static str, expected: &str) -> bool {
+    !headers.contains_key(name) || single(headers, name) == Some(expected)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Endpoint {
     Bind,
@@ -590,16 +599,28 @@ fn address(req: &Request, tls: bool, endpoint: Endpoint) -> Option<(&str, String
             return None;
         }
     }
-    let allowed =
-        |name, expected| !headers.contains_key(name) || single(headers, name) == Some(expected);
-    let expected_dest = if is_post { "empty" } else { "image" };
-    if !allowed("sec-fetch-site", "same-origin")
-        || !allowed("sec-fetch-dest", expected_dest)
-        || headers.contains_key(header::RANGE)
-        || (headers.contains_key("sec-fetch-mode")
-            && single(headers, "sec-fetch-mode")? == "navigate")
-    {
+    if headers.contains_key(header::RANGE) {
         return None;
+    }
+    if is_export_request(headers) {
+        if endpoint != Endpoint::Serve
+            || req.method() != Method::GET
+            || single(headers, EXPORT_HEADER) != Some("1")
+            || single(headers, "sec-fetch-site") != Some("same-origin")
+            || single(headers, "sec-fetch-mode") != Some("same-origin")
+            || single(headers, "sec-fetch-dest") != Some("empty")
+        {
+            return None;
+        }
+    } else {
+        let expected_dest = if is_post { "empty" } else { "image" };
+        if !optional_header_is(headers, "sec-fetch-site", "same-origin")
+            || !optional_header_is(headers, "sec-fetch-dest", expected_dest)
+            || (headers.contains_key("sec-fetch-mode")
+                && single(headers, "sec-fetch-mode")? == "navigate")
+        {
+            return None;
+        }
     }
     let scheme = if tls { "https" } else { "http" };
     Some((tail, format!("{scheme}://{host}")))
@@ -802,7 +823,8 @@ pub(crate) async fn serve(State(state): State<Arc<AppState>>, req: Request) -> R
     else {
         return denied();
     };
-    let mut response = if matches_etag(req.headers(), &etag) {
+    let export = is_export_request(req.headers());
+    let mut response = if !export && matches_etag(req.headers(), &etag) {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         let len = bytes.len();
@@ -815,7 +837,7 @@ pub(crate) async fn serve(State(state): State<Arc<AppState>>, req: Request) -> R
     let headers = response.headers_mut();
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if stable {
+        HeaderValue::from_static(if !export && stable {
             "private, max-age=604800, immutable"
         } else {
             "private, no-store"
@@ -826,7 +848,9 @@ pub(crate) async fn serve(State(state): State<Arc<AppState>>, req: Request) -> R
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    headers.insert(header::ETAG, etag.parse().unwrap());
+    if !export {
+        headers.insert(header::ETAG, etag.parse().unwrap());
+    }
     response
 }
 
@@ -1457,5 +1481,369 @@ mod tests {
             serve(State(state.clone()), req).await.status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn export_get_enforces_fetch_metadata_roles_and_no_store() {
+        let store = Arc::new(ImageStore::new());
+        let state = test_app_state(store.clone());
+        let encoded_a = STANDARD.encode(PNG_A);
+        let encoded_b = STANDARD.encode(PNG_B);
+
+        let owner_link = store
+            .prepare_data(
+                &pending(false, false, false),
+                "image/png",
+                &encoded_a,
+                Some(ResourceVariant::OriginalV1),
+            )
+            .unwrap();
+        let obs_link = store
+            .prepare_data(
+                &pending(true, false, false),
+                "image/png",
+                &encoded_b,
+                Some(ResourceVariant::ObserverV1),
+            )
+            .unwrap();
+
+        let bind_cookie = |bind_code: &str| {
+            let state = state.clone();
+            let body = format!(r#"{{"bind":"{bind_code}"}}"#);
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{PREFIX}bind"))
+                    .header(header::HOST, "127.0.0.1:8800")
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let res = bind(State(state), req).await;
+                assert_eq!(res.status(), StatusCode::NO_CONTENT);
+                res.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .split_once(';')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            }
+        };
+
+        let owner_cookie = bind_cookie(&owner_link.bind).await;
+        let obs_cookie = bind_cookie(&obs_link.bind).await;
+        let owner_url = format!("{PREFIX}{}", owner_link.object);
+        let obs_url = format!("{PREFIX}{}", obs_link.object);
+
+        let export_builder = |url: &str, cookie: &str| {
+            axum::http::Request::builder()
+                .uri(url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, cookie)
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+        };
+
+        // Normal GET keeps immutable caching, ETag, and 304 behavior.
+        let normal_req = axum::http::Request::builder()
+            .uri(&owner_url)
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::COOKIE, owner_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), normal_req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let etag = res.headers()[header::ETAG].to_str().unwrap().to_owned();
+        let normal_bytes = to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(normal_bytes.as_ref(), PNG_A);
+
+        // Explicit export GET returns identical full bytes with no-store and skips 304.
+        let export_req = export_builder(&owner_url, &owner_cookie)
+            .header(header::IF_NONE_MATCH, etag.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let export_res = serve(State(state.clone()), export_req).await;
+        assert_eq!(export_res.status(), StatusCode::OK);
+        let expected_len = PNG_A.len().to_string();
+        let headers = export_res.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+        assert_eq!(headers[header::CONTENT_LENGTH], expected_len.as_str());
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[header::VARY], "Cookie");
+        assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+        assert!(!headers.contains_key(header::ETAG));
+        let export_bytes = to_bytes(export_res.into_body(), 1024).await.unwrap();
+        assert_eq!(export_bytes, normal_bytes);
+
+        // Matching Origin header is accepted on export GET.
+        let with_origin = export_builder(&owner_url, &owner_cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), with_origin).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Role isolation: owner reads both; observer reads observer only, never owner.
+        let req = export_builder(&obs_url, &owner_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let owner_obs = serve(State(state.clone()), req).await;
+        assert_eq!(owner_obs.status(), StatusCode::OK);
+        let owner_obs_bytes = to_bytes(owner_obs.into_body(), 1024).await.unwrap();
+        assert_eq!(owner_obs_bytes.as_ref(), PNG_B);
+
+        let req = export_builder(&obs_url, &obs_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let obs_self = serve(State(state.clone()), req).await;
+        assert_eq!(obs_self.status(), StatusCode::OK);
+        let obs_self_bytes = to_bytes(obs_self.into_body(), 1024).await.unwrap();
+        assert_eq!(obs_self_bytes.as_ref(), PNG_B);
+
+        let req = export_builder(&owner_url, &obs_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), req).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Normal GET without the export header still rejects Sec-Fetch-Dest: empty.
+        let plain_empty = axum::http::Request::builder()
+            .uri(&owner_url)
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::COOKIE, owner_cookie.as_str())
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "same-origin")
+            .header("sec-fetch-dest", "empty")
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), plain_empty).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Malformed, missing, duplicate, cross-site, Range, HEAD, or fallback headers fail.
+        let bad_cases: Vec<Request> = vec![
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "0")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "no-cors")
+                .header("sec-fetch-dest", "image")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header(EXPORT_HEADER, "1")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "cross-site")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "cors")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header("sec-fetch-mode", "same-origin")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+            export_builder(&owner_url, &owner_cookie)
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .method(Method::HEAD)
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(format!("{owner_url}?x=1"))
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(header::COOKIE, owner_cookie.as_str())
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+            axum::http::Request::builder()
+                .uri(&owner_url)
+                .header(header::HOST, "127.0.0.1:8800")
+                .header(EXPORT_HEADER, "1")
+                .header("sec-fetch-site", "same-origin")
+                .header("sec-fetch-mode", "same-origin")
+                .header("sec-fetch-dest", "empty")
+                .body(Body::empty())
+                .unwrap(),
+        ];
+        for (idx, req) in bad_cases.into_iter().enumerate() {
+            let status = serve(State(state.clone()), req).await.status();
+            assert_eq!(status, StatusCode::NOT_FOUND, "case {idx} should fail");
+        }
+
+        // Export header is rejected on bind and logout endpoints.
+        let bind_with_export = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PREFIX}bind"))
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(EXPORT_HEADER, "1")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "same-origin")
+            .header("sec-fetch-dest", "empty")
+            .body(Body::from(format!(r#"{{"bind":"{}"}}"#, owner_link.bind)))
+            .unwrap();
+        let res = bind(State(state.clone()), bind_with_export).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let logout_with_export = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PREFIX}logout"))
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, owner_cookie.as_str())
+            .header(EXPORT_HEADER, "1")
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "same-origin")
+            .header("sec-fetch-dest", "empty")
+            .body(Body::empty())
+            .unwrap();
+        let res = logout(State(state.clone()), logout_with_export).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Expired object is rejected on export GET.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let obj = inner.objects.get_mut(&obs_link.object).unwrap();
+            obj.expires = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        let req = export_builder(&obs_url, &obs_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), req).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // Expired cookie is rejected on export GET.
+        let fresh_obs = store
+            .prepare_data(
+                &pending(true, false, false),
+                "image/png",
+                &encoded_b,
+                Some(ResourceVariant::ObserverV1),
+            )
+            .unwrap();
+        let obs_token = obs_cookie.strip_prefix("ref_img=").unwrap();
+        let obs_digest: [u8; 32] = Sha256::digest(obs_token).into();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let entry = inner.cookies.get_mut(&obs_digest).unwrap();
+            entry.expires = Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now);
+        }
+        let fresh_obs_url = format!("{PREFIX}{}", fresh_obs.object);
+        let req = export_builder(&fresh_obs_url, &obs_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), req).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        // After logout, export GET is rejected.
+        let logout_req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PREFIX}logout"))
+            .header(header::HOST, "127.0.0.1:8800")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, owner_cookie.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let res = logout(State(state.clone()), logout_req).await;
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        let req = export_builder(&owner_url, &owner_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let res = serve(State(state.clone()), req).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }
