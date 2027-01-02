@@ -28,13 +28,15 @@ FocusScope {
 	property string lastEditorText: ""
 	property string syncedText: ""
 	property string syncedRaw: ""
-	property string previewText: ""
+	property string lastSyncedControllerRaw: ""
+	property string syncedDisplayRaw: ""
+	property string currentDisplayRaw: ""
+	property bool syncedFormatted: false
+	property bool formattedDisplay: false
 	property bool confirmingReset: false
 	property bool showChanges: false
-	readonly property bool showingPreview: editor.mode === "json" && previewText !== ""
-	readonly property TextEdit activeTextEdit: showingPreview ? previewEditor : rawEditor
 	readonly property bool canCreateSelected: editor.canEdit && !editor.selectedFileExists && !isSubscribedProfile
-	readonly property bool canSave: editor.canEdit && !editor.busy && !showingPreview && !hasBlockingError
+	readonly property bool canSave: editor.canEdit && !editor.busy && !hasBlockingError
 		&& (effectiveDirty || canCreateSelected)
 	readonly property bool canReset: editor.canEdit && (editor.editStatus === "ready" || editor.editStatus === "conflict") && !editor.busy && !hasBlockingError && !pendingDirtyAction
 	readonly property var changes: editor.subscriptionChanges
@@ -132,7 +134,7 @@ FocusScope {
 		}
 	})
 
-	readonly property int lineCount: activeTextEdit.lineCount
+	readonly property int lineCount: rawEditor.lineCount
 	readonly property string lineNumbersText: {
 		const count = Math.max(1, lineCount)
 		if (count * String(count).length + count - 1 > TextEditSupport.maxHighlightChars)
@@ -143,31 +145,29 @@ FocusScope {
 		return lines.join("\n")
 	}
 
-	function refreshPreview(): void {
-		previewText = ""
-		if (editor.mode === "json" && editor.selectedFileExists && !effectiveDirty && editor.parseError === "")
-			previewText = TextEditSupport.indentedConfigPreview(editor.rawText)
-		jsonScroller.contentX = 0
-		jsonScroller.contentY = 0
-	}
-
-	function editOriginal(): void {
-		previewText = ""
-		jsonScroller.contentX = 0
-		jsonScroller.contentY = 0
-		rawEditor.forceActiveFocus()
-	}
-
-	function syncRaw(): void {
+	function syncRaw(formatDisplay: bool): void {
 		if (rawMutating)
 			return
 		rawMutating = true
-		if (rawEditor.text !== editor.rawText)
-			rawEditor.text = editor.rawText
-		lastEditorText = rawEditor.text
-		syncedText = rawEditor.text
-		syncedRaw = editor.rawText
-		rawMutating = false
+		try {
+			const raw = editor.rawText
+			const displayRaw = formatDisplay ? TextEditSupport.formatConfigForEditing(raw) : raw
+			if (displayRaw !== syncedDisplayRaw || rawEditor.text !== syncedText) {
+				if (rawEditor.text !== displayRaw)
+					rawEditor.text = displayRaw
+			}
+			const shown = rawEditor.text
+			syncedRaw = raw
+			lastSyncedControllerRaw = raw
+			syncedDisplayRaw = displayRaw
+			currentDisplayRaw = displayRaw
+			syncedText = shown
+			lastEditorText = shown
+			syncedFormatted = formatDisplay
+			formattedDisplay = formatDisplay
+		} finally {
+			rawMutating = false
+		}
 	}
 
 	function requestReset(target: var, all: bool): void {
@@ -190,7 +190,7 @@ FocusScope {
 			).map(row => [Fields.toArray(row.path), row.kind, row.blocked]))
 		}
 		const original = selection()
-		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd)
+		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd, editor.mode === "json" ? formattedDisplay : true)
 		focusSink.forceActiveFocus()
 		if (!commitSectionPending() || hasBlockingError || selection() !== original)
 			return
@@ -201,7 +201,7 @@ FocusScope {
 		if (!canReset)
 			return
 		confirmingReset = false
-		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd)
+		editor.setDraftSelection(rawEditor.selectionStart, rawEditor.selectionEnd, editor.mode === "json" ? formattedDisplay : true)
 		focusSink.forceActiveFocus()
 		if (commitSectionPending() && !hasBlockingError)
 			editor.undoReset(redo)
@@ -234,7 +234,6 @@ FocusScope {
 	}
 
 	function closeImmediate() {
-		previewText = ""
 		editor.clearResetHistory()
 		Workspace.closeDialog()
 	}
@@ -522,8 +521,10 @@ FocusScope {
 		if (!editor.dirty)
 			editor.open(Workspace.effectiveCwd)
 		profileSelect.value = editor.selectedFile
-		syncRaw()
-		refreshPreview()
+		syncRaw(true)
+		TextEditSupport.clearUndoHistory(rawEditor.textDocument)
+		jsonScroller.contentX = 0
+		jsonScroller.contentY = 0
 		if (Boolean(Workspace.dialogArgs.confirmQuitWindow) && editor.dirty)
 			pendingDirtyAction = { type: "quitWindow" }
 	}
@@ -712,9 +713,7 @@ FocusScope {
 				settling = true
 				const next = action
 				dialog.continueAfterSave = null
-				if (eligible())
-					dialog.previewText = ""
-				// Both assignments can run direct handlers. Stay connected through
+				// The assignment can run direct handlers. Stay connected through
 				// the last check, then detach before invoking the action itself.
 				if (!eligible()) {
 					cancel()
@@ -794,30 +793,36 @@ FocusScope {
 			dialog.confirmingDelete = false
 			dialog.confirmingReset = false
 			dialog.showChanges = false
-			dialog.syncRaw()
+			dialog.syncRaw(true)
 			TextEditSupport.clearUndoHistory(rawEditor.textDocument)
-			dialog.refreshPreview()
+			jsonScroller.contentX = 0
+			jsonScroller.contentY = 0
 		}
-		function onModeChanged(): void { dialog.refreshPreview() }
+		function onModeChanged(): void {
+			if (dialog.editor.mode === "json") {
+				dialog.syncRaw(true)
+				TextEditSupport.clearUndoHistory(rawEditor.textDocument)
+				jsonScroller.contentX = 0
+				jsonScroller.contentY = 0
+			}
+		}
 		function onRawTextChanged(): void {
-			if (dialog.editor.dirty)
-				dialog.previewText = ""
-			dialog.syncRaw()
+			if (dialog.rawMutating)
+				return
+			if (dialog.editor.rawText === dialog.lastSyncedControllerRaw)
+				return
+			dialog.syncRaw(false)
 		}
 		function onOverrideResetRequested(target: var): void { dialog.requestReset(target, false) }
 		function onDraftReplaced(start: int, end: int): void {
 			dialog.confirmingReset = false
-			dialog.previewText = ""
 			dialog.resetSectionSubEditors()
+			dialog.syncRaw(dialog.editor.draftFormattedDisplay())
 			TextEditSupport.clearUndoHistory(rawEditor.textDocument)
 			if (dialog.editor.mode === "json") {
 				rawEditor.select(Math.min(start, rawEditor.length), Math.min(end, rawEditor.length))
 				rawEditor.forceActiveFocus()
 			}
-		}
-		function onSaved(): void {
-			if (!saveFlow.owner && !dialog.pendingDirtyAction && saveFlow.active(dialog.editor) && !dialog.editor.dirty)
-				dialog.previewText = ""
 		}
 	}
 
@@ -2360,40 +2365,12 @@ FocusScope {
 				anchors.fill: parent
 				color: Theme.codeBackground
 
-				Row {
-					id: previewBar
-					visible: dialog.showingPreview
-					x: Theme.dialogPadding
-					spacing: 10
-					Text {
-						anchors.verticalCenter: parent.verticalCenter
-						textFormat: Text.PlainText
-						text: qsTr("Indented preview (read-only)")
-						color: Theme.textMuted
-						font.pixelSize: Theme.smallFontSize
-					}
-					DialogButton {
-						objectName: "configEditOriginalButton"
-						text: qsTr("Edit original")
-						small: true
-						activeFocusOnTab: true
-						onClicked: dialog.editOriginal()
-						Keys.onPressed: event => {
-							if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
-								dialog.editOriginal()
-								event.accepted = true
-							}
-						}
-					}
-				}
-
 				Instantiator {
 					active: panel.shown && jsonScroller.visible
 						&& dialog.editor.rawText.length <= TextEditSupport.maxHighlightChars
-						&& (dialog.showingPreview ? dialog.previewText.length : dialog.lastEditorText.length)
-							<= TextEditSupport.maxHighlightChars
+						&& dialog.lastEditorText.length <= TextEditSupport.maxHighlightChars
 					delegate: SyntaxHighlighter {
-						textEdit: dialog.activeTextEdit
+						textEdit: rawEditor
 						definition: "JSON"
 						theme: Theme.syntaxTheme
 					}
@@ -2402,9 +2379,8 @@ FocusScope {
 				Flickable {
 					id: jsonScroller
 					anchors.fill: parent
-					anchors.topMargin: previewBar.visible ? previewBar.height : 0
-					contentWidth: Math.max(width, gutterBox.width + dialog.activeTextEdit.contentWidth + 32)
-					contentHeight: Math.max(height, dialog.activeTextEdit.contentHeight + 28)
+					contentWidth: Math.max(width, gutterBox.width + rawEditor.contentWidth + 32)
+					contentHeight: Math.max(height, rawEditor.contentHeight + 28)
 					boundsBehavior: Flickable.StopAtBounds
 					clip: true
 
@@ -2441,31 +2417,9 @@ FocusScope {
 					}
 
 					TextEdit {
-						id: previewEditor
-						objectName: "configJsonPreview"
-						visible: dialog.showingPreview
-						text: dialog.previewText
-						readOnly: true
-						textFormat: TextEdit.PlainText
-						x: gutterBox.width + 14
-						y: 14
-						width: Math.max(jsonScroller.width - gutterBox.width - 28, contentWidth + 16)
-						height: Math.max(jsonScroller.height - 28, contentHeight)
-						selectByMouse: true
-						wrapMode: TextEdit.NoWrap
-						tabStopDistance: 16
-						color: Theme.text
-						selectionColor: Theme.selection
-						selectedTextColor: Theme.text
-						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
-						Accessible.name: qsTr("Indented preview (read-only)")
-					}
-
-					TextEdit {
 						id: rawEditor
 						objectName: "configRawJsonEditor"
-						visible: !dialog.showingPreview
-						enabled: visible && !dialog.editor.busy
+						enabled: !dialog.editor.busy
 						readOnly: !dialog.editor.canEdit
 						textFormat: TextEdit.PlainText
 						x: gutterBox.width + 14
@@ -2481,12 +2435,26 @@ FocusScope {
 						font { family: Theme.monoFamily; pixelSize: Theme.codeFontSize }
 						Accessible.name: qsTr("Raw JSONC configuration")
 						onTextChanged: {
-							if (!dialog.rawMutating && dialog.editor.mode === "json" && !dialog.showingPreview
+							if (!dialog.rawMutating && dialog.editor.mode === "json"
 									&& text !== dialog.lastEditorText) {
 								dialog.lastEditorText = text
 								dialog.rawMutating = true
-								dialog.editor.setRawText(text === dialog.syncedText ? dialog.syncedRaw : text)
-								dialog.rawMutating = false
+								try {
+									if (text === dialog.syncedText) {
+										dialog.currentDisplayRaw = dialog.syncedDisplayRaw
+										dialog.formattedDisplay = dialog.syncedFormatted
+										dialog.lastSyncedControllerRaw = dialog.syncedRaw
+										dialog.editor.setRawText(dialog.syncedRaw)
+									} else {
+										const nextRaw = TextEditSupport.mergeConfigEdit(dialog.currentDisplayRaw, text)
+										dialog.currentDisplayRaw = nextRaw
+										dialog.formattedDisplay = false
+										dialog.lastSyncedControllerRaw = nextRaw
+										dialog.editor.setRawText(nextRaw)
+									}
+								} finally {
+									dialog.rawMutating = false
+								}
 							}
 						}
 						Keys.onPressed: event => {
@@ -2499,7 +2467,7 @@ FocusScope {
 							}
 						}
 						Keys.onTabPressed: event => {
-							if (rawEditor.readOnly || dialog.showingPreview || dialog.editor.mode !== "json")
+							if (rawEditor.readOnly || dialog.editor.mode !== "json")
 								return
 							rawEditor.insert(rawEditor.cursorPosition, "  ")
 							event.accepted = true

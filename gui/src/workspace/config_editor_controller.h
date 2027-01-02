@@ -96,7 +96,8 @@ public:
 	Q_INVOKABLE QVariantMap resetGroup(const QStringList& path) const;
 	Q_INVOKABLE QVariantMap resetTarget(const QVariantList& paths) const;
 	Q_INVOKABLE void resetOverrides(const QVariantMap& target, bool all);
-	Q_INVOKABLE void setDraftSelection(int start, int end);
+	Q_INVOKABLE void setDraftSelection(int start, int end, bool formattedDisplay = false);
+	Q_INVOKABLE bool draftFormattedDisplay() const { return m_draftFormattedDisplay; }
 	Q_INVOKABLE void undoReset(bool redo);
 	Q_INVOKABLE void clearResetHistory();
 
@@ -205,6 +206,7 @@ private:
 		QString mode;
 		int start = 0;
 		int end = 0;
+		bool formattedDisplay = false;
 	};
 	struct ResetStep { DraftState before; DraftState after; };
 	struct ResetCheck
@@ -296,6 +298,7 @@ private:
 	QList<ResetStep> m_redo;
 	int m_selectionStart = 0;
 	int m_selectionEnd = 0;
+	bool m_draftFormattedDisplay = false;
 	quint64 m_draftSerial = 0;
 
 	enum class SavePhase { None, Preparing, Sent, Finishing };

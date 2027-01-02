@@ -330,6 +330,7 @@ bool ConfigEditorController::restoreSavedEdits()
 	m_changesDirty = false;
 	m_draftEditsPending = false;
 	m_selectionStart = m_selectionEnd = 0;
+	m_draftFormattedDisplay = true;
 	return clearDraftSteps();
 }
 
@@ -548,15 +549,17 @@ QVariantList ConfigEditorController::subscriptionChanges() const
 	return rows;
 }
 
-void ConfigEditorController::setDraftSelection(int start, int end)
+void ConfigEditorController::setDraftSelection(int start, int end, bool formattedDisplay)
 {
 	m_selectionStart = start;
 	m_selectionEnd = end;
+	m_draftFormattedDisplay = formattedDisplay;
 }
 
 ConfigEditorController::DraftState ConfigEditorController::draft() const
 {
-	return {m_rawText, m_releaseIds, m_anchor, m_anchorChanges, m_origins, m_mode, m_selectionStart, m_selectionEnd};
+	return {m_rawText, m_releaseIds, m_anchor, m_anchorChanges, m_origins, m_mode,
+	        m_selectionStart, m_selectionEnd, m_draftFormattedDisplay};
 }
 
 void ConfigEditorController::resetOverrides(const QVariantMap& target, bool all)
@@ -871,7 +874,7 @@ void ConfigEditorController::adoptReset(ResetReview review)
 			}
 		}
 	}
-	const DraftState after{preview.rawText, preview.releaseIds, *anchor, preview.changes, std::move(origins), mode};
+	const DraftState after{preview.rawText, preview.releaseIds, *anchor, preview.changes, std::move(origins), mode, 0, 0, true};
 	m_redo.clear();
 	m_undo.append(ResetStep{std::move(review.before), after});
 	if(m_undo.size() > MaxResetSteps)
@@ -896,7 +899,7 @@ void ConfigEditorController::restoreDraft(const DraftState& state, const Ordered
 		m_anchor = state.anchor;
 		m_origins = state.origins;
 		m_anchorChanges = state.changes;
-		setDraftSelection(state.start, state.end);
+		setDraftSelection(state.start, state.end, state.formattedDisplay);
 		m_patcher.setOrderedRoot(root);
 		setParseError({});
 		setErrorText({});
