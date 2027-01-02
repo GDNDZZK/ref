@@ -13,9 +13,16 @@ export interface MenuItem {
 }
 
 const props = withDefaults(
-  defineProps<{ x: number; y: number; items: readonly MenuItem[]; open?: boolean }>(),
+  defineProps<{
+    x: number
+    y: number
+    items: readonly MenuItem[]
+    open?: boolean
+    overLightbox?: boolean
+  }>(),
   {
     open: true,
+    overLightbox: false,
   },
 )
 const emit = defineEmits<{ close: [] }>()
@@ -59,13 +66,18 @@ function place(): void {
   element.style.top = `${Math.max(EDGE_MARGIN, top)}px`
 }
 
+let listenSeq = 0
+let unmounted = false
+
 // Keeps the menu inside the window and listens while open.
 watch(
   [() => props.open, () => props.x, () => props.y],
   async ([isOpen]) => {
+    const seq = ++listenSeq
     unlisten()
     if (!isOpen) return
     await nextTick()
+    if (unmounted || seq !== listenSeq || !props.open) return
     place()
     window.addEventListener('pointerdown', onPointerDown, true)
     window.addEventListener('keydown', onKeydown, true)
@@ -73,13 +85,24 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(unlisten)
+onBeforeUnmount(() => {
+  unmounted = true
+  listenSeq += 1
+  unlisten()
+})
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="context-menu" appear>
-      <div v-if="open" ref="menu" class="menu" role="menu" :style="{ left: `${x}px`, top: `${y}px` }">
+      <div
+        v-if="open"
+        ref="menu"
+        class="menu"
+        :class="{ 'over-lightbox': overLightbox }"
+        role="menu"
+        :style="{ left: `${x}px`, top: `${y}px` }"
+      >
         <template v-for="item in items" :key="item.label">
           <div v-if="item.separatorBefore" class="separator" role="separator" />
           <button
@@ -114,6 +137,10 @@ onBeforeUnmount(unlisten)
     0 6px 20px #0000002e;
   transform-origin: top left;
   user-select: none;
+}
+
+.menu.over-lightbox {
+  z-index: 120;
 }
 
 .item {

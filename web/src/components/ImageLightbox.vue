@@ -3,10 +3,13 @@
 import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
+import type { ExportImage } from '../composables/imageExport.ts'
+import { useImageMenu } from '../composables/useImageMenu.ts'
 import { Key } from '../keys.ts'
 import { colors } from '../theme/generated/theme.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
 import Chevron from './Chevron.vue'
+import ContextMenu from './ContextMenu.vue'
 import Icon from './Icon.vue'
 import { LIGHTBOX_MARGIN } from './toolLimits.ts'
 
@@ -17,6 +20,7 @@ export interface LightboxItem {
   error?: string
   svgBackdrop?: 'light' | 'dark'
   decodeFailed?: () => void
+  exportImage?: ExportImage
 }
 
 const MIN_SCALE = 0.25
@@ -87,6 +91,15 @@ interface TouchPoint {
 }
 
 const stageRef = useTemplateRef<HTMLElement>('stageRef')
+const pictureRef = useTemplateRef<HTMLImageElement>('pictureRef')
+const pictureReady = ref(false)
+const {
+  menu: imageMenu,
+  errorText: exportError,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
 const dragging = ref(false)
 const pinching = ref(false)
 const wheelPanning = ref(false)
@@ -489,6 +502,11 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === Key.Escape) {
     event.stopPropagation()
     event.preventDefault()
+    if (imageMenu.value) {
+      event.stopImmediatePropagation()
+      closeImageMenu()
+      return
+    }
     emit('close')
     return
   }
@@ -524,12 +542,57 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 watch([() => props.open, pictureKey], () => {
+  pictureReady.value = false
+  cancelImageMenu()
   resetView()
 })
 
+function matchesPictureUrl(image: HTMLImageElement, url: string): boolean {
+  return image.getAttribute('src') === url || image.src === url
+}
+
+function isPictureReady(image: HTMLImageElement | null, url: string): boolean {
+  if (!image || !image.isConnected || !matchesPictureUrl(image, url)) return false
+  if (pictureReady.value) return true
+  return image.complete && image.naturalWidth > 0
+}
+
+function onPictureLoad(event: Event): void {
+  const image = event.target as HTMLImageElement
+  const url = currentItem.value?.url
+  if (url && image.isConnected && matchesPictureUrl(image, url)) {
+    pictureReady.value = true
+  }
+}
+
 function decodeFailed(event: Event): void {
   const image = event.target as HTMLImageElement
-  if (image.isConnected && image.src === currentItem.value?.url) currentItem.value.decodeFailed?.()
+  const url = currentItem.value?.url
+  if (url && image.isConnected && matchesPictureUrl(image, url)) {
+    pictureReady.value = false
+    cancelImageMenu()
+    currentItem.value?.decodeFailed?.()
+  }
+}
+
+function onImageMenu(event: MouseEvent): void {
+  const item = currentItem.value
+  if (!props.open || !item || !item.url || !item.exportImage) return
+  const target = event.currentTarget as HTMLImageElement | null
+  if (!isPictureReady(target, item.url)) return
+  const capturedKey = pictureKey.value
+  const capturedUrl = item.url
+  const capturedExport = item.exportImage
+  openImageMenu(
+    event,
+    capturedExport,
+    () =>
+      props.open &&
+      pictureKey.value === capturedKey &&
+      currentItem.value?.url === capturedUrl &&
+      currentItem.value?.exportImage === capturedExport &&
+      isPictureReady(pictureRef.value, capturedUrl),
+  )
 }
 
 const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
@@ -557,6 +620,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  cancelImageMenu()
   restoreFocus()
   clearSuppressTimer()
   clearWheelGesture()
@@ -662,6 +726,7 @@ onBeforeUnmount(() => {
             <img
               v-if="currentItem.url"
               :key="pictureKey"
+              ref="pictureRef"
               class="picture"
               :class="{
                 zoomed: scale > 1,
@@ -675,7 +740,9 @@ onBeforeUnmount(() => {
               :alt="currentItem.caption"
               draggable="false"
               :style="pictureStyle"
+              @load="onPictureLoad"
               @error="decodeFailed"
+              @contextmenu="onImageMenu"
               @dblclick.stop="toggleDoubleClickZoom"
               @pointerdown="handlePointerDown"
               @pointermove="handlePointerMove"
@@ -695,9 +762,20 @@ onBeforeUnmount(() => {
           </div>
           <figcaption v-if="currentItem.caption" class="caption">{{ currentItem.caption }}</figcaption>
         </figure>
+        <div v-if="exportError" class="export-error" role="status" @click.stop>
+          {{ exportError }}
+        </div>
       </div>
     </Transition>
   </Teleport>
+  <ContextMenu
+    v-if="imageMenu"
+    :x="imageMenu.x"
+    :y="imageMenu.y"
+    :items="imageMenu.items"
+    over-lightbox
+    @close="closeImageMenu"
+  />
 </template>
 
 <style scoped>
@@ -903,6 +981,23 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   transform: translateX(-50%);
   pointer-events: none;
+}
+
+.export-error {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  z-index: 3;
+  max-width: calc(100vw - 48px);
+  padding: 6px 12px;
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow:
+    inset 0 0 0 1px var(--danger-text),
+    0 6px 20px #0000002e;
+  color: var(--danger-text);
+  font-size: var(--small-font-size);
+  transform: translateX(-50%);
 }
 
 .close {

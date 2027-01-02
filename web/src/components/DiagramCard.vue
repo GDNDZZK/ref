@@ -3,17 +3,22 @@
 // image preview, error fallback, and lazy ImageLightbox integration.
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { ExportImage } from '../composables/imageExport.ts'
 import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
+import { useImageMenu } from '../composables/useImageMenu.ts'
 import type { CodeBlock } from '../model/blocks.ts'
 import { colors } from '../theme/generated/theme.ts'
+import ContextMenu from './ContextMenu.vue'
 import Icon from './Icon.vue'
 import ImageLightbox, { type LightboxItem } from './ImageLightbox.vue'
 import TextButton from './TextButton.vue'
 
 export interface DiagramImage {
   url: string
+  svg: string
   width: number
   height: number
+  background?: string
 }
 
 const props = withDefaults(
@@ -47,10 +52,17 @@ const { copied, copy } = useCopyFeedback(
   () => navigator.clipboard.writeText(props.block.text),
   COPIED_SHOWN_MS,
 )
+const {
+  menu: imageMenu,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
 
 const lightboxOpen = ref(false)
 const lightboxEverOpened = ref(false)
 const imageReady = ref(false)
+const loadedUrl = ref<string | undefined>(undefined)
 
 const label = computed(() => props.block.language || props.kind)
 const showingDiagram = computed(() => props.diagram !== undefined && !props.showingSource)
@@ -73,18 +85,39 @@ const containerStyle = computed(() => {
   }
 })
 
-const svgLightboxItems = computed<readonly LightboxItem[]>(() => {
-  if (props.kind !== 'svg' || !props.diagram) return []
-  const url = props.diagram.url
+const diagramExport = computed<ExportImage | undefined>(() => {
+  const current = props.diagram
+  if (!current || !current.svg) return undefined
+  const background =
+    props.kind === 'svg'
+      ? colors[props.svgBackdrop ?? 'light'].background
+      : (current.background ?? colors.light.background)
+  return {
+    kind: props.kind,
+    svg: current.svg,
+    width: current.width,
+    height: current.height,
+    background,
+  }
+})
+
+const diagramLightboxItems = computed<readonly LightboxItem[]>(() => {
+  const current = props.diagram
+  if (!current) return []
+  const url = current.url
   return [
     {
       url,
       caption: label.value,
-      svgBackdrop: props.svgBackdrop,
-      decodeFailed: () => {
-        lightboxOpen.value = false
-        emit('decodeFailed', url)
-      },
+      svgBackdrop: props.kind === 'svg' ? props.svgBackdrop : undefined,
+      exportImage: diagramExport.value,
+      decodeFailed:
+        props.kind === 'svg'
+          ? () => {
+              lightboxOpen.value = false
+              emit('decodeFailed', url)
+            }
+          : undefined,
     },
   ]
 })
@@ -94,6 +127,8 @@ watch(
   () => {
     lightboxOpen.value = false
     imageReady.value = false
+    loadedUrl.value = undefined
+    cancelImageMenu()
   },
 )
 
@@ -101,7 +136,16 @@ watch(
   () => props.diagram?.url,
   (url) => {
     imageReady.value = false
+    loadedUrl.value = undefined
+    cancelImageMenu()
     if (!url) lightboxOpen.value = false
+  },
+)
+
+watch(
+  [() => props.showingSource, () => props.svgBackdrop, () => props.diagram?.background],
+  () => {
+    cancelImageMenu()
   },
 )
 
@@ -115,6 +159,7 @@ function onImageLoad(event: Event): void {
   if (!url || !image.isConnected) return
   if (matchesCurrentUrl(image, url)) {
     imageReady.value = true
+    loadedUrl.value = url
     emit('imageLoaded', url)
   }
 }
@@ -125,12 +170,38 @@ function onImageError(event: Event): void {
   if (!url || !image.isConnected) return
   if (!matchesCurrentUrl(image, url)) return
   imageReady.value = false
+  loadedUrl.value = undefined
   lightboxOpen.value = false
+  cancelImageMenu()
   emit('decodeFailed', url)
+}
+
+function onImageMenu(event: MouseEvent): void {
+  const current = props.diagram
+  const descriptor = diagramLightboxItems.value[0]?.exportImage
+  if (!showingDiagram.value || !imageReady.value || !current || !descriptor) return
+  if (loadedUrl.value !== current.url) return
+  const capturedUrl = current.url
+  const capturedKey = props.block.key
+  const capturedBackdrop = props.svgBackdrop
+  const capturedBg = descriptor.background
+  openImageMenu(
+    event,
+    descriptor,
+    () =>
+      showingDiagram.value &&
+      imageReady.value &&
+      loadedUrl.value === capturedUrl &&
+      props.block.key === capturedKey &&
+      props.diagram?.url === capturedUrl &&
+      props.svgBackdrop === capturedBackdrop &&
+      diagramLightboxItems.value[0]?.exportImage?.background === capturedBg,
+  )
 }
 
 function openLightbox(): void {
   if (!canOpenLightbox.value) return
+  cancelImageMenu()
   lightboxEverOpened.value = true
   lightboxOpen.value = true
 }
@@ -170,6 +241,7 @@ function openLightbox(): void {
         :class="{ 'not-ready': !canOpenLightbox }"
         :aria-label="label"
         @click="openLightbox"
+        @contextmenu="onImageMenu"
       >
         <img
           class="diagram"
@@ -192,10 +264,15 @@ function openLightbox(): void {
     <ImageLightbox
       v-if="lightboxEverOpened"
       :open="lightboxOpen && diagram !== undefined"
-      :images="svgLightboxItems"
-      :url="kind === 'mermaid' ? (diagram?.url ?? '') : ''"
-      :caption="kind === 'mermaid' ? label : ''"
+      :images="diagramLightboxItems"
       @close="lightboxOpen = false"
+    />
+    <ContextMenu
+      v-if="imageMenu"
+      :x="imageMenu.x"
+      :y="imageMenu.y"
+      :items="imageMenu.items"
+      @close="closeImageMenu"
     />
   </div>
 </template>

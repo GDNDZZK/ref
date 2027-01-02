@@ -8,6 +8,7 @@ import { chatSessionKey } from '../composables/chatSessionContext.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { Block } from '../model/blocks.ts'
 import type { ChatSession } from '../model/chatSession.ts'
+import type { ExportImage } from '../composables/imageExport.ts'
 import ChatView from './ChatView.vue'
 import ImageLightbox, { type LightboxItem } from './ImageLightbox.vue'
 
@@ -929,5 +930,81 @@ describe('ImageLightbox', () => {
     expect(picture.classList.contains('svg-backdrop-dark')).toBe(false)
 
     wrapper.unmount()
+  })
+
+  it('opens over-lightbox menu on ready picture, handles two-step Esc, and shows error status', async () => {
+    const read = vi.fn().mockRejectedValue(new Error('boom'))
+    const exportImg: ExportImage = { kind: 'bitmap', name: 'sample.png', read }
+    const images: LightboxItem[] = [
+      { url: 'https://example.invalid/one.png', caption: 'one', exportImage: exportImg },
+      { url: 'https://example.invalid/two.png', caption: 'two' },
+    ]
+    const wrapper = mount(ImageLightbox, {
+      props: { images, index: 0 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    try {
+      const picture = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+      // Before load, context menu does not open.
+      const beforeLoad = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      picture.dispatchEvent(beforeLoad)
+      await nextTick()
+      expect(beforeLoad.defaultPrevented).toBe(false)
+      expect(document.body.querySelector('.menu')).toBeNull()
+
+      // After load, context menu opens above lightbox scrim with over-lightbox class.
+      picture.dispatchEvent(new Event('load'))
+      const onPic = new MouseEvent('contextmenu', {
+        clientX: 80,
+        clientY: 90,
+        bubbles: true,
+        cancelable: true,
+      })
+      picture.dispatchEvent(onPic)
+      await nextTick()
+      expect(onPic.defaultPrevented).toBe(true)
+      const menu = document.body.querySelector('.menu') as HTMLElement | null
+      expect(menu).not.toBeNull()
+      expect(menu?.classList.contains('over-lightbox')).toBe(true)
+      expect(menu?.querySelectorAll('button[role="menuitem"]')).toHaveLength(2)
+
+      // First Escape closes only the context menu; second Escape closes the lightbox.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await nextTick()
+      expect(document.body.querySelector('.menu')).toBeNull()
+      expect(wrapper.emitted('close')).toBeUndefined()
+
+      // Reopen and trigger Save -> rejected read updates local role="status" banner.
+      picture.dispatchEvent(
+        new MouseEvent('contextmenu', { clientX: 80, clientY: 90, bubbles: true, cancelable: true }),
+      )
+      await nextTick()
+      const buttons = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
+      buttons[1]!.click()
+      await flushPromises()
+      expect(read).toHaveBeenCalledOnce()
+      const status = document.body.querySelector('.scrim .export-error[role="status"]')
+      expect(status?.textContent?.trim()).toBeTruthy()
+
+      // Navigating to an item without exportImage clears error and does not infer export type.
+      await wrapper.setProps({ index: 1 })
+      await nextTick()
+      expect(document.body.querySelector('.scrim .export-error')).toBeNull()
+      const nextPic = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+      nextPic.dispatchEvent(new Event('load'))
+      const noExport = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+      nextPic.dispatchEvent(noExport)
+      await nextTick()
+      expect(noExport.defaultPrevented).toBe(false)
+      expect(document.body.querySelector('.menu')).toBeNull()
+
+      // Second Escape closes lightbox.
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await nextTick()
+      expect(wrapper.emitted('close')).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

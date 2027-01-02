@@ -11,6 +11,11 @@ import DiagramCard, { type DiagramImage } from './DiagramCard.vue'
 
 type MermaidRenderOk = Extract<MermaidRenderResult, { ok: true }>
 
+interface MermaidFrame {
+  result: MermaidRenderOk
+  background: string
+}
+
 const props = defineProps<{ block: CodeBlock }>()
 
 const TRIAL_MIN_MS = 250
@@ -23,7 +28,7 @@ const { t } = useI18n()
 const { isDark } = useTheme()
 
 const manualSource = ref<boolean | null>(null)
-const lastValid = shallowRef<MermaidRenderOk | undefined>(undefined)
+const lastValid = shallowRef<MermaidFrame | undefined>(undefined)
 
 let timer: ReturnType<typeof setTimeout> | undefined
 let interval = TRIAL_MIN_MS
@@ -66,13 +71,14 @@ function runTrial(): void {
   if (tryKey === lastTriedKey) return
   lastTriedKey = tryKey
 
+  const currentTheme = theme.value
   const start = performance.now()
-  const result = renderMermaidSvg(prefix, theme.value, { cache: false })
+  const result = renderMermaidSvg(prefix, currentTheme, { cache: false })
   const elapsed = performance.now() - start
   interval = Math.min(TRIAL_MAX_MS, Math.max(TRIAL_MIN_MS, Math.round(ADAPTIVE_FACTOR * elapsed)))
 
   if (result.ok) {
-    lastValid.value = result
+    lastValid.value = { result, background: currentTheme.bg }
   }
 }
 
@@ -114,29 +120,37 @@ const showingSource = computed(
   () => manualSource.value ?? (props.block.streaming ? lastValid.value === undefined : false),
 )
 
-const rendered = computed<MermaidRenderResult | undefined>(() => {
+const rendered = computed<{ result: MermaidRenderResult; background: string } | undefined>(() => {
   if (props.block.streaming || showingSource.value) return undefined
-  return renderMermaidSvg(props.block.text, theme.value)
+  const currentTheme = theme.value
+  return { result: renderMermaidSvg(props.block.text, currentTheme), background: currentTheme.bg }
 })
 
-const diagramResult = computed<MermaidRenderOk | undefined>(() => {
+const diagramFrame = computed<MermaidFrame | undefined>(() => {
   if (props.block.streaming) {
     return showingSource.value ? undefined : lastValid.value
   }
-  return rendered.value?.ok ? rendered.value : undefined
+  return rendered.value?.result.ok
+    ? { result: rendered.value.result, background: rendered.value.background }
+    : undefined
 })
 
 const diagram = computed<DiagramImage | undefined>(() => {
-  if (!diagramResult.value) return undefined
+  const frame = diagramFrame.value
+  if (!frame) return undefined
   return {
-    url: diagramResult.value.dataUrl,
-    width: diagramResult.value.width,
-    height: diagramResult.value.height,
+    url: frame.result.dataUrl,
+    svg: frame.result.svg,
+    width: frame.result.width,
+    height: frame.result.height,
+    background: frame.background,
   }
 })
 
 const renderError = computed(() =>
-  !props.block.streaming && rendered.value && !rendered.value.ok ? rendered.value.error : undefined,
+  !props.block.streaming && rendered.value && !rendered.value.result.ok
+    ? rendered.value.result.error
+    : undefined,
 )
 
 const errorText = computed(() =>

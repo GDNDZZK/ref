@@ -5,6 +5,7 @@ import {
   mermaidCache,
   postProcessMermaidSvg,
   renderMermaidSvg,
+  safeMermaidExport,
   type MermaidThemeColors,
 } from './render.ts'
 
@@ -208,5 +209,84 @@ describe('completeMermaidPrefix', () => {
 
   it.each(vectors)('%s', (_name, input, expected) => {
     expect(completeMermaidPrefix(input)).toBe(expected)
+  })
+})
+
+describe('safeMermaidExport', () => {
+  it('sanitizes real pele flowchart with CJK labels and sequence diagram into clean static SVG', () => {
+    const flow = renderMermaidSvg('flowchart TD\n  A[开始] --> B[结束]', LIGHT_THEME, { cache: false })
+    expect(flow.ok).toBe(true)
+    if (!flow.ok) return
+    const safeFlow = safeMermaidExport(flow.svg)
+    expect(safeFlow).toBeDefined()
+    expect(safeFlow).toContain('xmlns="http://www.w3.org/2000/svg"')
+    expect(safeFlow).toContain('开始')
+    expect(safeFlow).toContain('结束')
+    expect(safeFlow).not.toContain('style=')
+    expect(safeFlow).not.toContain('<script')
+    expect(safeFlow).not.toContain('xmlns=""')
+
+    const seq = renderMermaidSvg('sequenceDiagram\n  Alice->>Bob: 你好\n  Bob-->>Alice: 收到', DARK_THEME, {
+      cache: false,
+    })
+    expect(seq.ok).toBe(true)
+    if (!seq.ok) return
+    const safeSeq = safeMermaidExport(seq.svg)
+    expect(safeSeq).toBeDefined()
+    expect(safeSeq).toContain('Alice')
+    expect(safeSeq).toContain('你好')
+    expect(safeSeq).not.toContain('style=')
+  })
+
+  it('preserves valid same-document marker and gradient references and converts safe inline styles', () => {
+    const input = [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80" width="120" height="80"',
+      ' style="max-width:100%;height:auto;color:#111;font:14px sans-serif;font-family:Inter, sans-serif;text-transform:none">',
+      '  <defs>',
+      '    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">',
+      '      <path d="M 0 0 L 10 5 L 0 10 z" fill="#222" />',
+      '    </marker>',
+      '    <linearGradient id="g1" x1="0%" y1="0%" x2="100%" y2="0%">',
+      '      <stop offset="0%" style="stop-color:#356889;stop-opacity:0.9" />',
+      '      <stop offset="100%" stop-color="#7aa2f7" />',
+      '    </linearGradient>',
+      '  </defs>',
+      '  <rect x="4" y="4" width="112" height="72" style="fill:url(#g1);rx:6px" />',
+      '  <path d="M 10 40 L 100 40" stroke="#222" marker-end="url(#arrow)" />',
+      '  <text x="60" y="30" xml:space="preserve" style="text-decoration:underline;font-weight:bold">Hi</text>',
+      '</svg>',
+    ].join('\n')
+
+    const out = safeMermaidExport(input)
+    expect(out).toBeDefined()
+    expect(out).not.toContain('style=')
+    expect(out).toContain('fill="url(#g1)"')
+    expect(out).toContain('marker-end="url(#arrow)"')
+    expect(out).toContain('rx="6"')
+    expect(out).toContain('stop-color="#356889"')
+    expect(out).toContain('text-decoration="underline"')
+    expect(out).toContain('font-weight="bold"')
+    expect(out).toContain('xml:space="preserve"')
+  })
+
+  it('rejects DTD, scripts, events, animations, external URLs, dangling refs, and unsafe CSS', () => {
+    const rejected = [
+      '<!DOCTYPE svg [<!ENTITY xxe "bad">]><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><text>&xxe;</text></svg>',
+      '<?xml-stylesheet type="text/css" href="https://evil.invalid/a.css"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"/>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>alert(1)</script></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" onload="alert(1)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><animate attributeName="x" from="0" to="10" dur="1s"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><foreignObject width="10" height="10"><div>x</div></foreignObject></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><image href="https://evil.invalid/a.png" width="10" height="10"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><a href="https://evil.invalid"><rect width="10" height="10"/></a></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M0 0 L10 10" marker-end="url(#missing)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="url(https://evil.invalid/g.svg#g)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" style="background:url(https://evil.invalid/x.png)"/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://evil.invalid" viewBox="0 0 10 10"><x:rect/></svg>',
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" style="fill:var(--_bg)"/></svg>',
+    ]
+    for (const sample of rejected) {
+      expect(safeMermaidExport(sample)).toBeUndefined()
+    }
   })
 })

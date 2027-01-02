@@ -14,6 +14,7 @@ type SvgPreviewOk = Extract<SvgPreview, { ok: true }>
 interface SvgResource {
   id: number
   url: string
+  svg: string
   width: number
   height: number
   trial: boolean
@@ -112,6 +113,7 @@ function createBlobResource(preview: SvgPreviewOk, trial: boolean): SvgResource 
     return {
       id: nextResourceId++,
       url,
+      svg: preview.svg,
       width: preview.width,
       height: preview.height,
       trial,
@@ -217,6 +219,7 @@ const diagram = computed<DiagramImage | undefined>(() => {
   if (!resource.value) return undefined
   return {
     url: resource.value.url,
+    svg: resource.value.svg,
     width: resource.value.width,
     height: resource.value.height,
   }

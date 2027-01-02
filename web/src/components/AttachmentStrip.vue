@@ -1,15 +1,56 @@
 <script setup lang="ts">
 // Thumbnails of the attached images, above the text in the input box.
+import { watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useImageMenu } from '../composables/useImageMenu.ts'
 import type { Attachment } from '../composer/draft.ts'
 import { dataUrl } from '../composer/images.ts'
+import { localImageReader } from '../model/imagePreviews.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
+import ContextMenu from './ContextMenu.vue'
 import Icon from './Icon.vue'
 
-defineProps<{ attachments: readonly Attachment[] }>()
+const props = defineProps<{ attachments: readonly Attachment[] }>()
 const emit = defineEmits<{ remove: [token: string]; preview: [index: number] }>()
 
 const { t } = useI18n()
+const {
+  menu: imageMenu,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
+let activeToken: string | undefined
+
+function onImageMenu(event: MouseEvent, attachment: Attachment): void {
+  const { token, name, image } = attachment
+  const { mime, data } = image
+  if (!mime || !data) return
+  const isCurrent = (): boolean =>
+    props.attachments.some(
+      (entry) => entry.token === token && entry.image.mime === mime && entry.image.data === data,
+    )
+  activeToken = token
+  openImageMenu(
+    event,
+    {
+      kind: 'bitmap',
+      name,
+      read: localImageReader({ mime, data }),
+    },
+    isCurrent,
+  )
+}
+
+watch(
+  () => props.attachments.map((entry) => `${entry.token}:${entry.image.mime}:${entry.image.data}`).join('\0'),
+  () => {
+    if (activeToken && !props.attachments.some((entry) => entry.token === activeToken)) {
+      activeToken = undefined
+      cancelImageMenu()
+    }
+  },
+)
 </script>
 
 <template>
@@ -21,6 +62,7 @@ const { t } = useI18n()
         :title="attachment.name ?? attachment.token"
         :aria-label="t('composer.attachments.preview', { name: attachment.name ?? attachment.token })"
         @click="emit('preview', index)"
+        @contextmenu="onImageMenu($event, attachment)"
       >
         <img :src="dataUrl(attachment.image)" :alt="attachment.name ?? attachment.token" />
         <span class="hover" aria-hidden="true"><Icon icon="maximize-20" /></span>
@@ -36,6 +78,13 @@ const { t } = useI18n()
       </button>
     </div>
   </TransitionGroup>
+  <ContextMenu
+    v-if="imageMenu"
+    :x="imageMenu.x"
+    :y="imageMenu.y"
+    :items="imageMenu.items"
+    @close="closeImageMenu"
+  />
 </template>
 
 <style scoped>

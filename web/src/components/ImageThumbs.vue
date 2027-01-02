@@ -3,13 +3,17 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref, shallowReactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { paneVisibleKey, useChatSession } from '../composables/chatSessionContext.ts'
+import { ImageExportError, type ExportImage } from '../composables/imageExport.ts'
 import { imageCaption, previewErrorKey, useImageLightbox } from '../composables/imageLightboxContext.ts'
+import { useImageMenu } from '../composables/useImageMenu.ts'
 import type { ImageRef } from '../model/blocks.ts'
-import ImageLightbox from './ImageLightbox.vue'
+import ContextMenu from './ContextMenu.vue'
+import ImageLightbox, { type LightboxItem } from './ImageLightbox.vue'
 import Icon from './Icon.vue'
 import { THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH } from './toolLimits.ts'
 
 const props = withDefaults(defineProps<{ images: ImageRef[]; height?: number; active?: boolean }>(), {
+  height: undefined,
   active: true,
 })
 const session = useChatSession()
@@ -19,6 +23,12 @@ const pageVisible = ref(!document.hidden)
 const enabled = computed(() => props.active && paneVisible.value && session.storedImagesEnabled)
 const exposed = computed(() => enabled.value && pageVisible.value)
 const { t } = useI18n()
+const {
+  menu: imageMenu,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
 const open = ref<number>()
 const everOpened = ref(false)
 
@@ -44,16 +54,35 @@ const indices = new WeakMap<Element, number>()
 const visible = new Set<number>()
 let observer: IntersectionObserver | undefined
 
-function viewerItem(image: ImageRef, index: number, viewer: Viewer) {
+function isViewerCurrent(
+  viewer: Viewer,
+  index: number,
+  id: string,
+  url: string,
+  generation: number,
+  revision: number,
+): boolean {
+  if (!viewerExposed(viewer, index)) return false
+  if (props.images[index]?.id !== id) return false
+  if (session.imageGeneration !== generation || session.imageRevision(id) !== revision) return false
+  if (!bound(id)) return false
+  const entry = settled.get(viewer)
+  if (!entry || entry.status !== 'ready' || entry.id !== id) return false
+  if (entry.generation !== generation || entry.revision !== revision) return false
+  return session.storedUrl(id) === url
+}
+
+function viewerItem(image: ImageRef, index: number, viewer: Viewer): LightboxItem {
   const { id } = image
   const generation = session.imageGeneration
   const entry = settled.get(viewer)
+  const revision = id ? session.imageRevision(id) : 0
   const matches =
     entry !== undefined &&
     id !== undefined &&
     entry.id === id &&
     entry.generation === generation &&
-    entry.revision === session.imageRevision(id) &&
+    entry.revision === revision &&
     bound(id)
   const status = matches ? entry?.status : undefined
   const url = id && status ? session.storedUrl(id) : undefined
@@ -67,7 +96,24 @@ function viewerItem(image: ImageRef, index: number, viewer: Viewer) {
           if (session.storedFailed(id, url, generation, true)) void load(index, true, viewer)
         }
       : undefined
-  return { url: url ?? '', caption: imageCaption(image), error, decodeFailed }
+  const exportImage: ExportImage | undefined =
+    id && url && status === 'ready'
+      ? {
+          kind: 'bitmap',
+          name: image.name ?? undefined,
+          read: async (signal: AbortSignal) => {
+            if (!isViewerCurrent(viewer, index, id, url, generation, revision)) {
+              throw new ImageExportError('expired')
+            }
+            const blob = await session.readImageForExport(id, url, signal)
+            if (!signal.aborted && !isViewerCurrent(viewer, index, id, url, generation, revision)) {
+              throw new ImageExportError('expired')
+            }
+            return blob
+          },
+        }
+      : undefined
+  return { url: url ?? '', caption: imageCaption(image), error, decodeFailed, exportImage }
 }
 
 const items = computed(() => props.images.map((image, index) => viewerItem(image, index, index)))
@@ -204,6 +250,7 @@ watch(
     observer = batch
     for (const el of elements.values()) batch.observe(el)
     onCleanup(() => {
+      cancelImageMenu()
       batch.disconnect()
       observer = undefined
       for (const viewer of new Set([...visible, ...requests.keys(), ...settled.keys()])) {
@@ -217,6 +264,7 @@ watch(
 )
 
 watch([enabled, () => session.imageGeneration], () => {
+  cancelImageMenu()
   open.value = undefined
   everOpened.value = false
 })
@@ -272,6 +320,7 @@ function openThumb(index: number): void {
   if (!image?.id || !viewing(index, index)) return
   if (items.value[index]?.error) return void load(index, true)
   if (!items.value[index]?.url) return
+  cancelImageMenu()
   if (sessionLightbox) {
     // ChatView reauthorizes the selection before assigning its src.
     sessionLightbox.open(image)
@@ -279,6 +328,18 @@ function openThumb(index: number): void {
   }
   everOpened.value = true
   selectStandalone(index)
+}
+
+function onImageMenu(event: MouseEvent, index: number): void {
+  const image = props.images[index]
+  const item = items.value[index]
+  if (!image?.id || !item?.url || !item.exportImage) return
+  const id = image.id
+  const url = item.url
+  const generation = session.imageGeneration
+  const revision = session.imageRevision(id)
+  if (!isViewerCurrent(index, index, id, url, generation, revision)) return
+  openImageMenu(event, item.exportImage, () => isViewerCurrent(index, index, id, url, generation, revision))
 }
 
 function selectStandalone(index: number): void {
@@ -304,6 +365,7 @@ function selectStandalone(index: number): void {
       :aria-disabled="!images[index]?.id || (!item.url && !item.error)"
       :tabindex="images[index]?.id && (item.url || item.error) ? 0 : -1"
       @click="openThumb(index)"
+      @contextmenu="onImageMenu($event, index)"
     >
       <img
         v-if="item.url"
@@ -328,6 +390,13 @@ function selectStandalone(index: number): void {
       @update:index="selectStandalone"
       @retry="load($event, true, 'selection')"
       @close="open = undefined"
+    />
+    <ContextMenu
+      v-if="imageMenu"
+      :x="imageMenu.x"
+      :y="imageMenu.y"
+      :items="imageMenu.items"
+      @close="closeImageMenu"
     />
   </div>
 </template>
