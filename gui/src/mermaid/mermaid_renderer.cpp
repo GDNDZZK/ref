@@ -1,5 +1,5 @@
 #include "mermaid/mermaid_renderer.h"
-
+#include "mermaid/svg_preview.h"
 #include <QFile>
 #include <QFont>
 #include <QFontMetricsF>
@@ -1582,8 +1582,29 @@ QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme)
 	return finalizeRootSvg(withExpandedTspans, fontFamily, theme.bg).toUtf8();
 }
 
-QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize, QString* errorOut)
+bool loadStaticSvgRenderer(QSvgRenderer& renderer, const QByteArray& bytes, DiagramKind kind)
 {
+	renderer.setOptions(QtSvg::DisableAnimations);
+	renderer.setAnimationEnabled(false);
+	if(!renderer.load(bytes) || !renderer.isValid())
+	{
+		return false;
+	}
+	if(kind == DiagramKind::StaticSvg)
+	{
+		renderer.setAspectRatioMode(Qt::KeepAspectRatio);
+	}
+	return true;
+}
+
+QImage rasterizeMermaidSvg(const QByteArray& svg,
+                           const QSizeF& logicalSize,
+                           qreal dpr,
+                           const QSize& requestedSize,
+                           QString* errorOut,
+                           DiagramKind kind)
+{
+	const QString staticSvgError = u"SVG preview unavailable"_s;
 	auto setError = [errorOut](const QString& message) {
 		if(errorOut != nullptr)
 		{
@@ -1596,12 +1617,17 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 	}
 	if(svg.isEmpty())
 	{
-		setError(u"Empty Mermaid SVG"_s);
+		setError(kind == DiagramKind::StaticSvg ? staticSvgError : u"Empty Mermaid SVG"_s);
 		return {};
 	}
-	QSvgRenderer renderer(svg);
-	if(!renderer.isValid())
+	QSvgRenderer renderer;
+	if(!loadStaticSvgRenderer(renderer, svg, kind))
 	{
+		if(kind == DiagramKind::StaticSvg)
+		{
+			setError(staticSvgError);
+			return {};
+		}
 		QXmlStreamReader xml(svg);
 		while(!xml.atEnd())
 		{
@@ -1624,7 +1650,7 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 	const QSizeF baseSize = resolveSvgLogicalSize(renderer, logicalSize);
 	if(!baseSize.isValid() || baseSize.isEmpty())
 	{
-		setError(u"Mermaid SVG has empty logical size"_s);
+		setError(kind == DiagramKind::StaticSvg ? staticSvgError : u"Mermaid SVG has empty logical size"_s);
 		return {};
 	}
 	const qreal safeDpr = (std::isfinite(dpr) && dpr > 0.0) ? dpr : 1.0;
@@ -1649,7 +1675,7 @@ QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qre
 	QImage image(pixelSize, QImage::Format_ARGB32_Premultiplied);
 	if(image.isNull())
 	{
-		setError(u"Failed to allocate Mermaid raster image"_s);
+		setError(kind == DiagramKind::StaticSvg ? staticSvgError : u"Failed to allocate Mermaid raster image"_s);
 		return {};
 	}
 	image.fill(Qt::transparent);
@@ -1670,15 +1696,15 @@ MermaidSvgDocument::MermaidSvgDocument(MermaidSvgDocument&&) noexcept = default;
 
 MermaidSvgDocument& MermaidSvgDocument::operator=(MermaidSvgDocument&&) noexcept = default;
 
-bool MermaidSvgDocument::load(const QByteArray& svg, const QSizeF& logicalSize)
+bool MermaidSvgDocument::load(const QByteArray& svg, const QSizeF& logicalSize, DiagramKind kind)
 {
 	if(svg.isEmpty())
 	{
 		clear();
 		return false;
 	}
-	auto renderer = std::make_unique<QSvgRenderer>(svg);
-	if(!renderer->isValid())
+	auto renderer = std::make_unique<QSvgRenderer>();
+	if(!loadStaticSvgRenderer(*renderer, svg, kind))
 	{
 		clear();
 		return false;
@@ -1800,9 +1826,12 @@ MermaidRenderResult MermaidRenderer::renderSync(const QString& source, const Mer
 	return future.get();
 }
 
-void MermaidRenderer::renderAsync(const QString& source, const MermaidTheme& theme, std::function<void(MermaidRenderResult)> onDone)
+void MermaidRenderer::renderAsync(const QString& source,
+                                  const MermaidTheme& theme,
+                                  std::function<void(MermaidRenderResult)> onDone,
+                                  DiagramKind kind)
 {
-	if(!isAvailable())
+	if(kind == DiagramKind::Mermaid && !isAvailable())
 	{
 		if(onDone)
 		{
@@ -1814,7 +1843,7 @@ void MermaidRenderer::renderAsync(const QString& source, const MermaidTheme& the
 	{
 		if(onDone)
 		{
-			onDone({false, {}, {}, u"Empty diagram"_s});
+			onDone({false, {}, {}, kind == DiagramKind::StaticSvg ? u"SVG preview unavailable"_s : u"Empty diagram"_s});
 		}
 		return;
 	}
@@ -1828,7 +1857,7 @@ void MermaidRenderer::renderAsync(const QString& source, const MermaidTheme& the
 		}
 		else
 		{
-			m_queue.push_back(Task{source, theme, std::move(onDone)});
+			m_queue.push_back(Task{source, theme, std::move(onDone), kind});
 			if(!m_workerRunning)
 			{
 				if(m_worker)
@@ -1898,14 +1927,21 @@ void MermaidRenderer::workerLoop()
 			m_queue.pop_front();
 		}
 
-		if(!state.initialized)
+		MermaidRenderResult result;
+		if(task.kind == DiagramKind::StaticSvg)
 		{
-			initializeEngine(state);
-			std::lock_guard lock(m_mutex);
-			m_engineActive = state.engine != nullptr;
+			result = prepareSvgPreview(task.source);
 		}
-
-		MermaidRenderResult result = executeRender(state, task.source, task.theme);
+		else
+		{
+			if(!state.initialized)
+			{
+				initializeEngine(state);
+				std::lock_guard lock(m_mutex);
+				m_engineActive = state.engine != nullptr;
+			}
+			result = executeRender(state, task.source, task.theme);
+		}
 		lastActivity = std::chrono::steady_clock::now();
 		if(task.onDone)
 		{

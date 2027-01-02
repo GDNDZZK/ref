@@ -83,7 +83,7 @@ signals:
 	void documentChanged();
 	void layoutMetricsChanged();
 	void rasterGenerationChanged();
-
+	void loadFailed();
 protected:
 	void geometryChange(const QRectF& newGeometry, const QRectF& oldGeometry) override;
 	void itemChange(ItemChange change, const ItemChangeData& value) override;

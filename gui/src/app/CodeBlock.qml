@@ -7,6 +7,7 @@ Block {
 	id: block
 
 	required property string language
+	required property bool fenceClosed
 	readonly property alias isMermaid: card.isMermaid
 	readonly property alias mermaidAvailable: card.mermaidAvailable
 	property alias showMermaidSource: card.showMermaidSource
@@ -21,6 +22,7 @@ Block {
 		content: block.content
 		language: block.language
 		streaming: block.streaming
+		fenceClosed: block.fenceClosed
 		onImageClicked: image => {
 			if (block.chat)
 				block.chat.imageClicked(image)

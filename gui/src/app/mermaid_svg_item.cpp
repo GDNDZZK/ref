@@ -297,8 +297,9 @@ void MermaidSvgItem::onDiagramFinished(const QString& key, bool ok, const QByteA
 	}
 	disconnectService();
 
+	const auto kind = refgui::mermaid::MermaidService::kindForKey(m_activeKey);
 	m_snapshot = QImage();
-	if(ok && m_document.load(svg, logicalSize))
+	if(ok && m_document.load(svg, logicalSize, kind))
 	{
 		m_snapshotDirty = true;
 		updateLayoutMetrics();
@@ -308,11 +309,18 @@ void MermaidSvgItem::onDiagramFinished(const QString& key, bool ok, const QByteA
 		return;
 	}
 
+	if(ok && m_service)
+	{
+		m_service->recordError(m_activeKey, kind == refgui::mermaid::DiagramKind::StaticSvg
+			? QStringLiteral("SVG preview unavailable")
+			: QStringLiteral("Failed to render diagram"));
+	}
 	m_document.clear();
 	m_snapshotDirty = false;
 	updateLayoutMetrics();
 	emit documentChanged();
 	update();
+	emit loadFailed();
 }
 
 void MermaidSvgItem::onRerenderTimeout()
@@ -363,7 +371,8 @@ void MermaidSvgItem::reloadDocument()
 
 	if(const std::optional<refgui::mermaid::MermaidService::CachedEntry> cached = m_service->lookupCachedByUrl(m_sourceUrl))
 	{
-		if(cached->ok && m_document.load(cached->svg, cached->logicalSize))
+		const auto kind = refgui::mermaid::MermaidService::kindForKey(m_activeKey);
+		if(cached->ok && m_document.load(cached->svg, cached->logicalSize, kind))
 		{
 			m_snapshotDirty = true;
 			updateLayoutMetrics();
@@ -372,13 +381,19 @@ void MermaidSvgItem::reloadDocument()
 			update();
 			return;
 		}
+		if(cached->ok)
+		{
+			m_service->recordError(m_activeKey, kind == refgui::mermaid::DiagramKind::StaticSvg
+				? QStringLiteral("SVG preview unavailable")
+				: QStringLiteral("Failed to render diagram"));
+		}
 		m_document.clear();
 		updateLayoutMetrics();
 		emit documentChanged();
 		update();
+		emit loadFailed();
 		return;
 	}
-
 	m_document.clear();
 	updateLayoutMetrics();
 	emit documentChanged();

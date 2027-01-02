@@ -45,6 +45,7 @@ struct Block
 	Kind kind = Kind::Markdown;
 	QString content{};
 	QString language{};
+	bool fenceClosed = false;
 	QStringList tableHeaders{};
 	QStringList tableAlignments{};
 	QList<QStringList> tableRows{};

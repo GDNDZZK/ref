@@ -4,23 +4,35 @@ import QtQuick.Controls.Basic
 import RefGui
 import org.kde.syntaxhighlighting
 
-// A fenced code card: language label, copy action, highlighted source, and Mermaid diagram rendering.
+// A fenced code card: language label, copy action, highlighted source, and Mermaid/SVG diagram rendering.
 Rectangle {
 	id: card
 
 	property string content: ""
 	property string language: ""
 	property bool streaming: false
+	property bool fenceClosed: false
 
 	signal imageClicked(var image)
 
-	readonly property bool isMermaid: language.trim().toLowerCase() === "mermaid"
-	readonly property bool mermaidAvailable: typeof Mermaid !== "undefined" && Mermaid !== null && Mermaid.available
+	readonly property string normalizedLanguage: language.trim().toLowerCase()
+	readonly property bool isMermaid: normalizedLanguage === "mermaid"
+	readonly property bool isSvg: normalizedLanguage === "svg"
+	readonly property bool hasDiagramService: typeof Mermaid !== "undefined" && Mermaid !== null
+	readonly property bool mermaidAvailable: hasDiagramService && Mermaid.available
+	readonly property bool svgEligible: isSvg && fenceClosed && !streaming && hasDiagramService
 	readonly property int mermaidTrialInterval: 250
+	readonly property int maxSvgDisplayHeight: 640
 	property string lastValidDiagramUrl: ""
 	property bool showMermaidSource: false
 	property string mermaidError: ""
-	readonly property bool showMermaidDiagram: isMermaid && mermaidAvailable && !showMermaidSource && mermaidError === "" && (!streaming || lastValidDiagramUrl !== "")
+	property string svgError: ""
+	property string svgReadyUrl: ""
+	property string svgReadyKey: ""
+	property var svgDarkOverride: null
+	readonly property bool svgUseDarkBackdrop: svgDarkOverride === null ? Theme.dark : Boolean(svgDarkOverride)
+	readonly property color svgBackdropColor: svgUseDarkBackdrop ? "#16171a" : "#fafaf9"
+	readonly property string svgBackdropName: svgUseDarkBackdrop ? "dark" : "light"
 	readonly property var mermaidTheme: ({
 		bg: Theme.background.toString(),
 		fg: Theme.text.toString(),
@@ -35,12 +47,51 @@ Rectangle {
 		fontFamilyMono: Theme.monoFamily
 	})
 	readonly property real effectiveDpr: Math.max(1, (Screen.devicePixelRatio || 1) * UiScale.factor)
+	readonly property string svgFinalUrl: svgEligible ? Mermaid.urlForSvg(content, effectiveDpr) : ""
+	readonly property string effectiveSvgError: svgError !== ""
+		? svgError
+		: (svgEligible && svgFinalUrl === "" ? qsTr("SVG preview unavailable") : "")
+	readonly property string diagramError: isMermaid ? mermaidError : (isSvg ? effectiveSvgError : "")
 	readonly property string diagramUrl: isMermaid && mermaidAvailable
 		? (streaming ? lastValidDiagramUrl : Mermaid.urlFor(content, mermaidTheme, effectiveDpr))
-		: ""
-	readonly property real bodyHeight: showMermaidDiagram
+		: (isSvg && hasDiagramService ? (streaming ? lastValidDiagramUrl : svgFinalUrl) : "")
+	readonly property bool showMermaidDiagram: isMermaid && mermaidAvailable && !showMermaidSource && mermaidError === "" && (!streaming || lastValidDiagramUrl !== "")
+	readonly property bool shouldLoadSvg: isSvg && hasDiagramService && effectiveSvgError === ""
+		&& ((streaming && lastValidDiagramUrl !== "") || (svgEligible && svgFinalUrl !== ""))
+	readonly property bool svgCurrentLoaded: svgReadyKey !== "" && diagramUrl !== "" && stripQuery(diagramUrl) === svgReadyKey
+	readonly property bool showSvgDiagram: isSvg && hasDiagramService && !showMermaidSource && effectiveSvgError === ""
+		&& (streaming ? (lastValidDiagramUrl !== "" && svgReadyKey !== "") : (svgEligible && svgCurrentLoaded))
+	readonly property bool showDiagram: showMermaidDiagram || showSvgDiagram
+	readonly property bool canToggle: (isMermaid && mermaidAvailable && mermaidError === "" && (!streaming || lastValidDiagramUrl !== ""))
+		|| (isSvg && hasDiagramService && effectiveSvgError === "" && (showSvgDiagram || (showMermaidSource && svgReadyKey !== "" && (streaming ? lastValidDiagramUrl !== "" : svgEligible))))
+	readonly property real bodyHeight: showDiagram
 		? diagramContainer.height
 		: (viewport.height + (errorBanner.visible ? errorBanner.height : 0))
+
+	function stripQuery(url) {
+		const s = url ? url.toString() : ""
+		const q = s.indexOf("?")
+		return q >= 0 ? s.slice(0, q) : s
+	}
+
+	function syncSvgReadyFromImage() {
+		if (!isSvg)
+			return
+		const currentSource = diagramImage.source.toString()
+		if (diagramImage.status === Image.Ready && currentSource !== "" && currentSource === diagramUrl) {
+			svgReadyUrl = currentSource
+			svgReadyKey = stripQuery(currentSource)
+		}
+	}
+
+	function resetSvgPreview(preserveBackdrop) {
+		svgError = ""
+		svgReadyUrl = ""
+		svgReadyKey = ""
+		if (!preserveBackdrop)
+			svgDarkOverride = null
+		syncSvgReadyFromImage()
+	}
 
 	function syncSource() {
 		const next = content
@@ -55,8 +106,12 @@ Rectangle {
 	}
 
 	function scheduleMermaidTrial() {
-		if (streaming && isMermaid && mermaidAvailable && !mermaidTrialTimer.running)
-			mermaidTrialTimer.start()
+		if (!streaming)
+			return
+		if ((isMermaid && mermaidAvailable) || (isSvg && hasDiagramService)) {
+			if (!mermaidTrialTimer.running)
+				mermaidTrialTimer.start()
+		}
 	}
 
 	Timer {
@@ -64,38 +119,88 @@ Rectangle {
 		interval: card.mermaidTrialInterval
 		repeat: false
 		onTriggered: {
-			if (card.streaming && card.isMermaid && card.mermaidAvailable)
+			if (!card.streaming)
+				return
+			if (card.isMermaid && card.mermaidAvailable)
 				Mermaid.requestTrial(card, card.content, card.mermaidTheme, card.effectiveDpr)
+			else if (card.isSvg && card.hasDiagramService)
+				Mermaid.requestSvgTrial(card, card.content, card.effectiveDpr)
 		}
 	}
 
 	Component.onCompleted: { syncSource(); scheduleMermaidTrial() }
+	onLanguageChanged: {
+		mermaidTrialTimer.stop()
+		if (hasDiagramService)
+			Mermaid.cancelTrial(card)
+		lastValidDiagramUrl = ""
+		mermaidError = ""
+		showMermaidSource = false
+		resetSvgPreview(false)
+		scheduleMermaidTrial()
+	}
 	onContentChanged: {
 		mermaidError = ""
+		if (!streaming)
+			resetSvgPreview(false)
 		syncSource()
 		scheduleMermaidTrial()
 	}
-	onMermaidThemeChanged: scheduleMermaidTrial()
-	onEffectiveDprChanged: scheduleMermaidTrial()
+	onFenceClosedChanged: {
+		if (isSvg && !streaming)
+			resetSvgPreview(false)
+	}
+	onMermaidThemeChanged: {
+		if (isMermaid)
+			scheduleMermaidTrial()
+	}
+	onEffectiveDprChanged: {
+		if (streaming)
+			scheduleMermaidTrial()
+	}
 	onStreamingChanged: {
 		if (!streaming) {
 			mermaidTrialTimer.stop()
+			if (hasDiagramService)
+				Mermaid.cancelTrial(card)
 			lastValidDiagramUrl = ""
 			showMermaidSource = false
+			if (isSvg)
+				resetSvgPreview(fenceClosed)
+		} else {
+			scheduleMermaidTrial()
 		}
+	}
+	onDiagramUrlChanged: {
+		if (isSvg)
+			Qt.callLater(syncSvgReadyFromImage)
 	}
 	Connections {
 		target: Theme
 		function onDarkChanged() {
-			card.mermaidError = ""
-			card.scheduleMermaidTrial()
+			if (card.isMermaid) {
+				card.mermaidError = ""
+				card.scheduleMermaidTrial()
+			}
 		}
 	}
 	Connections {
-		target: card.mermaidAvailable ? Mermaid : null
+		target: card.hasDiagramService ? Mermaid : null
 		function onTrialFinished(owner, url, ok) {
-			if (owner === card && ok && card.streaming && card.isMermaid)
+			if (owner !== card || !ok || !card.streaming)
+				return
+			const svgUrl = url.startsWith("image://mermaid/svg-v1-")
+			if ((card.isMermaid && !svgUrl) || (card.isSvg && svgUrl))
 				card.lastValidDiagramUrl = url
+		}
+		function onDiagramFailed(url, error) {
+			if (!card.isSvg || card.streaming || !card.fenceClosed)
+				return
+			if (card.svgFinalUrl !== "" && card.stripQuery(url) === card.stripQuery(card.svgFinalUrl)) {
+				card.svgReadyUrl = ""
+				card.svgReadyKey = ""
+				card.svgError = qsTr("SVG preview unavailable")
+			}
 		}
 	}
 
@@ -112,7 +217,14 @@ Rectangle {
 
 		Text {
 			textFormat: Text.PlainText
-			anchors { left: parent.left; leftMargin: 14; verticalCenter: parent.verticalCenter }
+			anchors {
+				left: parent.left
+				leftMargin: 14
+				right: headerActions.left
+				rightMargin: 8
+				verticalCenter: parent.verticalCenter
+			}
+			elide: Text.ElideRight
 			text: card.language || qsTr("text")
 			color: Theme.textMuted
 			font.family: Theme.monoFamily
@@ -120,18 +232,30 @@ Rectangle {
 		}
 
 		Row {
+			id: headerActions
 			anchors { right: parent.right; rightMargin: 8; verticalCenter: parent.verticalCenter }
 			spacing: 4
 
 			TextButton {
+				id: svgBackdropButton
+				objectName: "svgBackdropButton"
+				visible: card.isSvg && card.showSvgDiagram
+				text: card.svgUseDarkBackdrop ? qsTr("Light background") : qsTr("Dark background")
+				Accessible.name: text
+				onClicked: card.svgDarkOverride = !card.svgUseDarkBackdrop
+			}
+
+			TextButton {
 				id: mermaidToggleButton
-				visible: card.isMermaid && card.mermaidAvailable && card.mermaidError === "" && (!card.streaming || card.lastValidDiagramUrl !== "")
+				objectName: "diagramToggleButton"
+				visible: card.canToggle
 				text: card.showMermaidSource ? qsTr("Diagram") : qsTr("Source")
 				onClicked: card.showMermaidSource = !card.showMermaidSource
 			}
 
 			TextButton {
 				id: copyButton
+				objectName: "codeCardCopyButton"
 				text: copiedFlag.copied ? qsTr("Copied") : qsTr("Copy")
 				onClicked: {
 					Clipboard.setText(card.content)
@@ -145,11 +269,14 @@ Rectangle {
 
 	Item {
 		id: diagramContainer
+		objectName: "codeCardDiagramContainer"
 		y: header.height
 		width: parent.width
 		height: visible ? Math.max(diagramImage.logicalWidth > 0 ? diagramImage.height + 24 : 64, 0) : 0
-		visible: card.showMermaidDiagram
-		readonly property bool ready: diagramImage.status === Image.Ready
+		visible: card.showDiagram
+		readonly property bool ready: card.isSvg
+			? (diagramImage.status === Image.Ready && diagramImage.source.toString() !== "" && diagramImage.source.toString() === card.diagramUrl)
+			: (diagramImage.status === Image.Ready)
 		readonly property real hoverDim: 0.12
 		readonly property int cornerIcon: 20
 
@@ -160,10 +287,11 @@ Rectangle {
 		}
 
 		Rectangle {
+			objectName: "diagramBackdrop"
 			anchors { fill: parent; topMargin: 1; leftMargin: 1; rightMargin: 1; bottomMargin: 1 }
 			bottomLeftRadius: Math.max(0, Theme.radius - 1)
 			bottomRightRadius: Math.max(0, Theme.radius - 1)
-			color: Theme.background
+			color: card.isSvg ? card.svgBackdropColor : Theme.background
 		}
 
 		Image {
@@ -173,16 +301,33 @@ Rectangle {
 			readonly property real logicalWidth: implicitWidth / dpr
 			readonly property real logicalHeight: implicitHeight / dpr
 			readonly property real maxDiagramWidth: Math.max(0, card.width - 28)
-			width: logicalWidth > 0 ? Math.min(logicalWidth, maxDiagramWidth) : 0
-			height: logicalWidth > 0 ? width * (logicalHeight / logicalWidth) : 0
+			readonly property real displayScale: card.isSvg && logicalWidth > 0 && logicalHeight > 0
+				? Math.min(1.0, maxDiagramWidth / logicalWidth, card.maxSvgDisplayHeight / logicalHeight)
+				: (logicalWidth > 0 ? Math.min(1.0, maxDiagramWidth / logicalWidth) : 0)
+			width: logicalWidth > 0 ? logicalWidth * displayScale : 0
+			height: logicalHeight > 0 ? logicalHeight * displayScale : 0
 			asynchronous: true
 			retainWhileLoading: true
 			fillMode: Image.PreserveAspectFit
 			smooth: width !== logicalWidth || Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
-			source: card.showMermaidDiagram ? card.diagramUrl : ""
+			source: card.showMermaidDiagram || card.shouldLoadSvg ? card.diagramUrl : ""
 			onStatusChanged: {
+				const currentSource = source.toString()
+				if (currentSource === "" || currentSource !== card.diagramUrl)
+					return
+				if (card.isSvg) {
+					if (status === Image.Ready) {
+						card.svgReadyUrl = currentSource
+						card.svgReadyKey = card.stripQuery(currentSource)
+					} else if (status === Image.Error && !card.streaming) {
+						card.svgReadyUrl = ""
+						card.svgReadyKey = ""
+						card.svgError = qsTr("SVG preview unavailable")
+					}
+					return
+				}
 				if (status === Image.Error && card.mermaidAvailable && !card.streaming) {
-					const err = Mermaid.errorFor(source.toString())
+					const err = Mermaid.errorFor(currentSource)
 					card.mermaidError = err !== "" ? err : qsTr("Failed to render diagram")
 				}
 			}
@@ -222,16 +367,25 @@ Rectangle {
 		TapHandler {
 			enabled: diagramContainer.ready
 			onTapped: {
-				card.imageClicked({
-					sourceUrl: card.diagramUrl,
-					name: card.language || "mermaid",
+				let url = card.diagramUrl
+				if (card.isSvg && !card.streaming && card.fenceClosed && card.hasDiagramService) {
+					const refreshed = Mermaid.urlForSvg(card.content, card.effectiveDpr)
+					if (refreshed !== "" && card.stripQuery(refreshed) === card.stripQuery(url))
+						url = refreshed
+				}
+				const payload = {
+					sourceUrl: url,
+					name: card.language || (card.isSvg ? "svg" : "mermaid"),
 					mime: "image/svg+xml",
 					size: 0
-				})
+				}
+				if (card.isSvg)
+					payload.svgBackdrop = card.svgBackdropName
+				card.imageClicked(payload)
 			}
 		}
 		Accessible.role: Accessible.Button
-		Accessible.name: card.language || "mermaid"
+		Accessible.name: card.language || (card.isSvg ? "svg" : "mermaid")
 	}
 
 	Flickable {
@@ -240,7 +394,7 @@ Rectangle {
 		y: header.height
 		width: card.width
 		height: source.implicitHeight
-		visible: !card.showMermaidDiagram
+		visible: !card.showDiagram
 		contentWidth: source.width
 		contentHeight: height
 		flickableDirection: Flickable.HorizontalFlick
@@ -280,10 +434,11 @@ Rectangle {
 
 	Item {
 		id: errorBanner
+		objectName: "codeCardErrorBanner"
 		y: header.height + viewport.height
 		width: parent.width
 		height: visible ? errorText.implicitHeight + 16 : 0
-		visible: !card.showMermaidDiagram && card.mermaidError !== ""
+		visible: !card.showDiagram && card.diagramError !== ""
 
 		Rectangle {
 			width: parent.width
@@ -293,14 +448,17 @@ Rectangle {
 
 		Text {
 			id: errorText
+			objectName: "codeCardErrorText"
 			anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 14; rightMargin: 14 }
 			textFormat: Text.PlainText
 			wrapMode: Text.Wrap
 			color: Theme.dangerText
 			font.pixelSize: Theme.smallFontSize
-			text: card.mermaidError === qsTr("Failed to render diagram")
-				? card.mermaidError
-				: qsTr("Failed to render diagram") + ": " + card.mermaidError
+			text: card.isSvg
+				? card.diagramError
+				: (card.mermaidError === qsTr("Failed to render diagram")
+					? card.mermaidError
+					: qsTr("Failed to render diagram") + ": " + card.mermaidError)
 		}
 	}
 

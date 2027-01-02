@@ -249,8 +249,9 @@ private slots:
 	void lineViewSanitizesLineSeparators();
 	void diffBodyHidesInputAndSuccessOutputButShowsErrorOutput();
 	void lineViewTabStopAndContentWidth();
+	void svgCardWaitsForFenceAndFallsBack();
+	void svgLightboxKeepsBackdropAndRedraws();
 };
-
 void TestToolBlock::initTestCase()
 {
 	QQuickStyle::setStyle(u"Basic"_s);
@@ -3486,6 +3487,179 @@ void TestToolBlock::readOnlyChatViewHidesDelayedAndUndoAndPermissionButtons()
 	QVERIFY(!hasVisibleText(view, u"Deny"_s));
 	QTRY_VERIFY(hasVisibleText(view, u"Copy"_s));
 	view->setProperty("model", QVariant::fromValue<QObject*>(nullptr));
+}
+
+void TestToolBlock::svgCardWaitsForFenceAndFallsBack()
+{
+	refgui::mermaid::MermaidService mermaidService;
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/CodeCard.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	constexpr int AsyncWaitTimeoutMs = 5000;
+	// 1. Streaming SVG previews progressively, retains lastValid on bad frame, and falls back to plain source if stopped without closing fence.
+	QSignalSpy trialSpy(&mermaidService, &refgui::mermaid::MermaidService::trialFinished);
+	std::unique_ptr<QObject> created(component.createWithInitialProperties({
+		{u"language"_s, u"SVG"_s},
+		{u"streaming"_s, true},
+		{u"fenceClosed"_s, false},
+		{u"content"_s, u"<svg viewBox=\"0 0 120 60\"><rect x=\"0\" y=\"0\" width=\"60\" height=\"30\" fill=\"#325aaf\"/><cir"_s},
+	}));
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* card = qobject_cast<QQuickItem*>(created.get());
+	QVERIFY(card);
+	card->setParentItem(window.contentItem());
+	card->setWidth(500.0);
+
+	QQuickItem* viewport = findChildByName(card, u"codeCardViewport"_s);
+	QQuickItem* errorBanner = findChildByName(card, u"codeCardErrorBanner"_s);
+	QVERIFY(viewport);
+	QVERIFY(errorBanner);
+	QTRY_VERIFY_WITH_TIMEOUT(card->property("showSvgDiagram").toBool() && !card->property("lastValidDiagramUrl").toString().isEmpty(), AsyncWaitTimeoutMs);
+	QVERIFY(!viewport->isVisible());
+	QVERIFY(!errorBanner->isVisible());
+	const QString firstTrialUrl = card->property("lastValidDiagramUrl").toString();
+
+	// Invalid streaming frame keeps previous valid diagram without showing an error.
+	const qsizetype trialsBeforeBad = trialSpy.count();
+	card->setProperty("content", u"<svg viewBox=\"0 0 0 0\"><rect width=\"10\" height=\"10\"/>"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(trialSpy.count() > trialsBeforeBad, AsyncWaitTimeoutMs);
+	QCOMPARE(trialSpy.last().at(2).toBool(), false);
+	QCOMPARE(card->property("lastValidDiagramUrl").toString(), firstTrialUrl);
+	QVERIFY(card->property("showSvgDiagram").toBool());
+	QVERIFY(!errorBanner->isVisible());
+
+	// Truncated stream ends without closing fence -> falls back to plain source with no error banner.
+	card->setProperty("streaming", false);
+	QTRY_VERIFY(!card->property("showSvgDiagram").toBool());
+	QVERIFY(viewport->isVisible());
+	QVERIFY(!errorBanner->isVisible());
+	QVERIFY(card->property("diagramError").toString().isEmpty());
+
+	// 2. Non-streaming closed valid SVG renders diagram, preserves raw source on toggle/copy, and toggles backdrop.
+	const QString rawValidSvg = u"<!-- raw comment -->\n<svg viewBox=\"0 0 120 60\"><rect width=\"120\" height=\"60\" fill=\"#325aaf\"/></svg>"_s;
+	card->setProperty("content", rawValidSvg);
+	card->setProperty("fenceClosed", true);
+	QTRY_VERIFY_WITH_TIMEOUT(card->property("showSvgDiagram").toBool(), AsyncWaitTimeoutMs);
+	QVERIFY(!viewport->isVisible());
+	QVERIFY(!errorBanner->isVisible());
+	QQuickItem* toggleBtn = findChildByName(card, u"diagramToggleButton"_s);
+	QQuickItem* backdropBtn = findChildByName(card, u"svgBackdropButton"_s);
+	QVERIFY(toggleBtn && toggleBtn->isVisible());
+	QVERIFY(backdropBtn && backdropBtn->isVisible());
+	const QString initialBackdrop = card->property("svgBackdropName").toString();
+	QMetaObject::invokeMethod(backdropBtn, "clicked");
+	QVERIFY(card->property("svgBackdropName").toString() != initialBackdrop);
+	// Toggle to source and verify raw text matches original input.
+	QMetaObject::invokeMethod(toggleBtn, "clicked");
+	QVERIFY(!card->property("showSvgDiagram").toBool());
+	QVERIFY(viewport->isVisible());
+	QQuickItem* sourceEdit = findChildByName(card, u"codeCardSource"_s);
+	QVERIFY(sourceEdit);
+	QCOMPARE(sourceEdit->property("text").toString(), rawValidSvg);
+	QMetaObject::invokeMethod(toggleBtn, "clicked");
+	QVERIFY(card->property("showSvgDiagram").toBool());
+
+	// 3. Closed unsafe SVG falls back to raw source with short error banner (no XML echo).
+	const QString unsafeSvg = u"<svg viewBox=\"0 0 20 20\"><script>alert('secret')</script></svg>"_s;
+	card->setProperty("content", unsafeSvg);
+	QTRY_VERIFY_WITH_TIMEOUT(errorBanner->isVisible(), AsyncWaitTimeoutMs);
+	QVERIFY(!card->property("showSvgDiagram").toBool());
+	QVERIFY(viewport->isVisible());
+	QQuickItem* errorText = findChildByName(card, u"codeCardErrorText"_s);
+	QVERIFY(errorText);
+	QCOMPARE(errorText->property("text").toString(), u"SVG preview unavailable"_s);
+	QVERIFY(!errorText->property("text").toString().contains(u"secret"_s));
+	QVERIFY(!firstTrialUrl.isEmpty());
+	QVERIFY(!mermaidService.renderer().isEngineActive());
+}
+
+void TestToolBlock::svgLightboxKeepsBackdropAndRedraws()
+{
+	refgui::mermaid::MermaidService mermaidService;
+	QQmlEngine engine;
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"mermaid"_s, new refgui::mermaid::MermaidImageProvider(&mermaidService));
+	engine.rootContext()->setContextProperty(u"Mermaid"_s, &mermaidService);
+
+	QQmlComponent cardComp(&engine, QUrl(u"qrc:/qt/qml/RefGui/CodeCard.qml"_s));
+	QVERIFY2(cardComp.isReady(), qPrintable(cardComp.errorString()));
+	QQmlComponent lbComp(&engine, QUrl(u"qrc:/qt/qml/RefGui/Lightbox.qml"_s));
+	QVERIFY2(lbComp.isReady(), qPrintable(lbComp.errorString()));
+
+	QQuickWindow window;
+	window.resize(WindowWidth, WindowHeight);
+	window.show();
+	QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+	constexpr int AsyncWaitTimeoutMs = 5000;
+	const QString validSvg = u"<svg viewBox=\"0 0 200 100\"><rect x=\"10\" y=\"10\" width=\"180\" height=\"80\" fill=\"#325aaf\"/></svg>"_s;
+	std::unique_ptr<QObject> cardObj(cardComp.createWithInitialProperties({
+		{u"language"_s, u"svg"_s},
+		{u"streaming"_s, false},
+		{u"fenceClosed"_s, true},
+		{u"content"_s, validSvg},
+	}));
+	QVERIFY2(cardObj, qPrintable(cardComp.errorString()));
+	auto* card = qobject_cast<QQuickItem*>(cardObj.get());
+	QVERIFY(card);
+	card->setParentItem(window.contentItem());
+	card->setWidth(500.0);
+	QTRY_VERIFY_WITH_TIMEOUT(card->property("showSvgDiagram").toBool(), AsyncWaitTimeoutMs);
+
+	// Force light backdrop on card, then open Lightbox with card's payload.
+	card->setProperty("svgDarkOverride", false);
+	QCOMPARE(card->property("svgBackdropName").toString(), u"light"_s);
+
+	std::unique_ptr<QObject> lbObj(lbComp.create());
+	QVERIFY2(lbObj, qPrintable(lbComp.errorString()));
+	auto* lightbox = qobject_cast<QQuickItem*>(lbObj.get());
+	QVERIFY(lightbox);
+	lightbox->setParentItem(window.contentItem());
+	lightbox->setSize(QSizeF(WindowWidth, WindowHeight));
+
+	const QVariantMap payload{
+		{u"sourceUrl"_s, card->property("diagramUrl").toString()},
+		{u"name"_s, u"svg"_s},
+		{u"mime"_s, u"image/svg+xml"_s},
+		{u"size"_s, 0},
+		{u"svgBackdrop"_s, card->property("svgBackdropName").toString()},
+	};
+	QVERIFY(QMetaObject::invokeMethod(lightbox, "open", Q_ARG(QVariant, u"s1"_s), Q_ARG(QVariant, payload), Q_ARG(QVariant, QVariantList{payload})));
+
+	QQuickItem* svgItem = findChildByName(lightbox, u"lightboxMermaidSvg"_s);
+	QQuickItem* backdropRect = findChildByName(lightbox, u"lightboxSvgBackdrop"_s);
+	QVERIFY(svgItem);
+	QVERIFY(backdropRect);
+	QTRY_VERIFY_WITH_TIMEOUT(svgItem->property("ready").toBool(), AsyncWaitTimeoutMs);
+	QTRY_VERIFY_WITH_TIMEOUT(svgItem->property("rasterGeneration").toInt() >= 1, AsyncWaitTimeoutMs);
+	QVERIFY(backdropRect->isVisible());
+	QCOMPARE(backdropRect->property("color").value<QColor>(), QColor(u"#fafaf9"_s));
+
+	const int genBeforeZoom = svgItem->property("rasterGeneration").toInt();
+	QVERIFY(QMetaObject::invokeMethod(lightbox, "setZoom", Q_ARG(QVariant, 2.0)));
+	QTRY_VERIFY_WITH_TIMEOUT(svgItem->property("rasterGeneration").toInt() > genBeforeZoom, AsyncWaitTimeoutMs);
+
+	// Invalid SVG URL in Lightbox emits loadFailed and closes automatically instead of staying blank.
+	const QString badUrl = mermaidService.urlForSvg(u"<svg viewBox=\"0 0 10 10\"><script>bad()</script></svg>"_s, 1.0);
+	const QVariantMap badPayload{
+		{u"sourceUrl"_s, badUrl},
+		{u"name"_s, u"svg"_s},
+		{u"mime"_s, u"image/svg+xml"_s},
+		{u"size"_s, 0},
+		{u"svgBackdrop"_s, u"dark"_s},
+	};
+	QVERIFY(QMetaObject::invokeMethod(lightbox, "open", Q_ARG(QVariant, u"s1"_s), Q_ARG(QVariant, badPayload), Q_ARG(QVariant, QVariantList{badPayload})));
+	QTRY_VERIFY_WITH_TIMEOUT(!lightbox->property("shown").toBool(), AsyncWaitTimeoutMs);
 }
 
 QTEST_MAIN(TestToolBlock)

@@ -127,6 +127,9 @@ private slots:
 		QCOMPARE(QCoreApplication::translate("refgui::workspace::ConfigEditorController", "No changes to save."), u"没有可写入的更改。"_s);
 		QCOMPARE(QCoreApplication::translate("refgui::workspace::ConfigEditorController", "Saved %1 — click Reload to apply").arg(u"ref.json"_s),
 		         u"已保存 ref.json — 点击“重新加载”生效"_s);
+		QCOMPARE(QCoreApplication::translate("CodeCard", "Light background"), u"浅底"_s);
+		QCOMPARE(QCoreApplication::translate("CodeCard", "Dark background"), u"深底"_s);
+		QCOMPARE(QCoreApplication::translate("CodeCard", "SVG preview unavailable"), u"无法预览 SVG"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Top"), u"到顶"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Bottom"), u"到底"_s);
 		QCOMPARE(QCoreApplication::translate("MessagePositionButton", "Go"), u"跳转"_s);

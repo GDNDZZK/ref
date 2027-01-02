@@ -363,6 +363,18 @@
         <source>Failed to render diagram</source>
         <translation>图表渲染失败</translation>
     </message>
+    <message>
+        <source>Light background</source>
+        <translation>浅底</translation>
+    </message>
+    <message>
+        <source>Dark background</source>
+        <translation>深底</translation>
+    </message>
+    <message>
+        <source>SVG preview unavailable</source>
+        <translation>无法预览 SVG</translation>
+    </message>
 </context>
 <context>
     <name>ColorSwatchPicker</name>

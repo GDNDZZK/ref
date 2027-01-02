@@ -69,6 +69,7 @@ Column {
 					content: segment.modelData.content ?? ""
 					language: segment.modelData.language ?? ""
 					streaming: root.streaming
+					fenceClosed: segment.modelData.fenceClosed === true
 					onImageClicked: image => root.imageClicked(image)
 				}
 			}

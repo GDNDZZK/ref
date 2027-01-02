@@ -88,6 +88,7 @@ public:
 		GoalEntriesRole,         // user blocks: parsed <session_goal> sections
 		InstructionPathsRole,    // instructions blocks: loaded file paths
 		InstructionEntriesRole,  // instructions blocks: parsed <instructions> sections
+		FenceClosedRole,         // code blocks: explicitly closed by a matching closing fence
 	};
 
 	static constexpr qsizetype DefaultWindowSize = 50;

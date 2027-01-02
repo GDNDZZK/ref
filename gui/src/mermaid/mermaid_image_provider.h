@@ -31,6 +31,7 @@ class MermaidService : public QObject
 public:
 	static constexpr int MaxCachedDiagrams = 64;
 	static constexpr int MaxPendingSpecs = 256;
+	static constexpr int MaxInFlightSvg = 16;
 	static constexpr qsizetype KeyHexLength = 32;
 
 	struct CachedEntry
@@ -45,8 +46,8 @@ public:
 	{
 		QString source;
 		MermaidTheme theme;
+		DiagramKind kind = DiagramKind::Mermaid;
 	};
-
 	explicit MermaidService(QObject* parent = nullptr);
 	~MermaidService() override;
 
@@ -55,9 +56,13 @@ public:
 	MermaidRenderer& renderer();
 
 	Q_INVOKABLE QString urlFor(const QString& source, const QVariantMap& themeColors, qreal dpr = 0.0);
+	Q_INVOKABLE QString urlForSvg(const QString& source, qreal dpr = 0.0);
 	Q_INVOKABLE QString errorFor(const QString& url) const;
 
 	static QString keyForUrl(const QString& url);
+	static bool isSvgKey(const QString& key);
+	static bool isSvgUrl(const QString& url);
+	static DiagramKind kindForKey(const QString& key);
 	static QString completeMermaidPrefix(QStringView source);
 
 	std::optional<CachedEntry> lookupCached(const QString& key) const;
@@ -66,6 +71,8 @@ public:
 	void requestRenderByUrl(const QString& url);
 	void recordError(const QString& key, const QString& error);
 	Q_INVOKABLE void requestTrial(QObject* owner, const QString& source, const QVariantMap& themeColors, qreal dpr);
+	Q_INVOKABLE void requestSvgTrial(QObject* owner, const QString& source, qreal dpr);
+	Q_INVOKABLE void cancelTrial(QObject* owner);
 
 signals:
 	void diagramFailed(const QString& url, const QString& error);
@@ -78,6 +85,7 @@ private:
 		QString source;
 		QVariantMap themeColors;
 		qreal dpr = 0.0;
+		DiagramKind kind = DiagramKind::Mermaid;
 	};
 	struct TrialSlot
 	{
@@ -86,9 +94,11 @@ private:
 		std::optional<TrialRequest> pending;
 	};
 
+	QString registerSpec(const QString& key, DiagramSpec spec, qreal dpr);
+	void enqueueTrial(QObject* owner, const QString& url, const QString& key, TrialRequest pendingRequest);
+	void finishTrialsForKey(const QString& key, bool ok);
 	void startRender(const QString& key, bool trialOnly);
 	void completeRender(const QString& key, MermaidRenderResult result);
-
 	MermaidRenderer m_renderer;
 	qreal m_devicePixelRatio = 1.0;
 

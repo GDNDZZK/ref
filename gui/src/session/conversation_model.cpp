@@ -186,6 +186,7 @@ QList<int> changedRoles(const Block& before, const Block& after)
 		{Role::InstructionPathsRole, before.instructionPaths != after.instructionPaths},
 		{Role::InstructionEntriesRole, (before.sourceKind == SourceKind::Instructions || after.sourceKind == SourceKind::Instructions)
 			&& (before.sourceKind != after.sourceKind || before.content != after.content)},
+		{Role::FenceClosedRole, before.fenceClosed != after.fenceClosed},
 	};
 	QList<int> roles;
 	for(const auto& [role, differs] : differences)
@@ -558,6 +559,8 @@ QVariant ConversationModel::data(const QModelIndex& index, int role) const
 		return block.instructionPaths;
 	case InstructionEntriesRole:
 		return block.sourceKind == SourceKind::Instructions ? parseInstructionSections(block.content) : QVariantList{};
+	case FenceClosedRole:
+		return block.fenceClosed;
 	default:
 		return {};
 	}
@@ -690,6 +693,7 @@ QHash<int, QByteArray> ConversationModel::roleNames() const
 		{GoalEntriesRole, "goalEntries"},
 		{InstructionPathsRole, "instructionPaths"},
 		{InstructionEntriesRole, "instructionEntries"},
+		{FenceClosedRole, "fenceClosed"},
 	};
 }
 

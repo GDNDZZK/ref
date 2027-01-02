@@ -46,14 +46,27 @@ struct MermaidRenderResult
 	QString error;
 };
 
+enum class DiagramKind
+{
+	Mermaid,
+	StaticSvg,
+};
+
+// Loads sanitized static SVG bytes with animations disabled and, for StaticSvg, KeepAspectRatio.
+bool loadStaticSvgRenderer(QSvgRenderer& renderer, const QByteArray& bytes, DiagramKind kind = DiagramKind::Mermaid);
+
 // Rewrites pele's CSS-variable/color-mix SVG output into standalone SVG attributes
 // compatible with QSvgRenderer and embeds a solid theme backdrop rectangle.
 QByteArray postProcessSvg(const QString& rawSvg, const MermaidTheme& theme);
 
 // Rasterizes a post-processed SVG to an ARGB32 premultiplied image at `dpr`,
 // bounded by MaxRasterDim on each edge.
-QImage rasterizeMermaidSvg(const QByteArray& svg, const QSizeF& logicalSize, qreal dpr, const QSize& requestedSize, QString* errorOut = nullptr);
-
+QImage rasterizeMermaidSvg(const QByteArray& svg,
+                           const QSizeF& logicalSize,
+                           qreal dpr,
+                           const QSize& requestedSize,
+                           QString* errorOut = nullptr,
+                           DiagramKind kind = DiagramKind::Mermaid);
 // Parsed SVG document backed by QSvgRenderer for viewport-resolution vector painting.
 class MermaidSvgDocument
 {
@@ -67,7 +80,7 @@ public:
 	MermaidSvgDocument(const MermaidSvgDocument&) = delete;
 	MermaidSvgDocument& operator=(const MermaidSvgDocument&) = delete;
 
-	bool load(const QByteArray& svg, const QSizeF& logicalSize);
+	bool load(const QByteArray& svg, const QSizeF& logicalSize, DiagramKind kind = DiagramKind::Mermaid);
 	void clear();
 
 	bool isValid() const;
@@ -100,7 +113,10 @@ public:
 	void shutdown();
 
 	MermaidRenderResult renderSync(const QString& source, const MermaidTheme& theme);
-	void renderAsync(const QString& source, const MermaidTheme& theme, std::function<void(MermaidRenderResult)> onDone);
+	void renderAsync(const QString& source,
+	                 const MermaidTheme& theme,
+	                 std::function<void(MermaidRenderResult)> onDone,
+	                 DiagramKind kind = DiagramKind::Mermaid);
 
 private:
 	struct Task
@@ -108,8 +124,8 @@ private:
 		QString source;
 		MermaidTheme theme;
 		std::function<void(MermaidRenderResult)> onDone;
+		DiagramKind kind = DiagramKind::Mermaid;
 	};
-
 	void workerLoop();
 
 	mutable std::mutex m_mutex;

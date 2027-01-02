@@ -1,6 +1,6 @@
 #include "mermaid/mermaid_image_provider.h"
 #include "mermaid/mermaid_renderer.h"
-
+#include "mermaid/svg_preview.h"
 #include <QColor>
 #include <QCoreApplication>
 #include <QImage>
@@ -1172,7 +1172,231 @@ private slots:
 		QCOMPARE(img.devicePixelRatio(), 2.0);
 		QCOMPARE(img.pixelColor(0, 0), QColor(theme.bg));
 	}
-};
 
+	void staticSvgPreview_data()
+	{
+		QTest::addColumn<QString>("source");
+		QTest::addColumn<bool>("expectedOk");
+		QTest::addColumn<QSizeF>("expectedSize");
+
+		const QString sample = uR"SVG(<svg viewBox="-10 0 360 120">
+  <defs>
+    <style>
+      .title { fill:#f0f0f2; font-family:'Noto Sans CJK SC', sans-serif; font-size:20px; font-weight:700; text-anchor:middle; }
+      .note { fill:rgba(255,255,255,0.88); }
+    </style>
+    <linearGradient id="g"><stop offset="0" stop-color="#325aaf"/><stop offset="1" stop-color="#69429a"/></linearGradient>
+  </defs>
+  <rect x="10" y="8" width="320" height="50" rx="8" fill="url(#g)"/>
+  <text x="170" y="40" class="title">中文标题</text>
+  <text x="170" y="90" class="note" text-anchor="middle">半透明说明</text>
+</svg>)SVG"_s;
+		QTest::newRow("sample-cjk-gradient") << sample << true << QSizeF(360.0, 120.0);
+		QTest::newRow("single-width-viewbox") << u"<svg width=\"180px\" viewBox=\"0 0 360 120\"><rect width=\"100\" height=\"50\" fill=\"red\"/></svg>"_s << true << QSizeF(180.0, 60.0);
+		QTest::newRow("single-height-viewbox") << u"<svg height=\"60\" viewBox=\"0 0 360 120\"><rect width=\"100\" height=\"50\" fill=\"#0f0\"/></svg>"_s << true << QSizeF(180.0, 60.0);
+		QTest::newRow("percent-with-viewbox") << u"<svg width=\"100%\" height=\"100%\" viewBox=\"0 0 200 100\"><circle cx=\"50\" cy=\"50\" r=\"20\" fill=\"blue\"/></svg>"_s << true << QSizeF(200.0, 100.0);
+		QTest::newRow("dims-without-viewbox") << u"<svg width=\"120\" height=\"80\"><line x1=\"0\" y1=\"0\" x2=\"120\" y2=\"80\" stroke=\"#112233\" stroke-width=\"2\"/></svg>"_s << true << QSizeF(120.0, 80.0);
+		QTest::newRow("xml-decl-and-bom") << QString(QChar(0xFEFF)) + u"<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 40 20\"><!-- comment --><text x=\"5\" y=\"15\"><![CDATA[a < b & c]]></text></svg>"_s << true << QSizeF(40.0, 20.0);
+		QTest::newRow("path-arc-compact") << u"<svg viewBox=\"0 0 100 100\"><path d=\"M10 10a5,5 0 0110,10L50-5z\" fill=\"none\" stroke=\"rgb(10, 20, 30)\"/></svg>"_s << true << QSizeF(100.0, 100.0);
+		QTest::newRow("font-shorthand") << u"<svg viewBox=\"0 0 120 40\"><text x=\"10\" y=\"25\" style=\"font: italic 700 16px 'Noto Sans', sans-serif\">Hi</text></svg>"_s << true << QSizeF(120.0, 40.0);
+
+		// Dimension / XML rejections
+		QTest::newRow("missing-dims-and-viewbox") << u"<svg><rect width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("zero-width") << u"<svg width=\"0\" height=\"10\" viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("huge-width") << u"<svg width=\"5000\" height=\"100\" viewBox=\"0 0 5000 100\"/>"_s << false << QSizeF();
+		QTest::newRow("extreme-aspect") << u"<svg viewBox=\"0 0 1000 10\"/>"_s << false << QSizeF();
+		QTest::newRow("second-root") << u"<svg viewBox=\"0 0 10 10\"/><svg viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("invalid-xml") << u"<svg viewBox=\"0 0 10 10\"><rect></svg>"_s << false << QSizeF();
+		QTest::newRow("non-utf8-encoding") << u"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><svg viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("preserve-aspect-slice") << u"<svg viewBox=\"0 0 10 10\" preserveAspectRatio=\"xMidYMid slice\"/>"_s << false << QSizeF();
+
+		// Security rejections (must all fail before QSvgRenderer::load)
+		QTest::newRow("image-href-http") << u"<svg viewBox=\"0 0 10 10\"><image href=\"https://example.com/a.png\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("image-xlink-file") << u"<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 10 10\"><image xlink:href=\"file:///etc/passwd\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("image-relative") << u"<svg viewBox=\"0 0 10 10\"><image href=\"../secret.png\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("image-unc") << u"<svg viewBox=\"0 0 10 10\"><image href=\"\\\\server\\share\\a.png\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("image-data") << u"<svg viewBox=\"0 0 10 10\"><image href=\"data:image/png;base64,AA==\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("image-qrc") << u"<svg viewBox=\"0 0 10 10\"><image href=\":/mermaid/pele.global.js\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("xml-stylesheet") << u"<?xml-stylesheet type=\"text/css\" href=\"evil.css\"?><svg viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("doctype") << u"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://example.com/svg.dtd\"><svg viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("entity") << u"<!DOCTYPE svg [<!ENTITY x \"boom\">]><svg viewBox=\"0 0 10 10\"><text>&x;</text></svg>"_s << false << QSizeF();
+		QTest::newRow("script") << u"<svg viewBox=\"0 0 10 10\"><script>alert(1)</script></svg>"_s << false << QSizeF();
+		QTest::newRow("event-handler") << u"<svg viewBox=\"0 0 10 10\" onload=\"alert(1)\"><rect width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("foreign-object") << u"<svg viewBox=\"0 0 10 10\"><foreignObject width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("animate") << u"<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"><animate attributeName=\"x\" to=\"5\"/></rect></svg>"_s << false << QSizeF();
+		QTest::newRow("use-element") << u"<svg viewBox=\"0 0 10 10\"><defs><rect id=\"r\" width=\"5\" height=\"5\"/></defs><use href=\"#r\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("filter-element") << u"<svg viewBox=\"0 0 10 10\"><defs><filter id=\"f\"/></defs></svg>"_s << false << QSizeF();
+		QTest::newRow("nested-svg") << u"<svg viewBox=\"0 0 10 10\"><svg viewBox=\"0 0 5 5\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("css-import") << u"<svg viewBox=\"0 0 10 10\"><style>@import url(https://evil/a.css);</style></svg>"_s << false << QSizeF();
+		QTest::newRow("css-external-url") << u"<svg viewBox=\"0 0 10 10\"><style>.a { fill: url(https://evil/a.svg#g); }</style></svg>"_s << false << QSizeF();
+		QTest::newRow("css-escape") << u"<svg viewBox=\"0 0 10 10\"><style>.a { fill: \\72 ed; }</style></svg>"_s << false << QSizeF();
+		QTest::newRow("bad-namespace") << u"<svg xmlns=\"http://www.w3.org/1999/xhtml\" viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("xml-base") << u"<svg xml:base=\"https://evil/\" viewBox=\"0 0 10 10\"/>"_s << false << QSizeF();
+		QTest::newRow("missing-gradient-ref") << u"<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"url(#missing)\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("over-256k") << (u"<svg viewBox=\"0 0 10 10\"><text>"_s + QString(MaxSvgSourceBytes + 16, u'a') + u"</text></svg>"_s) << false << QSizeF();
+		QTest::newRow("too-deep") << (u"<svg viewBox=\"0 0 10 10\">"_s + QString(u"<g>"_s).repeated(35) + QString(u"</g>"_s).repeated(35) + u"</svg>"_s) << false << QSizeF();
+	}
+
+	void staticSvgPreview()
+	{
+		QFETCH(QString, source);
+		QFETCH(bool, expectedOk);
+		QFETCH(QSizeF, expectedSize);
+
+		const MermaidRenderResult res = prepareSvgPreview(source);
+		QCOMPARE(res.ok, expectedOk);
+		if(!expectedOk)
+		{
+			QVERIFY(res.svg.isEmpty());
+			QCOMPARE(res.error, u"SVG preview unavailable"_s);
+			return;
+		}
+		QCOMPARE(res.logicalSize, expectedSize);
+		const QString out = QString::fromUtf8(res.svg);
+		QVERIFY(out.contains(u"xmlns=\"http://www.w3.org/2000/svg\""_s));
+		QVERIFY(!out.contains(u"<style"_s));
+		QVERIFY(!out.contains(u"style=\""_s));
+		QVERIFY(!out.contains(u"<!--"_s));
+
+		QString rasterError;
+		const QImage img = rasterizeMermaidSvg(res.svg, res.logicalSize, 1.0, {}, &rasterError, DiagramKind::StaticSvg);
+		QVERIFY2(!img.isNull(), qPrintable(rasterError));
+		QCOMPARE(img.width(), static_cast<int>(std::lround(expectedSize.width())));
+		QCOMPARE(img.height(), static_cast<int>(std::lround(expectedSize.height())));
+
+		if(QByteArray(QTest::currentDataTag()) == "sample-cjk-gradient")
+		{
+			QVERIFY(out.contains(u"viewBox=\"-10 0 360 120\""_s));
+			QVERIFY(out.contains(u"fill=\"url(#g)\""_s));
+			QVERIFY(out.contains(u"fill=\"#ffffff\""_s));
+			QVERIFY(out.contains(u"fill-opacity=\"0.88\""_s));
+			QVERIFY(out.contains(u"text-anchor=\"middle\""_s));
+			QVERIFY(out.contains(u"font-weight=\"700\""_s));
+			// Transparent margin outside the gradient rect, non-transparent gradient inside.
+			QCOMPARE(img.pixelColor(2, 2).alpha(), 0);
+			const QColor leftGrad = img.pixelColor(30, 20);
+			const QColor rightGrad = img.pixelColor(310, 20);
+			QVERIFY(leftGrad.alpha() > 200);
+			QVERIFY(rightGrad.alpha() > 200);
+			QVERIFY(leftGrad != rightGrad);
+		}
+	}
+
+	void staticSvgStyleCascadeAndRgbaOpacity()
+	{
+		const QString source = uR"SVG(<svg viewBox="0 0 100 50">
+  <defs>
+    <style>
+      rect { fill: #111111; }
+      .box { fill: #222222; }
+      rect.box { fill: rgba(255, 255, 255, 0.88); }
+    </style>
+  </defs>
+  <rect class="box" x="0" y="0" width="50" height="50" fill="#000000" fill-opacity="0.5"/>
+  <rect class="box" x="50" y="0" width="50" height="50" style="fill: #00ff00"/>
+</svg>)SVG"_s;
+		const MermaidRenderResult res = prepareSvgPreview(source);
+		QVERIFY2(res.ok, qPrintable(res.error));
+		const QString out = QString::fromUtf8(res.svg);
+		// 0.5 * 0.88 = 0.44 without double multiplication; inline style wins over tag.class.
+		QVERIFY(out.contains(u"fill=\"#ffffff\""_s));
+		QVERIFY(out.contains(u"fill-opacity=\"0.44\""_s));
+		QVERIFY(out.contains(u"fill=\"#00ff00\""_s));
+	}
+
+	void completeSvgStreamingPrefixHandlesProgressiveFrames()
+	{
+		QVERIFY(!completeSvgStreamingPrefix(u""_s).has_value());
+		QVERIFY(!completeSvgStreamingPrefix(u"<div>hi</div>"_s).has_value());
+		QVERIFY(!completeSvgStreamingPrefix(u"<!DOCTYPE svg><svg viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\"/></svg>"_s).has_value());
+		QVERIFY(!completeSvgStreamingPrefix(u"<?xml-stylesheet href=\"x\"?><svg viewBox=\"0 0 10 10\"><rect width=\"5\" height=\"5\"/></svg>"_s).has_value());
+		// Unclosed <defs>/<style> or no visible elements yet -> nullopt.
+		QVERIFY(!completeSvgStreamingPrefix(u"<svg viewBox=\"0 0 100 50\"><defs><style>.a{fill:#fff}"_s).has_value());
+		QVERIFY(!completeSvgStreamingPrefix(u"<svg viewBox=\"0 0 100 50\"><defs><style>.a{fill:#fff}</style></defs>"_s).has_value());
+		// Half-tag truncation + nested <g> auto-closing + quoted '>' handling + comment skipping.
+		const QString partial = u"<svg viewBox=\"0 0 100 50\"><!-- > --><g><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" fill=\"#325aaf\"/><text x=\"10\" y=\"35\">a</text><cir"_s;
+		const std::optional<QString> completed = completeSvgStreamingPrefix(partial);
+		QVERIFY(completed.has_value());
+		QVERIFY(completed->endsWith(u"</g></svg>"_s));
+		QVERIFY(!completed->contains(u"<cir"_s));
+		const MermaidRenderResult preview = prepareSvgPreview(*completed);
+		QVERIFY2(preview.ok, qPrintable(preview.error));
+		// Disallowed <script> / <image> rejected during streaming.
+		QVERIFY(!completeSvgStreamingPrefix(u"<svg viewBox=\"0 0 100 50\"><rect width=\"10\" height=\"10\"/><script>alert(1)</script>"_s).has_value());
+		QVERIFY(!completeSvgStreamingPrefix(u"<svg viewBox=\"0 0 100 50\"><rect width=\"10\" height=\"10\"/><image href=\"file:///etc/passwd\"/>"_s).has_value());
+	}
+
+	void svgProviderWorksWithoutPele()
+	{
+		// Must NEVER skip when pele bundle is absent, and must NEVER initialize QJSEngine.
+		MermaidService service;
+		MermaidImageProvider provider(&service);
+		QVERIFY(!service.renderer().isEngineActive());
+
+		const QString svgSource = u"<svg viewBox=\"0 0 120 60\"><rect x=\"4\" y=\"4\" width=\"112\" height=\"52\" fill=\"#325aaf\"/></svg>"_s;
+		const QString url1x = service.urlForSvg(svgSource, 1.0);
+		const QString url2x = service.urlForSvg(svgSource, 2.0);
+		QVERIFY(url1x.startsWith(u"image://mermaid/svg-v1-"_s));
+		QVERIFY(MermaidService::isSvgUrl(url1x));
+		QCOMPARE(MermaidService::keyForUrl(url1x), MermaidService::keyForUrl(url2x));
+		QVERIFY(url1x != service.urlFor(svgSource, themeVariantMap(lightTheme()), 1.0));
+		// Oversized input rejected before hashing/registration.
+		QVERIFY(service.urlForSvg(QString(MaxSvgSourceBytes + 1, u'x'), 1.0).isEmpty());
+
+		std::unique_ptr<QQuickImageResponse> resp(provider.requestImageResponse(keyFromUrl(url2x), QSize()));
+		QVERIFY(resp != nullptr);
+		QSignalSpy doneSpy(resp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(doneSpy.count(), 1, AsyncWaitTimeoutMs);
+		QVERIFY2(resp->errorString().isEmpty(), qPrintable(resp->errorString()));
+		std::unique_ptr<QQuickTextureFactory> factory(resp->textureFactory());
+		QVERIFY(factory != nullptr);
+		const QImage img2x = factory->image();
+		QCOMPARE(img2x.width(), 240);
+		QCOMPARE(img2x.height(), 120);
+		QCOMPARE(img2x.devicePixelRatio(), 2.0);
+		QVERIFY(!service.renderer().isEngineActive());
+
+		// Cache hit + 4x MermaidSvgDocument vector redraw.
+		const auto cached = service.lookupCachedByUrl(url1x);
+		QVERIFY(cached.has_value() && cached->ok);
+		MermaidSvgDocument doc;
+		QVERIFY(doc.load(cached->svg, cached->logicalSize, DiagramKind::StaticSvg));
+		QCOMPARE(doc.logicalSize(), QSizeF(120.0, 60.0));
+		QImage img4x(480, 240, QImage::Format_ARGB32_Premultiplied);
+		img4x.fill(Qt::transparent);
+		QPainter p(&img4x);
+		doc.render(&p, QRectF(0.0, 0.0, 480.0, 240.0));
+		p.end();
+		QCOMPARE(img4x.pixelColor(240, 120), QColor(u"#325aaf"_s));
+		QCOMPARE(img4x.pixelColor(0, 0).alpha(), 0);
+
+		// Streaming SVG trial: valid prefix succeeds, invalid trial does NOT pollute formal error cache.
+		QObject trialOwner;
+		QSignalSpy trialSpy(&service, &MermaidService::trialFinished);
+		QSignalSpy failSpy(&service, &MermaidService::diagramFailed);
+		service.requestSvgTrial(&trialOwner, u"<svg viewBox=\"0 0 80 40\"><rect width=\"40\" height=\"20\" fill=\"#ff0000\"/><cir"_s, 1.0);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.last().at(2).toBool(), true);
+		QVERIFY(MermaidService::isSvgUrl(trialSpy.last().at(1).toString()));
+		QCOMPARE(failSpy.count(), 0);
+		// Trial failure (bad viewBox dimension) does not record formal error or diagramFailed.
+		const QString badTrial = u"<svg viewBox=\"0 0 0 0\"><rect width=\"10\" height=\"10\"/>"_s;
+		service.requestSvgTrial(&trialOwner, badTrial, 1.0);
+		QTRY_COMPARE_WITH_TIMEOUT(trialSpy.count(), 2, AsyncWaitTimeoutMs);
+		QCOMPARE(trialSpy.last().at(2).toBool(), false);
+		QCOMPARE(failSpy.count(), 0);
+		QVERIFY(service.errorFor(trialSpy.last().at(1).toString()).isEmpty());
+
+		// Formal invalid SVG records fixed error and emits diagramFailed.
+		const QString badSvgUrl = service.urlForSvg(u"<svg viewBox=\"0 0 10 10\"><script>x</script></svg>"_s, 1.0);
+		std::unique_ptr<QQuickImageResponse> badResp(provider.requestImageResponse(keyFromUrl(badSvgUrl), QSize()));
+		QSignalSpy badSpy(badResp.get(), &QQuickImageResponse::finished);
+		QTRY_COMPARE_WITH_TIMEOUT(badSpy.count(), 1, AsyncWaitTimeoutMs);
+		QCOMPARE(badResp->errorString(), u"SVG preview unavailable"_s);
+		QCOMPARE(service.errorFor(badSvgUrl), u"SVG preview unavailable"_s);
+		QCOMPARE(failSpy.count(), 1);
+		QVERIFY(!service.renderer().isEngineActive());
+	}
+};
 QTEST_MAIN(TstMermaid)
 #include "tst_mermaid.moc"

@@ -241,6 +241,8 @@ set(tool_block_qml_names
 	MetaAction.qml
 	CopiedFlag.qml
 	IconButton.qml
+	CircleButton.qml
+	Lightbox.qml
 	TextButton.qml
 	PlainToolTip.qml
 	Icon.qml
@@ -303,6 +305,8 @@ refgui_add_test(tst_tool_block
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.cpp
 		${PROJECT_SOURCE_DIR}/src/app/markdown_images.cpp
 		${PROJECT_SOURCE_DIR}/src/app/markdown_document.h
+		${PROJECT_SOURCE_DIR}/src/app/mermaid_svg_item.cpp
+		${PROJECT_SOURCE_DIR}/src/app/mermaid_svg_item.h
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.cpp
 		${PROJECT_SOURCE_DIR}/src/app/shimmer_text_item.h
 		${PROJECT_SOURCE_DIR}/src/app/system_fonts.h

@@ -4,6 +4,8 @@ qt_add_library(refgui_mermaid STATIC
 	mermaid_image_provider.h
 	mermaid_renderer.cpp
 	mermaid_renderer.h
+	svg_preview.cpp
+	svg_preview.h
 )
 
 set(_mermaid_bundle_path "")

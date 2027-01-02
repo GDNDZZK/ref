@@ -1,5 +1,5 @@
 #include "mermaid/mermaid_image_provider.h"
-
+#include "mermaid/svg_preview.h"
 #include <QCryptographicHash>
 #include <QFont>
 #include <QGuiApplication>
@@ -21,11 +21,12 @@ namespace
 {
 
 const QString UrlPrefix = u"image://mermaid/"_s;
+const QString SvgKeyPrefix = u"svg-v1-"_s;
 const QString DefaultFontFamily = u"sans-serif"_s;
 const QString DefaultFontMono = u"monospace"_s;
 const QString DefaultRenderError = u"Failed to render diagram"_s;
 const QString DefaultRasterError = u"Failed to rasterize Mermaid SVG"_s;
-
+const QString SvgUnavailableError = u"SVG preview unavailable"_s;
 QString stripQuery(const QString& value)
 {
 	const qsizetype q = value.indexOf(u'?');
@@ -146,7 +147,8 @@ public slots:
 			return;
 		}
 		QString rasterError;
-		QImage image = rasterizeMermaidSvg(svg, logicalSize, m_dpr, m_requestedSize, &rasterError);
+		const DiagramKind kind = MermaidService::kindForKey(m_key);
+		QImage image = rasterizeMermaidSvg(svg, logicalSize, m_dpr, m_requestedSize, &rasterError, kind);
 		if(image.isNull())
 		{
 			if(m_service)
@@ -202,16 +204,11 @@ MermaidRenderer& MermaidService::renderer()
 	return m_renderer;
 }
 
-QString MermaidService::urlFor(const QString& source, const QVariantMap& themeColors, qreal dpr)
+QString MermaidService::registerSpec(const QString& key, DiagramSpec spec, qreal dpr)
 {
-	const MermaidTheme theme = themeFromVariantMap(themeColors);
-	const QByteArray payload = theme.cacheKey().toUtf8() + '\0' + source.toUtf8();
-	const QByteArray digestHex = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex().left(KeyHexLength);
-	const QString key = QString::fromLatin1(digestHex);
-
 	{
 		std::lock_guard lock(m_mutex);
-		m_specs.insert(key, new DiagramSpec{source, theme}, 1);
+		m_specs.insert(key, new DiagramSpec(std::move(spec)), 1);
 		if(!m_cache.contains(key))
 		{
 			m_errors.remove(key);
@@ -223,6 +220,32 @@ QString MermaidService::urlFor(const QString& source, const QVariantMap& themeCo
 		return baseUrl + u"?dpr=%1"_s.arg(std::max<qreal>(1.0, dpr), 0, 'f', 3);
 	}
 	return baseUrl;
+}
+
+QString MermaidService::urlFor(const QString& source, const QVariantMap& themeColors, qreal dpr)
+{
+	const MermaidTheme theme = themeFromVariantMap(themeColors);
+	const QByteArray payload = theme.cacheKey().toUtf8() + '\0' + source.toUtf8();
+	const QByteArray digestHex = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex().left(KeyHexLength);
+	const QString key = QString::fromLatin1(digestHex);
+	return registerSpec(key, DiagramSpec{source, theme, DiagramKind::Mermaid}, dpr);
+}
+
+QString MermaidService::urlForSvg(const QString& source, qreal dpr)
+{
+	if(source.isEmpty() || source.size() > MaxSvgSourceBytes)
+	{
+		return {};
+	}
+	const QByteArray utf8 = source.toUtf8();
+	if(utf8.isEmpty() || utf8.size() > MaxSvgSourceBytes)
+	{
+		return {};
+	}
+	const QByteArray payload = QByteArrayLiteral("svg-v1:") + utf8;
+	const QByteArray digestHex = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex().left(KeyHexLength);
+	const QString key = SvgKeyPrefix + QString::fromLatin1(digestHex);
+	return registerSpec(key, DiagramSpec{source, {}, DiagramKind::StaticSvg}, dpr);
 }
 
 QString MermaidService::errorFor(const QString& url) const
@@ -243,6 +266,21 @@ QString MermaidService::errorFor(const QString& url) const
 QString MermaidService::keyForUrl(const QString& url)
 {
 	return url.startsWith(UrlPrefix) ? stripQuery(url.sliced(UrlPrefix.size())) : QString{};
+}
+
+bool MermaidService::isSvgKey(const QString& key)
+{
+	return key.startsWith(SvgKeyPrefix);
+}
+
+bool MermaidService::isSvgUrl(const QString& url)
+{
+	return isSvgKey(keyForUrl(url));
+}
+
+DiagramKind MermaidService::kindForKey(const QString& key)
+{
+	return isSvgKey(key) ? DiagramKind::StaticSvg : DiagramKind::Mermaid;
 }
 
 QString MermaidService::completeMermaidPrefix(QStringView source)
@@ -280,19 +318,8 @@ std::optional<MermaidService::CachedEntry> MermaidService::lookupCachedByUrl(con
 	return lookupCached(key);
 }
 
-void MermaidService::requestTrial(QObject* owner, const QString& source, const QVariantMap& themeColors, qreal dpr)
+void MermaidService::enqueueTrial(QObject* owner, const QString& url, const QString& key, TrialRequest pendingRequest)
 {
-	if(!owner || !isAvailable())
-	{
-		return;
-	}
-
-	const QString prefix = completeMermaidPrefix(source);
-	if(prefix.isEmpty())
-	{
-		return;
-	}
-
 	if(!m_trials.contains(owner))
 	{
 		m_trials.insert(owner, TrialSlot{});
@@ -301,12 +328,10 @@ void MermaidService::requestTrial(QObject* owner, const QString& source, const Q
 		});
 	}
 
-	const QString url = urlFor(prefix, themeColors, dpr);
-	const QString key = keyForUrl(url);
 	TrialSlot& slot = m_trials[owner];
 	if(!slot.inFlightKey.isEmpty())
 	{
-		slot.pending = TrialRequest{source, themeColors, dpr};
+		slot.pending = std::move(pendingRequest);
 		return;
 	}
 
@@ -327,6 +352,58 @@ void MermaidService::requestTrial(QObject* owner, const QString& source, const Q
 	startRender(key, true);
 }
 
+void MermaidService::requestTrial(QObject* owner, const QString& source, const QVariantMap& themeColors, qreal dpr)
+{
+	if(!owner || !isAvailable())
+	{
+		return;
+	}
+
+	const QString prefix = completeMermaidPrefix(source);
+	if(prefix.isEmpty())
+	{
+		return;
+	}
+
+	const QString url = urlFor(prefix, themeColors, dpr);
+	const QString key = keyForUrl(url);
+	enqueueTrial(owner, url, key, TrialRequest{source, themeColors, dpr, DiagramKind::Mermaid});
+}
+
+void MermaidService::requestSvgTrial(QObject* owner, const QString& source, qreal dpr)
+{
+	if(!owner)
+	{
+		return;
+	}
+	const std::optional<QString> candidate = completeSvgStreamingPrefix(source);
+	if(!candidate.has_value() || candidate->isEmpty())
+	{
+		return;
+	}
+	const QString url = urlForSvg(*candidate, dpr);
+	if(url.isEmpty())
+	{
+		return;
+	}
+	const QString key = keyForUrl(url);
+	enqueueTrial(owner, url, key, TrialRequest{source, {}, dpr, DiagramKind::StaticSvg});
+}
+
+void MermaidService::cancelTrial(QObject* owner)
+{
+	if(!owner)
+	{
+		return;
+	}
+	if(const auto it = m_trials.find(owner); it != m_trials.end())
+	{
+		it->inFlightKey.clear();
+		it->inFlightUrl.clear();
+		it->pending.reset();
+	}
+}
+
 void MermaidService::requestRender(const QString& key)
 {
 	startRender(key, false);
@@ -337,7 +414,9 @@ void MermaidService::startRender(const QString& key, bool trialOnly)
 	std::optional<DiagramSpec> specCopy;
 	std::optional<CachedEntry> cachedCopy;
 	bool missingSpec = false;
-	const QString missingSpecError = u"Unknown Mermaid diagram key"_s;
+	bool svgOverloaded = false;
+	const bool isSvg = isSvgKey(key);
+	const QString missingSpecError = isSvg ? SvgUnavailableError : u"Unknown Mermaid diagram key"_s;
 
 	{
 		std::lock_guard lock(m_mutex);
@@ -355,17 +434,38 @@ void MermaidService::startRender(const QString& key, bool trialOnly)
 		}
 		else if(const DiagramSpec* spec = m_specs.object(key))
 		{
-			specCopy = *spec;
-			m_inFlight.insert(key);
-			if(trialOnly)
+			if(spec->kind == DiagramKind::StaticSvg)
 			{
-				m_trialOnlyKeys.insert(key);
+				int activeSvg = 0;
+				for(const QString& inFlightKey : std::as_const(m_inFlight))
+				{
+					if(isSvgKey(inFlightKey))
+					{
+						++activeSvg;
+					}
+				}
+				if(activeSvg >= MaxInFlightSvg)
+				{
+					svgOverloaded = true;
+				}
+			}
+			if(!svgOverloaded)
+			{
+				specCopy = *spec;
+				m_inFlight.insert(key);
+				if(trialOnly)
+				{
+					m_trialOnlyKeys.insert(key);
+				}
 			}
 		}
 		else
 		{
 			missingSpec = true;
-			m_errors.insert(key, new QString(missingSpecError), 1);
+			if(!trialOnly)
+			{
+				m_errors.insert(key, new QString(missingSpecError), 1);
+			}
 		}
 	}
 
@@ -373,15 +473,33 @@ void MermaidService::startRender(const QString& key, bool trialOnly)
 	{
 		QMetaObject::invokeMethod(this, [this, key, entry = std::move(*cachedCopy)]() {
 			emit diagramFinished(key, entry.ok, entry.svg, entry.logicalSize, entry.error);
+			finishTrialsForKey(key, entry.ok);
+		}, Qt::QueuedConnection);
+		return;
+	}
+
+	if(svgOverloaded)
+	{
+		QMetaObject::invokeMethod(this, [this, key, trialOnly]() {
+			if(!trialOnly)
+			{
+				emit diagramFailed(UrlPrefix + key, SvgUnavailableError);
+			}
+			emit diagramFinished(key, false, {}, {}, SvgUnavailableError);
+			finishTrialsForKey(key, false);
 		}, Qt::QueuedConnection);
 		return;
 	}
 
 	if(missingSpec || !specCopy.has_value())
 	{
-		QMetaObject::invokeMethod(this, [this, key, missingSpecError]() {
-			emit diagramFailed(UrlPrefix + key, missingSpecError);
+		QMetaObject::invokeMethod(this, [this, key, missingSpecError, trialOnly]() {
+			if(!trialOnly)
+			{
+				emit diagramFailed(UrlPrefix + key, missingSpecError);
+			}
 			emit diagramFinished(key, false, {}, {}, missingSpecError);
+			finishTrialsForKey(key, false);
 		}, Qt::QueuedConnection);
 		return;
 	}
@@ -390,7 +508,7 @@ void MermaidService::startRender(const QString& key, bool trialOnly)
 		QMetaObject::invokeMethod(this, [this, key, res = std::move(result)]() mutable {
 			completeRender(key, std::move(res));
 		}, Qt::QueuedConnection);
-	});
+	}, specCopy->kind);
 }
 
 void MermaidService::requestRenderByUrl(const QString& url)
@@ -430,6 +548,11 @@ void MermaidService::completeRender(const QString& key, MermaidRenderResult resu
 	}
 	emit diagramFinished(key, result.ok, result.svg, result.logicalSize, result.error);
 
+	finishTrialsForKey(key, result.ok);
+}
+
+void MermaidService::finishTrialsForKey(const QString& key, bool ok)
+{
 	struct CompletedTrial
 	{
 		QPointer<QObject> owner;
@@ -457,14 +580,21 @@ void MermaidService::completeRender(const QString& key, MermaidRenderResult resu
 	{
 		if(trial.owner)
 		{
-			emit trialFinished(trial.owner.data(), trial.url, result.ok);
+			emit trialFinished(trial.owner.data(), trial.url, ok);
 		}
 		if(trial.owner && trial.pending.has_value())
 		{
-			requestTrial(trial.owner.data(),
-			             trial.pending->source,
-			             trial.pending->themeColors,
-			             trial.pending->dpr);
+			if(trial.pending->kind == DiagramKind::StaticSvg)
+			{
+				requestSvgTrial(trial.owner.data(), trial.pending->source, trial.pending->dpr);
+			}
+			else
+			{
+				requestTrial(trial.owner.data(),
+				             trial.pending->source,
+				             trial.pending->themeColors,
+				             trial.pending->dpr);
+			}
 		}
 	}
 }
@@ -509,7 +639,8 @@ QQuickImageResponse* MermaidImageProvider::requestImageResponse(const QString& i
 		if(cached->ok)
 		{
 			QString rasterError;
-			image = rasterizeMermaidSvg(cached->svg, cached->logicalSize, effectiveDpr, requestedSize, &rasterError);
+			const DiagramKind kind = MermaidService::kindForKey(key);
+			image = rasterizeMermaidSvg(cached->svg, cached->logicalSize, effectiveDpr, requestedSize, &rasterError, kind);
 			if(image.isNull())
 			{
 				error = rasterError;

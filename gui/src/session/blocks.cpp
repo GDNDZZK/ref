@@ -161,6 +161,7 @@ void applySplitEvent(QList<Block>& blocks, TextSplitter& splitter, const FenceSp
 	{
 		splitter.inCode = false;
 		blocks.last().streaming = false;
+		blocks.last().fenceClosed = true;
 		return;
 	}
 
@@ -682,6 +683,10 @@ QVariantList buildRichSegments(const QString& sourceText)
 		entry.insert(u"kind"_s, kindName(seg.kind));
 		entry.insert(u"content"_s, seg.content);
 		entry.insert(u"language"_s, seg.language);
+		if(seg.kind == Block::Kind::Code)
+		{
+			entry.insert(u"fenceClosed"_s, seg.fenceClosed);
+		}
 		if(seg.kind == Block::Kind::Table)
 		{
 			QVariantList rows;

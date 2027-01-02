@@ -61,7 +61,10 @@ Item {
 	readonly property string counterText: hasMultiple && currentIndex >= 0 ? (currentIndex + 1) + " / " + images.length : ""
 	readonly property bool isExternalSource: Boolean(image && image.sourceUrl)
 	readonly property bool isMermaidSource: Boolean(image && image.sourceUrl && image.sourceUrl.toString().startsWith("image://mermaid/"))
-
+	readonly property bool hasSvgBackdrop: isMermaidSource && Boolean(image && (image.svgBackdrop === "light" || image.svgBackdrop === "dark"))
+	readonly property color svgBackdropColor: image && image.svgBackdrop === "light"
+		? "#fafaf9"
+		: (image && image.svgBackdrop === "dark" ? "#16171a" : "transparent")
 	Thumbnail.AttachmentState {
 		id: attachment
 		sessionId: lightbox.sessionId
@@ -315,6 +318,17 @@ Item {
 
 		Behavior on scale { NumberAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 
+		Rectangle {
+			id: svgBackdropRect
+			objectName: "lightboxSvgBackdrop"
+			visible: lightbox.hasSvgBackdrop && mermaidSvg.ready
+			x: stage.x
+			y: stage.y
+			width: stage.width
+			height: stage.height
+			color: lightbox.svgBackdropColor
+		}
+
 		MermaidSvgItem {
 			id: mermaidSvg
 			objectName: "lightboxMermaidSvg"
@@ -328,8 +342,16 @@ Item {
 			fitMarginX: lightbox.fitMarginX
 			fitTopMargin: lightbox.fitTopMargin
 			fitBottomMargin: lightbox.fitBottomMargin
+			onLoadFailed: {
+				const failedUrl = sourceUrl
+				if (!failedUrl || !failedUrl.startsWith("image://mermaid/svg-v1-"))
+					return
+				Qt.callLater(function() {
+					if (lightbox.shown && lightbox.isMermaidSource && lightbox.image && lightbox.image.sourceUrl.toString() === failedUrl)
+						lightbox.close()
+				})
+			}
 		}
-
 		Item {
 			id: stage
 			objectName: "lightboxStage"

@@ -93,6 +93,7 @@ private slots:
 	void compactionDisplayPreservesRawText();
 	void exposesPeerMessageIdAndSessionToolRichBlocks();
 	void looksUpSeqOfMessageAndToolMatches();
+	void svgFenceClosureSurvivesFinishAndRewrites();
 };
 
 void TestConversationModel::markdownTimeEndTracksWholeMessage()
@@ -522,12 +523,17 @@ void TestConversationModel::splitsFencesAcrossDeltas()
 	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
 
 	model.setMessage(assistant(u"a1"_s, {}, false));
-	for(const QString& piece : {u"Try:\n\n``"_s, u"`sh\nls "_s, u"-l\n``"_s, u"`\n\nOk"_s})
-	{
-		model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, piece});
-	}
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"Try:\n\n``"_s});
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"`sh\nls "_s});
+	QCOMPARE(roleOf(model, 1, ConversationModel::KindRole).toString(), u"code"_s);
+	QCOMPARE(roleOf(model, 1, ConversationModel::FenceClosedRole).toBool(), false);
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"-l\n``"_s});
+	QCOMPARE(roleOf(model, 1, ConversationModel::FenceClosedRole).toBool(), false);
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"`\n\nOk"_s});
 
 	QCOMPARE(render(model), (QStringList{u"markdown:Try:"_s, u"code:ls -l@sh"_s, u"markdown:Ok"_s}));
+	QCOMPARE(roleOf(model, 1, ConversationModel::FenceClosedRole).toBool(), true);
+	QCOMPARE(model.roleNames().value(ConversationModel::FenceClosedRole), QByteArray("fenceClosed"));
 }
 
 // A line that might become a fence is held back while streaming and released at the end.
@@ -1528,7 +1534,20 @@ void TestConversationModel::stripsSessionEnvelopesAndParsesRichBlocks()
 	for(const Block& b : parsed)
 	{
 		QVERIFY(!b.streaming);
+		if(b.kind == Block::Kind::Code)
+		{
+			QVERIFY(b.fenceClosed);
+		}
 	}
+	const QVariantList richSegs = refgui::session::buildRichSegments(rich);
+	QCOMPARE(richSegs.size(), 5);
+	QVERIFY(!richSegs.at(0).toMap().contains(u"fenceClosed"_s));
+	QCOMPARE(richSegs.at(1).toMap().value(u"fenceClosed"_s).toBool(), true);
+	QCOMPARE(richSegs.at(2).toMap().value(u"fenceClosed"_s).toBool(), true);
+	const QVariantList unclosedSegs = refgui::session::buildRichSegments(u"```svg\n<svg viewBox=\"0 0 10 10\"></svg>"_s);
+	QCOMPARE(unclosedSegs.size(), 1);
+	QCOMPARE(unclosedSegs.at(0).toMap().value(u"kind"_s).toString(), u"code"_s);
+	QCOMPARE(unclosedSegs.at(0).toMap().value(u"fenceClosed"_s).toBool(), false);
 }
 
 void TestConversationModel::exposesSenderIdAndRichBlocksAndFoldsSessionMessages()
@@ -1904,6 +1923,74 @@ void TestConversationModel::looksUpSeqOfMessageAndToolMatches()
 	QVERIFY(!model.findToolMatchSeq(QString(), u"m_peer_1"_s));
 }
 
+void TestConversationModel::svgFenceClosureSurvivesFinishAndRewrites()
+{
+	ConversationModel model;
+	QAbstractItemModelTester tester(&model, QAbstractItemModelTester::FailureReportingMode::QtTest);
+
+	// 1. Streaming SVG fence: remains fenceClosed=false while open, flips true once closed even while later prose streams.
+	model.setMessage(assistant(u"a1"_s, {}, false));
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"```SVG title\r\n<svg viewBox=\"0 0 20 10\">"_s});
+	QCOMPARE(roleOf(model, 0, ConversationModel::KindRole).toString(), u"code"_s);
+	QCOMPARE(roleOf(model, 0, ConversationModel::LanguageRole).toString(), u"SVG"_s);
+	QCOMPARE(roleOf(model, 0, ConversationModel::StreamingRole).toBool(), true);
+	QCOMPARE(roleOf(model, 0, ConversationModel::FenceClosedRole).toBool(), false);
+
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"<rect width=\"20\" height=\"10\"/></svg>\r\n``"_s});
+	QCOMPARE(roleOf(model, 0, ConversationModel::FenceClosedRole).toBool(), false);
+
+	QSignalSpy dataChangedSpy(&model, &QAbstractItemModel::dataChanged);
+	model.appendDelta(u"a1"_s, 0, {Delta::Kind::Text, u"`\r\nStill streaming..."_s});
+	QCOMPARE(roleOf(model, 0, ConversationModel::StreamingRole).toBool(), false);
+	QCOMPARE(roleOf(model, 0, ConversationModel::FenceClosedRole).toBool(), true);
+	QCOMPARE(roleOf(model, 1, ConversationModel::KindRole).toString(), u"markdown"_s);
+	QCOMPARE(roleOf(model, 1, ConversationModel::StreamingRole).toBool(), true);
+	bool sawFenceClosedRole = false;
+	for(const QVariantList& call : std::as_const(dataChangedSpy))
+	{
+		const QList<int> roles = call.at(2).value<QList<int>>();
+		if(roles.contains(ConversationModel::FenceClosedRole))
+		{
+			sawFenceClosedRole = true;
+			break;
+		}
+	}
+	QVERIFY(sawFenceClosedRole);
+
+	// 2. Unclosed SVG fence stays fenceClosed=false even after message finishes with complete </svg>.
+	const QString unclosedSvg = u"~~~svg\n<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg>"_s;
+	model.setMessage(assistant(u"a2"_s, {text(unclosedSvg)}, true));
+	const int unclosedRow = contentRowCount(model) - 1;
+	QCOMPARE(roleOf(model, unclosedRow, ConversationModel::KindRole).toString(), u"code"_s);
+	QCOMPARE(roleOf(model, unclosedRow, ConversationModel::LanguageRole).toString(), u"svg"_s);
+	QCOMPARE(roleOf(model, unclosedRow, ConversationModel::StreamingRole).toBool(), false);
+	QCOMPARE(roleOf(model, unclosedRow, ConversationModel::FenceClosedRole).toBool(), false);
+
+	// 3. Rewriting history to close the fence (same code body) notifies FenceClosedRole.
+	dataChangedSpy.clear();
+	model.setMessage(assistant(u"a2"_s, {text(unclosedSvg + u"\n~~~"_s)}, true));
+	QCOMPARE(roleOf(model, unclosedRow, ConversationModel::FenceClosedRole).toBool(), true);
+	bool notifiedOnRewrite = false;
+	for(const QVariantList& call : std::as_const(dataChangedSpy))
+	{
+		const QList<int> roles = call.at(2).value<QList<int>>();
+		if(roles.contains(ConversationModel::FenceClosedRole))
+		{
+			notifiedOnRewrite = true;
+			break;
+		}
+	}
+	QVERIFY(notifiedOnRewrite);
+
+	// 4. Four-backtick fence containing triple backticks and closing fence without trailing LF.
+	const QString longFence = u"````SvG\n<svg viewBox=\"0 0 10 10\"><text>```</text></svg>\n````"_s;
+	model.setMessage(assistant(u"a3"_s, {text(longFence)}, true));
+	const int longRow = contentRowCount(model) - 1;
+	QCOMPARE(roleOf(model, longRow, ConversationModel::KindRole).toString(), u"code"_s);
+	QCOMPARE(roleOf(model, longRow, ConversationModel::LanguageRole).toString(), u"SvG"_s);
+	QCOMPARE(roleOf(model, longRow, ConversationModel::FenceClosedRole).toBool(), true);
+	QCOMPARE(roleOf(model, longRow, ConversationModel::ContentRole).toString(), u"<svg viewBox=\"0 0 10 10\"><text>```</text></svg>"_s);
+}
 int main(int argc, char** argv)
 {
 	qputenv("QT_QPA_PLATFORM", "offscreen");
