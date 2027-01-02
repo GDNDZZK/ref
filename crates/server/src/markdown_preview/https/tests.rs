@@ -145,7 +145,7 @@ async fn https_policy() {
     for (custom, local_dns, has_http_auth) in [
         ("http://proxy.example.org", false, false),
         ("https://user:pass@proxy.example.org:8443", false, true),
-        ("http://user%40org:p%40ss@proxy.example.org:8080", false, true),
+        ("http://u%40a:p%40b@proxy.test:8080", false, true),
         ("socks4a://127.0.0.1:1080", false, false),
         ("socks5h://127.0.0.1:1080", false, false),
         ("socks5h://alice:s3%25cr%3Aet@[::1]:1080", false, false),

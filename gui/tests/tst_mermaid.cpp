@@ -1201,6 +1201,8 @@ private slots:
 		QTest::newRow("path-arc-compact") << u"<svg viewBox=\"0 0 100 100\"><path d=\"M10 10a5,5 0 0110,10L50-5z\" fill=\"none\" stroke=\"rgb(10, 20, 30)\"/></svg>"_s << true << QSizeF(100.0, 100.0);
 		QTest::newRow("font-shorthand") << u"<svg viewBox=\"0 0 120 40\"><text x=\"10\" y=\"25\" style=\"font: italic 700 16px 'Noto Sans', sans-serif\">Hi</text></svg>"_s << true << QSizeF(120.0, 40.0);
 		QTest::newRow("valid-composed-transform") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 10 10\"><g transform=\"translate(1,2) rotate(30) scale(2) skewX(15)\"><rect width=\"4\" height=\"4\" fill=\"#325aaf\"/></g></svg>"_s << true << QSizeF(100.0, 100.0);
+		QTest::newRow("meet-uniform-root-scale-valid") << u"<svg width=\"1000\" height=\"1000\" viewBox=\"0 0 1 100\"><g transform=\"scale(20)\"><rect width=\"1\" height=\"10\" fill=\"#325aaf\"/></g></svg>"_s << true << QSizeF(1000.0, 1000.0);
+		QTest::newRow("gradient-transform-ctm-valid") << u"<svg viewBox=\"0 0 100 100\"><defs><linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" gradientTransform=\"scale(2)\"><stop offset=\"0\" stop-color=\"#325aaf\"/><stop offset=\"1\" stop-color=\"#69429a\"/></linearGradient></defs><rect transform=\"scale(4)\" width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>"_s << true << QSizeF(100.0, 100.0);
 
 		// Dimension / XML rejections
 		QTest::newRow("missing-dims-and-viewbox") << u"<svg><rect width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
@@ -1245,6 +1247,12 @@ private slots:
 		QTest::newRow("root-viewbox-composed-matrix-overflow") << u"<svg width=\"1000\" height=\"1000\" viewBox=\"0 0 1 1\"><rect transform=\"matrix(12, 0, 0, 12, 0, 0)\" width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
 		QTest::newRow("tiny-viewbox-0-00001") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 0.00001 0.00001\"><rect width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
 		QTest::newRow("tiny-viewbox-rounds-to-zero") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 1e-13 1e-13\"><rect width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("transform-format-rounding-overflow") << u"<svg viewBox=\"0 0 100 100\"><g transform=\"scale(100.00000006)\"><rect transform=\"scale(99.99999992)\" width=\"1\" height=\"1\" fill=\"#325aaf\"/></g></svg>"_s << false << QSizeF();
+		QTest::newRow("transform-chain-rounding-overflow") << u"<svg viewBox=\"0 0 100 100\"><g transform=\"scale(1.0000000006e-5)\"><g transform=\"scale(1000)\"><g transform=\"scale(1000)\"><rect transform=\"scale(999.9999992)\" width=\"1\" height=\"1\" fill=\"#325aaf\"/></g></g></g></svg>"_s << false << QSizeF();
+		QTest::newRow("meet-uniform-root-scale-overflow") << u"<svg width=\"1000\" height=\"1000\" viewBox=\"0 0 1 100\"><g transform=\"scale(500)\"><rect transform=\"scale(3)\" width=\"1\" height=\"10\" fill=\"#325aaf\"/></g></svg>"_s << false << QSizeF();
+		QTest::newRow("gradient-transform-ctm-overflow") << u"<svg viewBox=\"0 0 100 100\"><defs><linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" gradientTransform=\"scale(100)\"><stop offset=\"0\" stop-color=\"#325aaf\"/><stop offset=\"1\" stop-color=\"#69429a\"/></linearGradient></defs><rect transform=\"scale(200)\" width=\"10\" height=\"10\" fill=\"url(#g)\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("gradient-transform-style-rule-overflow") << u"<svg viewBox=\"0 0 100 100\"><defs><style>.g { fill: url(#g); }</style><linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" gradientTransform=\"scale(100)\"><stop offset=\"0\" stop-color=\"#325aaf\"/></linearGradient></defs><rect class=\"g\" transform=\"scale(200)\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("gradient-transform-inline-stroke-overflow") << u"<svg viewBox=\"0 0 100 100\"><defs><linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" gradientTransform=\"scale(100)\"><stop offset=\"0\" stop-color=\"#325aaf\"/></linearGradient></defs><rect transform=\"scale(200)\" style=\"stroke: url(#g)\" width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
 	}
 
 	void staticSvgPreview()

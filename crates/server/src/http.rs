@@ -42,6 +42,9 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<Url> {
     let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         bail!("proxy URL must include a non-empty host");
     };
+    if url.fragment().is_some() {
+        bail!("proxy URL must not contain a fragment");
+    }
     if host.contains('%') || !proxy_matcher_accepts(&url) {
         bail!("proxy URL has an unsupported host or authority");
     }

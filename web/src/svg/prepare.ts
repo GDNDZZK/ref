@@ -149,6 +149,18 @@ const PRESENTATION_HOST_ELEMENTS = new Set([
   'tspan',
 ])
 
+const GRAPHICS_ELEMENTS = new Set([
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'path',
+  'text',
+  'tspan',
+])
+
 const NAMED_COLORS: Readonly<Record<string, string>> = {
   aliceblue: '#f0f8ff',
   antiquewhite: '#faebd7',
@@ -318,9 +330,18 @@ interface InheritedOpacity {
   fillChannel: number
   fillPaintAlpha: number
   fillEmitted: number
+  fillGradientId: string | undefined
   strokeChannel: number
   strokePaintAlpha: number
   strokeEmitted: number
+  strokeGradientId: string | undefined
+}
+
+interface PaintChannelResult {
+  channelOpacity: number
+  paintAlpha: number
+  emitted: number
+  gradientId: string | undefined
 }
 
 interface SimpleSelector {
@@ -350,8 +371,10 @@ interface ValidationContext {
   gradientIds: Set<string>
   duplicateGradientIds: Set<string>
   usedGradientIds: Set<string>
+  gradientTransforms: Map<string, Matrix2x2>
   rules: StyleRule[]
   resolvedAttrs: WeakMap<Element, Map<string, string>>
+  elementTransforms: WeakMap<Element, Matrix2x2>
 }
 
 function byteLength(text: string): number {
@@ -1193,7 +1216,15 @@ function parseTransform(
       return undefined
     }
 
-    const opMatrix = validateTransformOp(fn, nums)
+    const formattedArgs = nums.map(formatNumber)
+    const emittedNums = formattedArgs.map(Number)
+    if (emittedNums.some((n) => !Number.isFinite(n))) return undefined
+    if (emittedNums.some((n) => Math.abs(n) > MAX_COORD)) {
+      ctx.failReason = 'limit'
+      return undefined
+    }
+
+    const opMatrix = validateTransformOp(fn, emittedNums)
     if (!opMatrix) return undefined
     const opScale = matrixMaxScale(opMatrix)
     localMatrix = multiplyMatrix(localMatrix, opMatrix)
@@ -1201,6 +1232,9 @@ function parseTransform(
     const localScale = matrixMaxScale(localMatrix)
     const totalScale = matrixMaxScale(currentMatrix)
     if (
+      !opMatrix.every(Number.isFinite) ||
+      !localMatrix.every(Number.isFinite) ||
+      !currentMatrix.every(Number.isFinite) ||
       !Number.isFinite(opScale) ||
       !Number.isFinite(localScale) ||
       !Number.isFinite(totalScale) ||
@@ -1211,7 +1245,7 @@ function parseTransform(
       ctx.failReason = 'limit'
       return undefined
     }
-    normalized.push(`${fn}(${nums.map(formatNumber).join(' ')})`)
+    normalized.push(`${fn}(${formattedArgs.join(' ')})`)
   }
 
   return { value: normalized.join(' '), matrix: currentMatrix }
@@ -1401,7 +1435,7 @@ function validateElementSpecificAttr(
   value: string,
   parentMatrix: Matrix2x2,
   ctx: ValidationContext,
-): { normalized: string; nextMatrix?: Matrix2x2 } | undefined {
+): { normalized: string; nextMatrix?: Matrix2x2; gradientMatrix?: Matrix2x2 } | undefined {
   if (name === 'id') {
     const trimmed = value.trim()
     return RE_SAFE_ID.test(trimmed) ? { normalized: trimmed } : undefined
@@ -1428,10 +1462,15 @@ function validateElementSpecificAttr(
   if ((name === 'width' || name === 'height') && tag === 'svg') {
     return { normalized: value }
   }
-  if (name === 'transform' || name === 'gradientTransform') {
+  if (name === 'transform') {
     const parsed = parseTransform(value, parentMatrix, ctx)
     if (!parsed) return undefined
     return { normalized: parsed.value, nextMatrix: parsed.matrix }
+  }
+  if (name === 'gradientTransform') {
+    const parsed = parseTransform(value, IDENTITY_MATRIX, ctx)
+    if (!parsed) return undefined
+    return { normalized: parsed.value, gradientMatrix: parsed.matrix }
   }
   if (name === 'd') {
     const parsed = validatePathData(value, ctx)
@@ -1517,6 +1556,7 @@ function scanAndValidateTree(
 
   const normalizedAttrs = new Map<string, string>()
   let currentMatrix = parentMatrix
+  let gradientMatrix: Matrix2x2 = IDENTITY_MATRIX
 
   for (const attr of Array.from(el.attributes)) {
     const name = attr.name
@@ -1557,6 +1597,7 @@ function scanAndValidateTree(
       return false
     }
     if (checked.nextMatrix !== undefined) currentMatrix = checked.nextMatrix
+    if (checked.gradientMatrix !== undefined) gradientMatrix = checked.gradientMatrix
     const isRootDim = tag === 'svg' && (name === 'width' || name === 'height')
     if (name !== 'class' && name !== 'style' && name !== 'viewBox' && !isRootDim) {
       if (checked.normalized !== '') normalizedAttrs.set(name, checked.normalized)
@@ -1573,10 +1614,12 @@ function scanAndValidateTree(
     if (id) {
       if (ctx.gradientIds.has(id)) ctx.duplicateGradientIds.add(id)
       ctx.gradientIds.add(id)
+      ctx.gradientTransforms.set(id, gradientMatrix)
     }
   }
 
   ctx.resolvedAttrs.set(el, normalizedAttrs)
+  ctx.elementTransforms.set(el, currentMatrix)
 
   if (tag === 'style') {
     let cssText = ''
@@ -1682,34 +1725,63 @@ function resolveElementPresentation(el: Element, ctx: ValidationContext): Map<st
   return result
 }
 
+function validateGradientRefTransform(
+  gradId: string,
+  nodeMatrix: Matrix2x2,
+  ctx: ValidationContext,
+): boolean {
+  if (!ctx.gradientIds.has(gradId) || ctx.duplicateGradientIds.has(gradId)) {
+    ctx.failReason = 'unsupported'
+    return false
+  }
+  const gradMatrix = ctx.gradientTransforms.get(gradId) ?? IDENTITY_MATRIX
+  const combined = multiplyMatrix(nodeMatrix, gradMatrix)
+  const scale = matrixMaxScale(combined)
+  if (!combined.every(Number.isFinite) || !Number.isFinite(scale) || scale > MAX_TRANSFORM_SCALE) {
+    ctx.failReason = 'limit'
+    return false
+  }
+  return true
+}
+
 function applyPaintChannel(
   channel: 'fill' | 'stroke',
   pres: Map<string, string>,
   out: Map<string, string>,
+  nodeMatrix: Matrix2x2,
+  isGraphics: boolean,
   inheritedChannel: number,
   inheritedPaintAlpha: number,
   inheritedEmitted: number,
+  inheritedGradientId: string | undefined,
   ctx: ValidationContext,
-): { channelOpacity: number; paintAlpha: number; emitted: number } | undefined {
+): PaintChannelResult | undefined {
   const opacityProp = channel === 'fill' ? 'fill-opacity' : 'stroke-opacity'
   const rawPaint = pres.get(channel)
   const rawOpacity = pres.get(opacityProp)
 
   let paintAlpha = inheritedPaintAlpha
+  let gradientId = inheritedGradientId
   if (rawPaint !== undefined) {
     const parsed = parsePaint(rawPaint, true, true)
     if (!parsed) return undefined
     if (parsed.kind === 'none') {
       out.set(channel, 'none')
       paintAlpha = 1
+      gradientId = undefined
     } else if (parsed.kind === 'url') {
+      if (!validateGradientRefTransform(parsed.id, nodeMatrix, ctx)) return undefined
       out.set(channel, `url(#${parsed.id})`)
       ctx.usedGradientIds.add(parsed.id)
       paintAlpha = 1
+      gradientId = parsed.id
     } else {
       out.set(channel, parsed.hex)
       paintAlpha = parsed.alpha
+      gradientId = undefined
     }
+  } else if (isGraphics && gradientId !== undefined) {
+    if (!validateGradientRefTransform(gradientId, nodeMatrix, ctx)) return undefined
   }
 
   const channelOpacity = rawOpacity !== undefined ? Number(rawOpacity) : inheritedChannel
@@ -1723,6 +1795,7 @@ function applyPaintChannel(
     channelOpacity,
     paintAlpha,
     emitted: shouldEmitOpacity ? desiredOpacity : inheritedEmitted,
+    gradientId,
   }
 }
 
@@ -1760,26 +1833,38 @@ function applyStylesRecursive(el: Element, inherited: InheritedOpacity, ctx: Val
       out.set('stop-opacity', formatNumber(combined))
     }
   } else if (PRESENTATION_HOST_ELEMENTS.has(tag)) {
+    const nodeMatrix = ctx.elementTransforms.get(el) ?? IDENTITY_MATRIX
+    const isGraphics = GRAPHICS_ELEMENTS.has(tag)
     const fillNext = applyPaintChannel(
       'fill',
       pres,
       out,
+      nodeMatrix,
+      isGraphics,
       inherited.fillChannel,
       inherited.fillPaintAlpha,
       inherited.fillEmitted,
+      inherited.fillGradientId,
       ctx,
     )
+    if (!fillNext) {
+      if (!ctx.failReason) ctx.failReason = 'unsupported'
+      return false
+    }
     const strokeNext = applyPaintChannel(
       'stroke',
       pres,
       out,
+      nodeMatrix,
+      isGraphics,
       inherited.strokeChannel,
       inherited.strokePaintAlpha,
       inherited.strokeEmitted,
+      inherited.strokeGradientId,
       ctx,
     )
-    if (!fillNext || !strokeNext) {
-      ctx.failReason = 'unsupported'
+    if (!strokeNext) {
+      if (!ctx.failReason) ctx.failReason = 'unsupported'
       return false
     }
     for (const [prop, val] of pres) {
@@ -1792,9 +1877,11 @@ function applyStylesRecursive(el: Element, inherited: InheritedOpacity, ctx: Val
       fillChannel: fillNext.channelOpacity,
       fillPaintAlpha: fillNext.paintAlpha,
       fillEmitted: fillNext.emitted,
+      fillGradientId: fillNext.gradientId,
       strokeChannel: strokeNext.channelOpacity,
       strokePaintAlpha: strokeNext.paintAlpha,
       strokeEmitted: strokeNext.emitted,
+      strokeGradientId: strokeNext.gradientId,
     }
   }
 
@@ -1809,9 +1896,11 @@ function applyStaticStyles(root: Element, ctx: ValidationContext): boolean {
     fillChannel: 1,
     fillPaintAlpha: 1,
     fillEmitted: 1,
+    fillGradientId: undefined,
     strokeChannel: 1,
     strokePaintAlpha: 1,
     strokeEmitted: 1,
+    strokeGradientId: undefined,
   }
   if (!applyStylesRecursive(root, initial, ctx)) return false
 
@@ -1898,19 +1987,24 @@ export function prepareSvgPreview(source: string): SvgPreview {
       gradientIds: new Set<string>(),
       duplicateGradientIds: new Set<string>(),
       usedGradientIds: new Set<string>(),
+      gradientTransforms: new Map<string, Matrix2x2>(),
       rules: [],
       resolvedAttrs: new WeakMap<Element, Map<string, string>>(),
+      elementTransforms: new WeakMap<Element, Matrix2x2>(),
     }
 
     const size = resolveSize(root)
     if ('fail' in size) return { ok: false, reason: size.fail }
     if (!checkDimensionLimits(size)) return { ok: false, reason: 'limit' }
 
-    const rootMatrix: Matrix2x2 = [size.width / size.viewBoxWidth, 0, 0, size.height / size.viewBoxHeight]
-    const rootScale = matrixMaxScale(rootMatrix)
-    if (!Number.isFinite(rootScale) || rootScale > MAX_TRANSFORM_SCALE) {
-      return { ok: false, reason: 'limit' }
-    }
+    const emittedW = Number(formatNumber(size.width))
+    const emittedH = Number(formatNumber(size.height))
+    const scaleX = emittedW / size.viewBoxWidth
+    const scaleY = emittedH / size.viewBoxHeight
+    if (!Number.isFinite(scaleX) || !Number.isFinite(scaleY)) return { ok: false, reason: 'limit' }
+    const rootScale = Math.min(scaleX, scaleY)
+    if (rootScale > MAX_TRANSFORM_SCALE) return { ok: false, reason: 'limit' }
+    const rootMatrix: Matrix2x2 = [rootScale, 0, 0, rootScale]
 
     if (!scanAndValidateTree(root, true, undefined, rootMatrix, ctx)) {
       return { ok: false, reason: ctx.failReason ?? 'unsupported' }

@@ -278,6 +278,53 @@ describe('prepareSvgPreview', () => {
     )
     expect(validTransform.ok).toBe(true)
   })
+
+  it('computes transform matrices from formatted output parameters', (): void => {
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><g transform="scale(0.00006)"><g transform="scale(1000)"><g transform="scale(1000)"><rect transform="scale(16)" width="1" height="1"/></g></g></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><g transform="scale(0.00006) scale(1000) scale(1000) scale(16)"><rect width="1" height="1"/></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+  })
+
+  it('uses uniform xMidYMid meet root scaling for viewBox-to-viewport transform', (): void => {
+    const meetValid = prepareSvgPreview(
+      '<svg width="1000" height="1000" viewBox="0 0 1 100"><g transform="scale(20)"><rect width="1" height="10"/></g></svg>',
+    )
+    expect(meetValid.ok).toBe(true)
+    expect(
+      prepareSvgPreview(
+        '<svg width="1000" height="1000" viewBox="0 0 1 100"><g transform="scale(120)"><rect width="1" height="10"/></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+  })
+
+  it('validates gradientTransform composed with referencing element CTM', (): void => {
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="scale(100)"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient></defs><rect transform="scale(200)" width="10" height="10" fill="url(#g)"/></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><defs><style>.g { fill: url(#g); }</style><linearGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="scale(100)"><stop offset="0" stop-color="#000"/></linearGradient></defs><rect class="g" transform="scale(200)" width="10" height="10"/></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="scale(100)"><stop offset="0" stop-color="#000"/></linearGradient></defs><rect transform="scale(200)" style="stroke: url(#g)" width="10" height="10"/></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    const validGrad = prepareSvgPreview(
+      '<svg viewBox="0 0 100 100"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" gradientTransform="scale(2)"><stop offset="0" stop-color="#000"/><stop offset="1" stop-color="#fff"/></linearGradient></defs><rect transform="scale(4)" width="10" height="10" fill="url(#g)"/></svg>',
+    )
+    expect(validGrad.ok).toBe(true)
+  })
 })
 
 describe('completeSvgStreamingPrefix', () => {
