@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, disposePinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { formatConfigForEditing } from '../../config/configPreview.ts'
 import { parseJsonc } from '../../config/jsonc.ts'
 import { highlight, type Highlighted } from '../../highlight/highlighter.ts'
 import { createAppI18n } from '../../i18n/index.ts'
@@ -925,7 +926,7 @@ describe('ConfigDialog', () => {
     await shortcut('s')
     if (change === 'unmount') wrapper.unmount()
     else if (change === 'edit') {
-      wrapper.getComponent({ name: 'TextAreaField' }).vm.$emit('update:modelValue', '{}')
+      wrapper.getComponent({ name: 'ConfigJsonEditor' }).vm.$emit('update:modelValue', '{}')
     } else connection.hello = { ...connection.hello!, readonly: change === 'readonly' }
     finish(makeInfo({ raw_text: localDraft, parsed: { n: 2 } }))
     await flushPromises()
@@ -1159,7 +1160,9 @@ describe('ConfigDialog', () => {
     await wrapper.get('[role="listitem"] button').trigger('click')
     await flushPromises()
     expect(previewConfigReset.mock.calls[0]?.[2]).toBe(draft)
-    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(restored)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(
+      formatConfigForEditing(restored),
+    )
     await wrapper.get('.subscription-bar button:last-child.text-button').trigger('click')
     expect(previewConfigReset).toHaveBeenCalledTimes(1)
     const latest = '{"model":"p/b","retry":{"max_delay":2}}'
@@ -1368,7 +1371,7 @@ describe('ConfigDialog', () => {
         if (!local) {
           // Undo the text edit, then the equal-value release; replay both without another request.
           await shortcut('z')
-          expect(input().value === base && dirty()).toBe(true)
+          expect(input().value === formatConfigForEditing(base) && dirty()).toBe(true)
           expect(wrapper.findAll('[role="listitem"]').length).toBe(0)
           await shortcut('z')
           expect(dirty()).toBe(false)
@@ -1384,7 +1387,7 @@ describe('ConfigDialog', () => {
           // Discard and even a failed fresh read must leave the gate closed on an edited draft.
           for (const failedRead of [false, true]) {
             await discard()
-            expect(!dirty() && input().value === base).toBe(true)
+            expect(!dirty() && input().value === formatConfigForEditing(base)).toBe(true)
             idle()
             if (failedRead) {
               await reload()
@@ -1500,12 +1503,12 @@ describe('ConfigDialog', () => {
       idle()
       if (!local) {
         await shortcut('z')
-        expect(value() === a && dirty()).toBe(true)
+        expect(value() === formatConfigForEditing(a) && dirty()).toBe(true)
         await shortcut('y')
         expect(value() === d).toBe(true)
       }
       await discard()
-      expect(!dirty() && value() === a).toBe(true)
+      expect(!dirty() && value() === formatConfigForEditing(a)).toBe(true)
       if (!local) expect(wrapper.findAll('[role="listitem"]').length).toBe(1)
       idle()
       const target = named ? 'ref.json.1.bak' : file
@@ -1518,11 +1521,11 @@ describe('ConfigDialog', () => {
       await retry()
       const fresh = next(b, 'r2')
       await reply(request, invalid({ ...fresh, warnings: ['read-marker'] }))
-      expect(!dirty() && selected() === file && value() === a).toBe(true)
+      expect(!dirty() && selected() === file && value() === formatConfigForEditing(a)).toBe(true)
       expect(wrapper.find('.banner.error').exists() && !wrapper.text().includes('read-marker')).toBe(true)
       expect(notices.notices.length).toBe(0)
       await replayLast({ ok: true, result: fresh })
-      expect(value() === a && notices.notices.length === 1).toBe(true)
+      expect(value() === formatConfigForEditing(a) && notices.notices.length === 1).toBe(true)
       expect(notices.notices[0]?.text === 'Ignored an unrecognized server message.').toBe(true)
       notices.clear()
       await area().setValue(c)
@@ -1535,7 +1538,7 @@ describe('ConfigDialog', () => {
       await retry()
       await reply(request, { ok: true, result: fresh })
       await shortcut('z')
-      expect(!dirty() && value() === b).toBe(true)
+      expect(!dirty() && value() === formatConfigForEditing(b)).toBe(true)
       await area().setValue(c)
       expect(disabled()).toBe(false)
       await shortcut('s')
@@ -1654,7 +1657,8 @@ describe('ConfigDialog', () => {
       )
       expect(w.notices.notices.length).toBe(0)
       if (scenario === 'unmount') return
-      expect(w.value() === initial.raw_text && w.selected() === initial.selected_file).toBe(true)
+      expect(w.value()).toBe(formatConfigForEditing(initial.raw_text))
+      expect(w.selected()).toBe(initial.selected_file)
       expect(w.wrapper.text().includes('read-marker')).toBe(false)
       await w.area().setValue('{"x":1}')
       expect(w.disabled()).toBe(scenario !== 'environment')
@@ -1690,7 +1694,7 @@ describe('ConfigDialog', () => {
       const buttons = () => w.wrapper.findAll('.footer-actions button').length
       const errors = () => w.wrapper.findAll('.banner.error[role="alert"] > span:last-child')
       const checkBase = (base: ConfigFilesInfo, busy = false) => {
-        expect(w.selected() === file && w.value() === base.raw_text).toBe(true)
+        expect(w.selected() === file && w.value() === formatConfigForEditing(base.raw_text)).toBe(true)
         const options = w.wrapper.findAll('select.profile-select option')
         expect(options.length).toBe(base.files.length)
         base.files.forEach((row, index) => {
@@ -1785,7 +1789,8 @@ describe('ConfigDialog', () => {
         },
         { ok: true, result: saved },
       )
-      expect(buttons() === 1 && w.selected() === file && w.value() === saved.raw_text).toBe(true)
+      expect(buttons() === 1 && w.selected() === file).toBe(true)
+      expect(w.value()).toBe(formatConfigForEditing(saved.raw_text))
       expect(useDialogsStore().current?.kind === 'config' && errors().length === 0).toBe(true)
       expect(w.notices.notices.length).toBe(1)
       const notice = w.notices.notices[0]!
@@ -1805,7 +1810,7 @@ describe('ConfigDialog', () => {
       if (scenario === 'damaged') initial.subscription_edits!.status = 'damaged'
       if (scenario === 'missing') initial.files[0]!.exists = false
       const w = await openReadWire(initial)
-      expect(w.value() === initial.raw_text).toBe(true)
+      expect(w.value() === formatConfigForEditing(initial.raw_text)).toBe(true)
       if (scenario !== 'missing') await w.area().setValue('{}')
       const restricted = scenario === 'legacy' || scenario === 'damaged'
       expect(w.disabled()).toBe(restricted)
@@ -1962,7 +1967,8 @@ describe('ConfigDialog', () => {
       }
       const buttons = () => w.wrapper.findAll('.footer-actions button').length
       const checkBase = (base: ConfigFilesInfo, busy = false) => {
-        expect(w.selected() === base.selected_file && w.value() === base.raw_text).toBe(true)
+        expect(w.selected()).toBe(base.selected_file)
+        expect(w.value()).toBe(formatConfigForEditing(base.raw_text))
         const options = w.wrapper.findAll('select.profile-select option')
         expect(options.length).toBe(base.files.length)
         base.files.forEach((row, index) => {
@@ -2064,7 +2070,8 @@ describe('ConfigDialog', () => {
           },
           { ok: true, result: { ...subscribed(content, { revision: next }), warnings: [] } },
         )
-        expect(buttons() === 1 && w.selected() === active && w.value() === content).toBe(true)
+        expect(buttons() === 1 && w.selected() === active).toBe(true)
+        expect(w.value()).toBe(formatConfigForEditing(content))
         expect(useDialogsStore().current?.kind === 'config' && errors().length === 0).toBe(true)
         expect(w.notices.notices.length).toBe(1)
         const notice = w.notices.notices[0]!
@@ -2261,11 +2268,11 @@ describe('ConfigDialog', () => {
     expect(wrapper.text()).toContain('Modified: 0')
     await area().setValue(after)
     await shortcut('z')
-    expect(value()).toBe(boundary)
+    expect(value()).toBe(formatConfigForEditing(boundary))
     await shortcut('z')
     expect(value()).toBe(before)
     await shortcut('y')
-    expect(value()).toBe(boundary)
+    expect(value()).toBe(formatConfigForEditing(boundary))
     await shortcut('y')
     expect(value()).toBe(after)
     previewConfigReset.mockResolvedValueOnce(result(boundary, ['wait', 'pin']))
@@ -2276,7 +2283,7 @@ describe('ConfigDialog', () => {
       ids: ['pin'],
       draft_paths: [],
     })
-    expect(value()).toBe(boundary)
+    expect(value()).toBe(formatConfigForEditing(boundary))
     wrapper.unmount()
   })
 
@@ -2319,7 +2326,7 @@ describe('ConfigDialog', () => {
       const ids = typeof target === 'string' ? [target] : []
       const draft_paths = typeof target === 'string' ? [] : [target]
       expect(previewConfigReset).toHaveBeenCalledTimes(count + 1)
-      expect(previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', before.raw, released, {
+      expect(previewConfigReset).toHaveBeenLastCalledWith('ref.json', 'r1', draft, released, {
         kind: 'items',
         ids,
         draft_paths,
@@ -2354,7 +2361,7 @@ describe('ConfigDialog', () => {
       if (kind === 'other') {
         const reply = result(modelRaw({}), [])
         await d.pick(2, reply, [...modelPath, 'thinking2'])
-        expect(d.state().raw).toBe(reply.raw_text)
+        expect(d.state().raw).toBe(formatConfigForEditing(reply.raw_text))
       } else {
         const before = d.state()
         d.previewConfigReset.mockResolvedValueOnce(result(modelRaw({}), ['A']))
@@ -2426,7 +2433,7 @@ describe('ConfigDialog', () => {
     expect(d.wrapper.get('.prompt-bar').text()).toContain('1 hidden and 0 visible')
     expect(d.state()).toEqual(before)
     await d.answer(true)
-    expect(d.state().raw).toBe(reply.raw_text)
+    expect(d.state().raw).toBe(formatConfigForEditing(reply.raw_text))
     expect(d.previewConfigReset).toHaveBeenCalledTimes(2)
     d.wrapper.unmount()
   })
@@ -2477,7 +2484,9 @@ describe('ConfigDialog', () => {
     expect(prompt.text()).toContain('一并重置到草稿')
     expect(document.activeElement).toBe(prompt.get('button').element)
     expect(wrapper.text()).not.toMatch(/sensitive-data|opaque/)
-    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(
+      formatConfigForEditing(aliasRaw),
+    )
     if (action === 'escape' || action === 'scrim' || action === 'button') dialogs.requestClose(action)
     if (action === 'cancel') await prompt.get('button').trigger('click')
     if (action === 'hello') connection.hello = { ...connection.hello! }
@@ -2497,7 +2506,9 @@ describe('ConfigDialog', () => {
     expect(wrapper.find('.prompt-bar').exists()).toBe(false)
     if (action !== 'readonly') {
       expect(dialogs.current?.kind).toBe('config')
-      expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(aliasRaw)
+      expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(
+        formatConfigForEditing(aliasRaw),
+      )
     }
     wrapper.unmount()
   })
@@ -2759,46 +2770,115 @@ describe('ConfigDialog', () => {
     wrapper.unmount()
   })
 
-  it('renders preview tokens only as text, preserves unsafe original and never saves a clean shortcut', async () => {
+  it('formats unsafe JSON directly in one editable textarea without dirtying or injecting HTML', async () => {
     const raw = '{"n":9007199254740993,"html":"<b>test</b>"}'
+    const formatted = formatConfigForEditing(raw)
     vi.mocked(highlight).mockImplementationOnce(async (text) => ({
       text,
       tokens: [{ content: text, style: {} }],
     }))
     const { wrapper, saveConfigFile } = await setup(subscribed(raw, { changes: [] }))
-    expect(highlight).toHaveBeenCalledWith(expect.stringContaining('\n  "n"'), 'jsonc')
-    expect(wrapper.get('.json-pane pre').text()).toContain('9007199254740993')
-    expect(wrapper.find('.json-pane pre b').exists()).toBe(false)
-    await wrapper.get('.json-pane button').trigger('click')
+    expect(wrapper.find('.json-pane button').exists()).toBe(false)
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(formatted)
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
-    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(raw)
+    expect(highlight).toHaveBeenCalledWith(formatted, 'jsonc')
+    expect(wrapper.get('.json-editor').classes()).toContain('highlighted')
+    expect(wrapper.get('.highlight-layer').text()).toContain('9007199254740993')
+    expect(wrapper.find('.highlight-layer b').exists()).toBe(false)
     await wrapper.findAll('.topbar-right [role="radio"]')[0]!.trigger('click')
     expect(wrapper.text()).toContain('Use JSON')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', metaKey: true }))
+    await flushPromises()
+    expect(saveConfigFile).not.toHaveBeenCalled()
+
+    // Editing marks dirty; undoing back to the formatted baseline restores the original raw and clean state.
+    const edited = formatted.replace('test', 'next')
+    await wrapper.get('.json-pane textarea').setValue(edited)
+    expect(wrapper.findAll('.footer-actions button')).toHaveLength(2)
+    await wrapper.get('.json-pane textarea').setValue(formatted)
+    expect(wrapper.findAll('.footer-actions button')).toHaveLength(1)
+    await shortcut('s')
     expect(saveConfigFile).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
   it('rejects mismatched highlighting and ignores a highlight finishing on another file', async () => {
     const raw = '{"a":1}'
+    const formatted = formatConfigForEditing(raw)
     const { wrapper } = await setup(makeInfo({ raw_text: raw }))
     const radios = wrapper.findAll('.topbar-right [role="radio"]')
     vi.mocked(highlight).mockImplementationOnce(async (text) => ({ text, tokens: [] }))
     await radios[1]!.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await flushPromises()
-    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(raw)
+    expect(wrapper.get('.json-editor').classes()).not.toContain('highlighted')
+    expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(formatted)
     await radios[0]!.trigger('click')
     let finish!: (value: Highlighted) => void
     vi.mocked(highlight).mockImplementationOnce(() => new Promise((done) => (finish = done)))
     await radios[1]!.trigger('click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
     await wrapper.get('select.profile-select').setValue('ref.json.1.bak')
     await flushPromises()
-    const text = '{\n  "a": 1\n}'
-    finish({ text, tokens: [{ content: text, style: {} }] })
+    finish({ text: formatted, tokens: [{ content: formatted, style: {} }] })
     await flushPromises()
-    expect(wrapper.find('.json-pane pre').exists()).toBe(false)
+    expect(wrapper.get('.json-editor').classes()).not.toContain('highlighted')
     expect((wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toContain('Personal')
     wrapper.unmount()
+  })
+
+  it('supports duplicate-key repair, BOM/CRLF edits, and verbatim paste across reset undo', async () => {
+    const dup = '{"model":"p/a","model":"p/b"}'
+    const dupDialog = await setup(subscribed(dup, { changes: [] }))
+    const dupArea = () => dupDialog.wrapper.get('.json-pane textarea')
+    expect((dupArea().element as HTMLTextAreaElement).value).toBe(formatConfigForEditing(dup))
+    expect(dupDialog.wrapper.text()).toContain('JSON syntax error')
+    await shortcut('s')
+    expect(dupDialog.saveConfigFile).not.toHaveBeenCalled()
+    const fixed = '{\n  "model": "p/b"\n}'
+    await dupArea().setValue(fixed)
+    dupDialog.saveConfigFile.mockResolvedValueOnce(subscribed(fixed, { revision: 'r2', changes: [] }))
+    await shortcut('s')
+    expect(dupDialog.saveConfigFile).toHaveBeenCalledWith('ref.json', fixed, '/work', 'r1', [])
+    dupDialog.wrapper.unmount()
+
+    // Compact BOM + CRLF file opens formatted and clean; editing preserves BOM + CRLF on save.
+    const bomRaw = '\uFEFF{"a":1,"b":2}\r\n'
+    const bomDialog = await setup(makeInfo({ raw_text: bomRaw, parsed: { a: 1, b: 2 } }))
+    await bomDialog.wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    const bomDisplay = '{\n  "a": 1,\n  "b": 2\n}\n'
+    expect((bomDialog.wrapper.get('.json-pane textarea').element as HTMLTextAreaElement).value).toBe(
+      `\uFEFF${bomDisplay}`,
+    )
+    expect(bomDialog.wrapper.findAll('.footer-actions button')).toHaveLength(1)
+    await bomDialog.wrapper.get('.json-pane textarea').setValue(`\uFEFF${bomDisplay.replace('1', '9')}`)
+    const bomExpected = '\uFEFF{\r\n  "a": 9,\r\n  "b": 2\r\n}\r\n'
+    bomDialog.saveConfigFile.mockResolvedValueOnce(
+      makeInfo({ raw_text: bomExpected, parsed: { a: 9, b: 2 } }),
+    )
+    await shortcut('s')
+    expect(bomDialog.saveConfigFile).toHaveBeenCalledWith('ref.json', bomExpected, '/work')
+    bomDialog.wrapper.unmount()
+
+    // Custom unformatted paste after a reset stays verbatim with its selection across undo/redo.
+    const sub = await setup(subscribed('{"model":"p/a"}'))
+    await sub.wrapper.findAll('.topbar-right [role="radio"]')[1]!.trigger('click')
+    sub.previewConfigReset.mockResolvedValueOnce(result('{"model":"p/base"}', ['pin']))
+    await sub.wrapper.get('[role="listitem"] button').trigger('click')
+    await flushPromises()
+    const area = () => sub.wrapper.get('.json-pane textarea')
+    const input = () => area().element as HTMLTextAreaElement
+    expect(input().value).toBe(formatConfigForEditing('{"model":"p/base"}'))
+    const customPaste = '{"model":  "p/custom"}'
+    await area().setValue(customPaste)
+    input().setSelectionRange(3, 8)
+    await shortcut('z')
+    expect(input().value).toBe(formatConfigForEditing('{"model":"p/base"}'))
+    await shortcut('y')
+    expect(input().value).toBe(customPaste)
+    expect([input().selectionStart, input().selectionEnd]).toEqual([3, 8])
+    sub.wrapper.unmount()
   })
 
   it('subscribes, edits, and unlinks subscriptions via setConfigSubscription', async () => {
@@ -3105,5 +3185,91 @@ describe('ConfigDialog', () => {
     await shortcut('s')
     expect(saveConfigFile).toHaveBeenCalledWith('ref.json', expected, '/work')
     wrapper.unmount()
+  })
+
+  it('orders subscription reset controls before actions and collapses during confirmation', async () => {
+    const initial = subscribed('{"model":"p/a","small_model":"p/b"}', {
+      status: 'conflict',
+      changes: [
+        { id: 'pin1', path: ['model'], kind: 'set', blocked: true },
+        { id: 'pin2', path: ['small_model'], kind: 'set', blocked: false },
+      ],
+    })
+    initial.files[0]!.subscription = {
+      ...initial.files[0]!.subscription!,
+      url: 'https://user:secret@very-long-config-host.example.com/team/profile.json?token=abc',
+      last_updated_at: 1760000060000,
+    }
+    const { wrapper, previewConfigReset, saveConfigFile } = await setup(initial)
+
+    const header = wrapper.get('.subscription-bar > .sub-header')
+    expect(wrapper.findAll('.subscription-bar .sub-main')).toHaveLength(0)
+    expect(wrapper.findAll('[role="list"] .sub-main')).toHaveLength(2)
+    const headerChildren = [...header.element.children].map((el) => el.className)
+    expect(headerChildren[0]).toContain('sub-meta')
+    expect(headerChildren[1]).toBe('sub-controls')
+
+    expect(header.get('.sub-url').text()).toBe('very-long-config-host.example.com')
+    expect(header.get('.sub-url').attributes('title')).toBeUndefined()
+    expect(header.get('.sub-time').attributes('title')).toBeTruthy()
+    expect(header.text()).not.toContain('token=abc')
+
+    const controlGroups = [...header.get('.sub-controls').element.children].map((el) => el.className)
+    expect(controlGroups).toEqual(['sub-resets', 'sub-actions'])
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Reset conflicting items',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+
+    // Clicking Reset all collapses duplicate reset/history controls and shows the independent warning prompt.
+    await header.findAll('.sub-resets button').at(-1)!.trigger('click')
+    expect(previewConfigReset).not.toHaveBeenCalled()
+    expect(header.findAll('.sub-resets button')).toHaveLength(0)
+    expect(header.get('.sub-resets .sub-pill').text()).toBe('Modified: 2')
+    expect(header.findAll('.sub-actions button').map((btn) => btn.text())).toEqual(['Edit', 'Unlink'])
+    const prompt = wrapper.get('.prompt-bar.warn')
+    expect(prompt.findAll('button').map((btn) => btn.text())).toEqual(['Cancel', 'Reset all'])
+
+    // Canceling restores reset controls without calling preview or save.
+    await prompt.get('button:first-child').trigger('click')
+    expect(wrapper.find('.prompt-bar.warn').exists()).toBe(false)
+    expect(header.findAll('.sub-resets button').map((btn) => btn.text())).toEqual([
+      'Reset conflicting items',
+      'Reset all',
+    ])
+
+    // Confirming previews reset all (draft only, zero saves), then undo/redo render before Edit/Unlink.
+    await header.findAll('.sub-resets button').at(-1)!.trigger('click')
+    previewConfigReset.mockResolvedValueOnce(result('{}', ['pin1', 'pin2']))
+    await wrapper.get('.prompt-bar.warn button:last-child').trigger('click')
+    await flushPromises()
+    expect(previewConfigReset).toHaveBeenCalledWith('ref.json', 'r1', initial.raw_text, [], { kind: 'all' })
+    expect(saveConfigFile).not.toHaveBeenCalled()
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Undo reset',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+
+    await header.get('.sub-resets button:first-of-type').trigger('click')
+    await flushPromises()
+    expect(header.findAll('.sub-controls button').map((btn) => btn.text())).toEqual([
+      'Redo reset',
+      'Reset conflicting items',
+      'Reset all',
+      'Edit',
+      'Unlink',
+    ])
+    wrapper.unmount()
+
+    // Clean subscription with zero modifications keeps Reset all disabled and omits undo/redo.
+    const clean = await setup(subscribed('{"model":"p/a"}', { changes: [] }))
+    const cleanResets = clean.wrapper.findAll('.sub-resets button')
+    expect(cleanResets.map((btn) => btn.text())).toEqual(['Reset all'])
+    expect((cleanResets[0]!.element as HTMLButtonElement).disabled).toBe(true)
+    clean.wrapper.unmount()
   })
 })

@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest'
 import { MAX_CHARS } from '../highlight/highlighter.ts'
-import { indentedConfigPreview, readConfig, updateVisual, visualRoundTripSafe } from './configPreview.ts'
+import {
+  formatConfigForEditing,
+  mergeConfigEdit,
+  readConfig,
+  updateVisual,
+  visualRoundTripSafe,
+} from './configPreview.ts'
 import { setAt } from './jsonPatch.ts'
 import { draftChanges, equivalentDraft, resetTarget } from './subscriptionEdits.ts'
 
 describe('config source and preview', () => {
-  it('indents tokens, not JS values, including duplicate keys, escapes and trailing commas', () => {
-    const text = String.raw`{"k":[{},[],9007199254740993,-0,1.00e+03,],"k":"//\u0041\"{}",}`
-    expect(indentedConfigPreview(`\uFEFF${text}\r\n`)).toBe(
-      String.raw`{
+  it('formats tokens, not JS values, keeping BOM, CRLF, duplicates, escapes and commas', () => {
+    const text = String.raw`{"k":[{},[],9007199254740993,-0,1.00e+03,],"k":"//\u0041\"/*{}",}`
+    const expectedBody = String.raw`{
   "k": [
     {},
     [],
@@ -16,34 +21,76 @@ describe('config source and preview', () => {
     -0,
     1.00e+03,
   ],
-  "k": "//\u0041\"{}",
-}`,
+  "k": "//\u0041\"/*{}",
+}`
+    expect(formatConfigForEditing(text)).toBe(expectedBody)
+    expect(formatConfigForEditing(`\uFEFF${text}\r\n`)).toBe(
+      `\uFEFF${expectedBody.replaceAll('\n', '\r\n')}\r\n`,
     )
+    const big = '{"big":18446744073709551616}'
+    expect(formatConfigForEditing(big)).toBe('{\n  "big": 18446744073709551616\n}')
     expect(visualRoundTripSafe(text)).toBe(false)
+  })
+
+  it('formats both single-line and multi-line valid objects while preserving key order and endings', () => {
+    expect(formatConfigForEditing('{\n"b":1,\n"1":2,\n"\\u0062":3\n}\n')).toBe(
+      '{\n  "b": 1,\n  "1": 2,\n  "\\u0062": 3\n}\n',
+    )
+    expect(formatConfigForEditing('{\r\n"a":1,\r\n"b":{"c":true}\r\n}')).toBe(
+      '{\r\n  "a": 1,\r\n  "b": {\r\n    "c": true\r\n  }\r\n}',
+    )
+    expect(formatConfigForEditing('\uFEFF{"a":1}\n')).toBe('\uFEFF{\n  "a": 1\n}\n')
   })
 
   it.each([
     '{}',
+    '\uFEFF{}\r\n',
     '[]',
-    '{\n"a":1}',
     '{"a":/* inline */0}',
     '{"a":1}// comment',
+    '// leading\n{"a":1}',
     '{"a":1}/*',
     '{"a":,}',
     '{"a":1,,}',
     '{"a":true}false',
   ])('falls back to the original for case %#', (text) => {
-    expect(indentedConfigPreview(text)).toBeUndefined()
+    expect(formatConfigForEditing(text)).toBe(text)
   })
 
   it('applies separate input and output budgets without truncating', () => {
+    const exactOverhead = '{\n  "x": ""\n}\n'.length
+    const exact = `{"x":"${'a'.repeat(MAX_CHARS - exactOverhead)}"}\n`
+    const formattedExact = formatConfigForEditing(exact)
+    expect(formattedExact).toHaveLength(MAX_CHARS)
+    expect(formattedExact.startsWith('{\n  "x": "')).toBe(true)
+    const overByOne = `{"x":"${'a'.repeat(MAX_CHARS - exactOverhead + 1)}"}\n`
+    expect(formatConfigForEditing(overByOne)).toBe(overByOne)
     const large = `{"x":"${'a'.repeat(2 * 1024 * 1024 - 8)}"}`
-    expect(indentedConfigPreview(large)).toBeUndefined()
-    expect(indentedConfigPreview(large + '\n')).toBeUndefined()
+    expect(formatConfigForEditing(large)).toBe(large)
+    expect(formatConfigForEditing(large + '\n')).toBe(large + '\n')
     const expanded = `{"a":[${'0,'.repeat(MAX_CHARS / 5)}]}`
-    expect(indentedConfigPreview(expanded)).toBeUndefined()
+    expect(formatConfigForEditing(expanded)).toBe(expanded)
     const deep = `{"x":${'['.repeat(500)}1${']'.repeat(500)}}`
-    expect(indentedConfigPreview(deep)).toBeUndefined()
+    expect(formatConfigForEditing(deep)).toBe(deep)
+  })
+
+  it('merges LF edits onto a baseline while preserving CRLF, mixed endings and BOM', () => {
+    const crlf = '\uFEFF{\r\n  "a": 1,\r\n  "b": 2\r\n}\r\n'
+    expect(mergeConfigEdit(crlf, '\uFEFF{\n  "a": 1,\n  "b": 2\n}\n')).toBe(crlf)
+    expect(mergeConfigEdit(crlf, '\uFEFF{\n  "a": 9,\n  "b": 2\n}\n')).toBe(
+      '\uFEFF{\r\n  "a": 9,\r\n  "b": 2\r\n}\r\n',
+    )
+    expect(mergeConfigEdit(crlf, '{\n  "a": 9,\n  "b": 2\n}\n')).toBe(
+      '\uFEFF{\r\n  "a": 9,\r\n  "b": 2\r\n}\r\n',
+    )
+    expect(mergeConfigEdit(crlf, '\uFEFF{\n  "a": 1,\n  "c": 3,\n  "b": 2\n}\n')).toBe(
+      '\uFEFF{\r\n  "a": 1,\r\n  "c": 3,\r\n  "b": 2\r\n}\r\n',
+    )
+    expect(mergeConfigEdit('{\r\n  "a": 1,\n  "b": 2\r\n}\n', '{\n  "a": 9,\n  "b": 2\n}\n')).toBe(
+      '{\r\n  "a": 9,\n  "b": 2\r\n}\n',
+    )
+    expect(mergeConfigEdit('\uFEFF{"a":1}', '')).toBe('')
+    expect(mergeConfigEdit('{"a":1}\n', '\uFEFF{"a":2}\n')).toBe('\uFEFF{"a":2}\n')
   })
 
   it('rejects lossy visual conversions but retains raw numeric and ordered changes', () => {
