@@ -137,28 +137,97 @@ export function visualRoundTripSafe(raw: string): boolean {
   return readConfig(raw)?.visualSafe === true
 }
 
-export function indentedConfigPreview(raw: string): string | undefined {
-  if (raw.length > MAX_CHARS || /[\r\n]/.test(raw.trim())) return undefined
+const UTF8_BOM = '\uFEFF'
+
+function trailingLineEnding(raw: string): string {
+  if (raw.endsWith('\r\n')) return '\r\n'
+  if (raw.endsWith('\n')) return '\n'
+  return ''
+}
+
+export function formatConfigForEditing(raw: string): string {
+  if (raw.length > MAX_CHARS) return raw
+  const bom = raw.startsWith(UTF8_BOM) ? UTF8_BOM : ''
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n'
+  const trailing = trailingLineEnding(raw)
+  const limit = MAX_CHARS - trailing.length
   let depth = 0
   let previous = ''
-  let output = ''
+  let output = bom
+  if (output.length > limit) return raw
   const document = readConfig(raw, (text) => {
     const closing = text === '}' || text === ']'
     const opened = previous === '{' || previous === '['
     if (closing) depth--
     let space = ''
     if ((opened && !closing) || (closing && !opened) || previous === ',') {
-      if (output.length + 1 + depth * 2 > MAX_CHARS) throw new Error('Preview too large')
-      space = '\n' + '  '.repeat(depth)
+      if (output.length + newline.length + depth * 2 > limit) throw new Error('Preview too large')
+      space = newline + '  '.repeat(depth)
     } else if (previous === ':') {
       space = ' '
     }
-    if (output.length + space.length + text.length > MAX_CHARS) throw new Error('Preview too large')
+    if (output.length + space.length + text.length > limit) throw new Error('Preview too large')
     output += space + text
     if (text === '{' || text === '[') depth++
     previous = text
   })
-  return document?.root.fields?.size ? output : undefined
+  if (!document?.root.fields?.size) return raw
+  return output + trailing
+}
+
+function lineEndingStyle(raw: string): string {
+  if (raw.includes('\r\n')) return '\r\n'
+  if (!raw.includes('\n')) return '\r'
+  return '\n'
+}
+
+// Map an LF textarea edit onto the previous display/source baseline while keeping
+// untouched original line endings and any leading UTF-8 BOM intact.
+export function mergeConfigEdit(previousRaw: string, nextDisplay: string): string {
+  if (nextDisplay.length === 0) return ''
+  const preserveBom = previousRaw.startsWith(UTF8_BOM) && !nextDisplay.startsWith(UTF8_BOM)
+  const bom = preserveBom ? UTF8_BOM : ''
+  const raw = preserveBom ? previousRaw.slice(1) : previousRaw
+  if (!raw.includes('\r')) return bom + nextDisplay
+  const display = nextDisplay.includes('\r') ? nextDisplay.replace(/\r\n?/g, '\n') : nextDisplay
+  let rawStart = 0
+  let nextStart = 0
+  while (rawStart < raw.length && nextStart < display.length) {
+    const ch = raw.charCodeAt(rawStart)
+    if (ch === 13) {
+      if (display.charCodeAt(nextStart) !== 10) break
+      rawStart += raw.charCodeAt(rawStart + 1) === 10 ? 2 : 1
+      nextStart++
+    } else if (ch === display.charCodeAt(nextStart)) {
+      rawStart++
+      nextStart++
+    } else {
+      break
+    }
+  }
+  if (rawStart === raw.length && nextStart === display.length) return previousRaw
+  let rawEnd = raw.length
+  let nextEnd = display.length
+  while (rawEnd > rawStart && nextEnd > nextStart) {
+    const ch = raw.charCodeAt(rawEnd - 1)
+    if (ch === 10) {
+      if (display.charCodeAt(nextEnd - 1) !== 10) break
+      rawEnd -= rawEnd - 1 > rawStart && raw.charCodeAt(rawEnd - 2) === 13 ? 2 : 1
+      nextEnd--
+    } else if (ch === 13) {
+      if (display.charCodeAt(nextEnd - 1) !== 10) break
+      rawEnd--
+      nextEnd--
+    } else if (ch === display.charCodeAt(nextEnd - 1)) {
+      rawEnd--
+      nextEnd--
+    } else {
+      break
+    }
+  }
+  const eol = lineEndingStyle(raw)
+  const middle = display.slice(nextStart, nextEnd).replaceAll('\n', eol)
+  return bom + raw.slice(0, rawStart) + middle + raw.slice(rawEnd)
 }
 
 // Only serialize changed leaves. Keep comments, line endings and number/string spellings

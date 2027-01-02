@@ -12,7 +12,12 @@ import {
   watch,
 } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { indentedConfigPreview, readConfig, updateVisual } from '../../config/configPreview.ts'
+import {
+  formatConfigForEditing,
+  mergeConfigEdit,
+  readConfig,
+  updateVisual,
+} from '../../config/configPreview.ts'
 import type { ConfigDocument } from '../../config/configPreview.ts'
 import { parseJsoncObject } from '../../config/jsonc.ts'
 import type { JsonObject } from '../../config/jsonPatch.ts'
@@ -28,7 +33,6 @@ import {
   saveRow,
   validEdits,
 } from '../../config/subscriptionEdits.ts'
-import { highlight, type HighlightToken } from '../../highlight/highlighter.ts'
 import type { IconKey } from '../../icons/generated/icons.ts'
 import { RefError, RefResponseError } from '../../net/connection.ts'
 import type {
@@ -54,7 +58,7 @@ import Segmented from '../Segmented.vue'
 import ScrollTrack from '../ScrollTrack.vue'
 import ToggleSwitch from '../ToggleSwitch.vue'
 import TextButton from '../TextButton.vue'
-import { TextAreaField } from '../config/index.ts'
+import ConfigJsonEditor from '../config/ConfigJsonEditor.vue'
 import AgentsSection from '../config/sections/AgentsSection.vue'
 import CommandsSection from '../config/sections/CommandsSection.vue'
 import GeneralSection from '../config/sections/GeneralSection.vue'
@@ -176,12 +180,16 @@ type ExtraPrompt = {
 }
 const extraReset = shallowRef<ExtraPrompt>()
 const extraPrompt = useTemplateRef<HTMLElement>('extraPrompt')
-const original = ref(false)
-const tokens = shallowRef<HighlightToken[]>()
+const editorText = ref('')
 const editorKey = ref(0)
+let entryRaw = ''
+let entryBase = ''
+let entryDisplay = ''
+let entryFormatted = false
+let displayBase = ''
+let formattedDisplay = false
 let requestSerial = 0
 let draftSerial = 0
-let highlightSerial = 0
 let disposed = false
 const verifyBeforeWriting = ref(false)
 
@@ -591,11 +599,28 @@ interface DraftState {
   section: ConfigSectionId
   start: number
   end: number
+  formattedDisplay: boolean
 }
 
 type ResetStep = { before: DraftState; after: DraftState }
 const undo = shallowRef<ResetStep[]>([])
 const redo = shallowRef<ResetStep[]>([])
+
+function normalizeDisplay(text: string): string {
+  return text.includes('\r') ? text.replace(/\r\n?/g, '\n') : text
+}
+
+function installJsonText(formatDisplay: boolean): void {
+  const raw = rawText.value
+  const base = formatDisplay ? formatConfigForEditing(raw) : raw
+  entryRaw = raw
+  entryBase = base
+  entryDisplay = normalizeDisplay(base)
+  entryFormatted = formatDisplay
+  displayBase = base
+  formattedDisplay = formatDisplay
+  editorText.value = entryDisplay
+}
 
 function snapshot(): DraftState {
   const area = jsonPaneEl.value?.querySelector('textarea')
@@ -607,6 +632,7 @@ function snapshot(): DraftState {
     section: activeSection.value,
     start: area?.selectionStart ?? 0,
     end: area?.selectionEnd ?? 0,
+    formattedDisplay,
   }
 }
 
@@ -617,13 +643,17 @@ function restoreDraft(state: DraftState): void {
   origins.value = state.origins
   flushDiffSync()
   projectionFailed.value = false
-  original.value = true
   activeSection.value = state.section
   const parsed = currentDraft()
   doc.value = parsed?.value ?? {}
   editorMode.value = parsed?.visualSafe ? state.mode : 'json'
   actionError.value = null
   validDraft()
+  if (filesInfo.value?.parse_error && state.text === savedRawText.value && !state.preview) {
+    jsonParseError.value = t('config.editor.invalidJson')
+    editorMode.value = 'json'
+  }
+  installJsonText(state.formattedDisplay)
   confirmingReset.value = false
   pendingDirtyAction.value = null
   subEditors.notifyExternalReset()
@@ -631,26 +661,29 @@ function restoreDraft(state: DraftState): void {
   editorKey.value++
   void nextTick(() => {
     if (serial !== draftSerial || disposed) return
-    jsonPaneEl.value?.querySelector('textarea')?.setSelectionRange(state.start, state.end)
+    const area = jsonPaneEl.value?.querySelector('textarea')
+    if (!area) return
+    const max = area.value.length
+    const start = Math.min(Math.max(0, state.start), max)
+    const end = Math.min(Math.max(start, state.end), max)
+    area.setSelectionRange(start, end)
   })
 }
 
 function discardEdits(): void {
   undo.value = []
   redo.value = []
+  const forceJson = !!filesInfo.value?.parse_error
   restoreDraft({
     ...snapshot(),
     text: savedRawText.value,
     preview: undefined,
     origins: undefined,
+    mode: forceJson ? 'json' : editorMode.value,
     start: 0,
     end: 0,
+    formattedDisplay: !forceJson,
   })
-  original.value = false
-  if (filesInfo.value?.parse_error) {
-    jsonParseError.value = t('config.editor.invalidJson')
-    editorMode.value = 'json'
-  }
 }
 
 function applyFilesInfo(info: ConfigFilesInfo): void {
@@ -762,7 +795,6 @@ function recordEdit(text: string, immediate = true): void {
   rawText.value = text
   if (immediate) flushDiffSync()
   else scheduleDiffSync()
-  original.value = true
   confirmingReset.value = false
   confirmingDelete.value = false
   if (jsonParseError.value) validDraft()
@@ -788,47 +820,18 @@ function onUpdateDoc(nextDoc: JsonObject): void {
 }
 
 function onUpdateRawText(nextRaw: string): void {
-  // Textareas expose LF even for an untouched CRLF file. Preserve the original
-  // prefix/suffix around the edit instead of rewriting unrelated line endings.
-  const raw = rawText.value
-  if (!raw.includes('\r')) return recordEdit(nextRaw, false)
-  let rawStart = 0
-  let nextStart = 0
-  while (rawStart < raw.length && nextStart < nextRaw.length) {
-    const ch = raw.charCodeAt(rawStart)
-    if (ch === 13) {
-      if (nextRaw.charCodeAt(nextStart) !== 10) break
-      rawStart += raw.charCodeAt(rawStart + 1) === 10 ? 2 : 1
-      nextStart++
-    } else if (ch === nextRaw.charCodeAt(nextStart)) {
-      rawStart++
-      nextStart++
-    } else {
-      break
-    }
+  const normalized = normalizeDisplay(nextRaw)
+  editorText.value = normalized
+  if (normalized === entryDisplay) {
+    displayBase = entryBase
+    formattedDisplay = entryFormatted
+    recordEdit(entryRaw, false)
+    return
   }
-  if (rawStart === raw.length && nextStart === nextRaw.length) return
-  let rawEnd = raw.length
-  let nextEnd = nextRaw.length
-  while (rawEnd > rawStart && nextEnd > nextStart) {
-    const ch = raw.charCodeAt(rawEnd - 1)
-    if (ch === 10) {
-      if (nextRaw.charCodeAt(nextEnd - 1) !== 10) break
-      rawEnd -= rawEnd - 1 > rawStart && raw.charCodeAt(rawEnd - 2) === 13 ? 2 : 1
-      nextEnd--
-    } else if (ch === 13) {
-      if (nextRaw.charCodeAt(nextEnd - 1) !== 10) break
-      rawEnd--
-      nextEnd--
-    } else if (ch === nextRaw.charCodeAt(nextEnd - 1)) {
-      rawEnd--
-      nextEnd--
-    } else {
-      break
-    }
-  }
-  const middle = nextRaw.slice(nextStart, nextEnd)
-  recordEdit(raw.slice(0, rawStart) + middle + raw.slice(rawEnd), false)
+  const merged = mergeConfigEdit(displayBase, normalized)
+  displayBase = merged
+  formattedDisplay = false
+  recordEdit(merged, false)
 }
 
 // A control may already have emitted a document in the stack that starts a flush.
@@ -918,7 +921,7 @@ async function switchEditorMode(target: EditorMode): Promise<void> {
   if (busy.value || target === editorMode.value) return
   if ((incomplete.value || !formReady.value) && !(await flushForm())) return
   if (target === 'json') {
-    original.value = false
+    installJsonText(true)
     editorMode.value = 'json'
     return
   }
@@ -936,33 +939,6 @@ async function switchEditorMode(target: EditorMode): Promise<void> {
   jsonParseError.value = null
   subEditors.notifyExternalReset()
   editorMode.value = 'visual'
-}
-
-async function refreshPreview(): Promise<void> {
-  const serial = ++highlightSerial
-  tokens.value = undefined
-  if (disposed || original.value || dirty.value || jsonParseError.value || editorMode.value !== 'json') {
-    return
-  }
-  const text = indentedConfigPreview(rawText.value)
-  if (!text) return
-  try {
-    const result = await highlight(text, 'jsonc')
-    if (!result || disposed || serial !== highlightSerial || result.text !== text) return
-    if (result.tokens.map((token) => token.content).join('') === text) tokens.value = result.tokens
-  } catch {
-    // Highlighter is optional. Never report source text in diagnostics.
-  }
-}
-
-watch(
-  [editorMode, filesInfo, rawText, dirty, original, jsonParseError, () => connection.hello],
-  refreshPreview,
-)
-
-function editOriginal(): void {
-  original.value = true
-  void nextTick(() => jsonPaneEl.value?.querySelector('textarea')?.focus())
 }
 
 function requestReset(target: ResetTarget): void {
@@ -1124,6 +1100,7 @@ function applyResetDraft(result: ConfigResetPreview): void {
     preview: result,
     origins: pureOrigins(result),
     mode: parsed.visualSafe ? before.mode : 'json',
+    formattedDisplay: true,
   }
   const history = [...undo.value]
   const last = history.at(-1)?.after
@@ -1627,19 +1604,24 @@ function invalidate(): void {
   disposed = true
   requestSerial++
   draftSerial++
-  highlightSerial++
   filesInfo.value = undefined
   loadedHello.value = undefined
   origins.value = undefined
   projectionFailed.value = false
   newProfileFile.value = ''
   newProfileLabel.value = ''
+  entryRaw = ''
+  entryBase = ''
+  entryDisplay = ''
+  entryFormatted = false
+  displayBase = ''
+  formattedDisplay = false
+  editorText.value = ''
   editorKey.value++
   savedRawText.value = ''
   rawText.value = ''
   doc.value = {}
   preview.value = undefined
-  tokens.value = undefined
   undo.value = []
   redo.value = []
   creatingProfile.value = false
@@ -2255,28 +2237,14 @@ onBeforeUnmount(() => {
 
     <div v-else class="json-pane-wrap">
       <div ref="jsonPaneEl" class="json-pane content">
-        <template v-if="tokens">
-          <div class="sub-main">
-            <span>{{ t('config.editor.preview') }}</span>
-            <TextButton :label="t('config.editor.editOriginal')" @click="editOriginal" />
-          </div>
-          <pre
-            class="source"
-          ><span v-for="(token, index) in tokens" :key="index" class="token" :style="token.style">{{ token.content }}</span></pre>
-        </template>
-        <TextAreaField
-          v-else
+        <ConfigJsonEditor
           :key="editorKey"
-          monospace
-          :rows="18"
-          :model-value="rawText"
+          :model-value="editorText"
           :label="t('config.editor.modeJson')"
           :disabled="busy || !editable || creatingProfile || editingSubscription"
-          @focusin="original = true"
           @update:model-value="onUpdateRawText"
         />
       </div>
-      <ScrollTrack :target="jsonPaneEl" />
     </div>
 
     <footer class="footer">
@@ -2893,17 +2861,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   min-height: 0;
   padding: 14px 18px;
-  overflow-y: auto;
-}
-
-.json-pane.overlay-scroll-active {
-  padding-right: 28px;
-}
-
-.json-pane :deep(.textarea-field),
-.json-pane :deep(.textarea) {
-  flex: 1;
-  min-height: 280px;
+  overflow: hidden;
 }
 
 .footer {
