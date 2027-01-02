@@ -40,6 +40,7 @@ let nextResourceId = 1
 let timer: ReturnType<typeof setTimeout> | undefined
 let interval = TRIAL_MIN_MS
 let lastTriedCandidate = ''
+let lastValidTrial: SvgResource | undefined
 const pendingRevokes = new Set<string>()
 
 function clearTrialTimer(): void {
@@ -66,20 +67,39 @@ function scheduleRevoke(url: string): void {
   })
 }
 
-function replaceResource(next: SvgResource | undefined, immediate = false): void {
-  const previous = resource.value
-  resource.value = next
-  if (!previous) return
+function isRetainedUrl(url: string): boolean {
+  return resource.value?.url === url || lastValidTrial?.url === url
+}
+
+function revokeIfUnretained(url: string | undefined, immediate = false): void {
+  if (!url || isRetainedUrl(url)) return
   if (immediate) {
-    revokeImmediately(previous.url)
+    revokeImmediately(url)
   } else {
-    scheduleRevoke(previous.url)
+    scheduleRevoke(url)
+  }
+}
+
+function replaceResource(
+  next: SvgResource | undefined,
+  options: { immediate?: boolean; keepLastValid?: boolean } = {},
+): void {
+  const { immediate = false, keepLastValid = false } = options
+  const previous = resource.value
+  const prevValid = lastValidTrial
+  resource.value = next
+  if (!keepLastValid) {
+    lastValidTrial = undefined
+  }
+  revokeIfUnretained(previous?.url, immediate)
+  if (prevValid && prevValid.url !== previous?.url) {
+    revokeIfUnretained(prevValid.url, immediate)
   }
 }
 
 function releasePreview(): void {
   clearTrialTimer()
-  replaceResource(undefined, true)
+  replaceResource(undefined, { immediate: true })
   for (const url of [...pendingRevokes]) {
     revokeImmediately(url)
   }
@@ -129,7 +149,7 @@ function runTrial(): void {
   if (!preview.ok) return
   const next = createBlobResource(preview, true)
   if (!next) return
-  replaceResource(next)
+  replaceResource(next, { keepLastValid: true })
 }
 
 watch(
@@ -214,11 +234,22 @@ function toggleBackdrop(): void {
   backdrop.value = effectiveBackdrop.value === 'dark' ? 'light' : 'dark'
 }
 
+function onImageLoaded(url: string): void {
+  const current = resource.value
+  if (!current || current.url !== url || !current.trial || !props.block.streaming) return
+  const prevValid = lastValidTrial
+  lastValidTrial = current
+  if (prevValid && prevValid.url !== current.url) {
+    revokeIfUnretained(prevValid.url)
+  }
+}
+
 function failDecode(url: string): void {
   const current = resource.value
   if (!current || current.url !== url) return
   if (current.trial && props.block.streaming) {
-    replaceResource(undefined)
+    const fallback = lastValidTrial && lastValidTrial.url !== current.url ? lastValidTrial : undefined
+    replaceResource(fallback, { keepLastValid: fallback !== undefined })
     return
   }
   replaceResource(undefined)
@@ -238,6 +269,7 @@ function failDecode(url: string): void {
     :svg-backdrop="effectiveBackdrop"
     @toggle="toggleView"
     @toggle-backdrop="toggleBackdrop"
+    @image-loaded="onImageLoaded"
     @decode-failed="failDecode"
   />
 </template>

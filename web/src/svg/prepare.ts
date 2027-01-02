@@ -14,6 +14,8 @@ const MAX_OUTPUT_BYTES = 512 * 1024
 const MAX_ELEMENTS = 2048
 const MAX_DEPTH = 32
 const MAX_ATTRS_PER_ELEMENT = 64
+const MAX_ATTR_VALUE_LENGTH = 4096
+const MAX_STYLE_VALUE_LENGTH = 2048
 const MAX_CSS_BYTES = 16 * 1024
 const MAX_CSS_RULES = 128
 const MAX_PATH_BYTES = 64 * 1024
@@ -266,15 +268,16 @@ const NAMED_COLORS: Readonly<Record<string, string>> = {
   yellowgreen: '#9acd32',
 }
 
-const RE_STRICT_NUMBER = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
-const RE_POSITIVE_DIM = /^([+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/
-const RE_LENGTH_PX_PCT = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px|%)?$/
+const RE_STRICT_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+const RE_POSITIVE_DIM = /^([+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/
+const RE_LENGTH_PX_PCT = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(px|%)?$/
+const RE_PATH_NUMBER = /[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/y
 const RE_SAFE_ID = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/
 const RE_CSS_IDENT = /^[A-Za-z_-][A-Za-z0-9_-]*$/
 const RE_XML_NAME = /^[A-Za-z_][A-Za-z0-9_.:-]*$/
 const RE_URL_FRAGMENT = /^url\(\s*#([A-Za-z_][A-Za-z0-9_.:-]{0,127})\s*\)$/
-const RE_RGB = /^rgb\(\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*\)$/i
-const RE_RGBA = /^rgba\(\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*,\s*([^,()]+)\s*\)$/i
+const RE_TRANSFORM_OP = /([a-zA-Z]{1,16})\s*\(([^()]*)\)/y
+const RE_TRANSFORM_SEP = /\s*(?:,\s*)?/y
 const RE_FONT_SHORTHAND =
   /^(?:(normal|italic|oblique)\s+)?(?:(normal|bold|[1-9]00)\s+)?(\d+(?:\.\d+)?)px(?:\s*\/\s*(?:normal|\d+(?:\.\d+)?(?:px)?))?\s+(.+)$/i
 const RE_FORBIDDEN_STREAMING = /<!(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet\b/i
@@ -320,10 +323,22 @@ interface InheritedOpacity {
   strokeEmitted: number
 }
 
+interface SimpleSelector {
+  specificity: 1 | 2 | 3
+  tag: string | undefined
+  className: string | undefined
+}
+
+type Matrix2x2 = readonly [number, number, number, number]
+
+const IDENTITY_MATRIX: Matrix2x2 = [1, 0, 0, 1]
+
 interface SizeResolution {
   width: number
   height: number
   viewBox: string
+  viewBoxWidth: number
+  viewBoxHeight: number
 }
 
 interface ValidationContext {
@@ -482,6 +497,12 @@ function readXmlName(xml: string, start: number): { name: string; next: number }
 
 type AttrScan = { selfClosing: boolean; next: number } | { fail: FailReason }
 
+function maxAttrValueLength(name: string): number {
+  if (name === 'd' || name === 'points') return MAX_PATH_BYTES
+  if (name === 'style') return MAX_CSS_BYTES
+  return MAX_ATTR_VALUE_LENGTH
+}
+
 function scanTagAttributes(xml: string, start: number): AttrScan {
   let pos = start
   let attrCount = 0
@@ -505,6 +526,7 @@ function scanTagAttributes(xml: string, start: number): AttrScan {
     const closeQuote = xml.indexOf(quote, pos + 1)
     if (closeQuote < 0) return { fail: 'invalid' }
     const attrValue = xml.slice(pos + 1, closeQuote)
+    if (attrValue.length > maxAttrValueLength(nameMatch.name)) return { fail: 'limit' }
     if (attrValue.includes('<')) return { fail: 'invalid' }
     const entityErr = validateEntityRefs(attrValue)
     if (entityErr) return { fail: entityErr }
@@ -652,31 +674,41 @@ function parseRootDim(raw: string | null): RootDim {
   return { kind: 'px', value }
 }
 
-function resolveSize(root: Element): SizeResolution | undefined {
+function resolveSize(root: Element): SizeResolution | { fail: FailReason } {
   const par = root.getAttribute('preserveAspectRatio')
   if (par !== null) {
     const normalizedPar = par.trim().replace(/\s+/g, ' ')
-    if (normalizedPar !== 'xMidYMid meet' && normalizedPar !== 'xMidYMid') return undefined
+    if (normalizedPar !== 'xMidYMid meet' && normalizedPar !== 'xMidYMid') {
+      return { fail: 'unsupported' }
+    }
   }
 
   const rawViewBox = root.getAttribute('viewBox')
   const viewBox = rawViewBox !== null ? parseViewBox(rawViewBox) : undefined
-  if (rawViewBox !== null && !viewBox) return undefined
+  if (rawViewBox !== null && !viewBox) return { fail: 'invalid' }
 
   const widthDim = parseRootDim(root.getAttribute('width'))
   const heightDim = parseRootDim(root.getAttribute('height'))
-  if (widthDim.kind === 'invalid' || heightDim.kind === 'invalid') return undefined
+  if (widthDim.kind === 'invalid' || heightDim.kind === 'invalid') return { fail: 'invalid' }
 
   let width: number
   let height: number
   let outViewBox: string
+  let viewBoxWidth: number
+  let viewBoxHeight: number
 
   if (viewBox) {
     const vbX = formatNumber(viewBox.minX)
     const vbY = formatNumber(viewBox.minY)
     const vbW = formatNumber(viewBox.width)
     const vbH = formatNumber(viewBox.height)
+    const formattedVbW = Number(vbW)
+    const formattedVbH = Number(vbH)
+    if (!Number.isFinite(formattedVbW) || formattedVbW <= 0) return { fail: 'invalid' }
+    if (!Number.isFinite(formattedVbH) || formattedVbH <= 0) return { fail: 'invalid' }
     outViewBox = `${vbX} ${vbY} ${vbW} ${vbH}`
+    viewBoxWidth = formattedVbW
+    viewBoxHeight = formattedVbH
     if (widthDim.kind === 'px' && heightDim.kind === 'px') {
       width = widthDim.value
       height = heightDim.value
@@ -691,14 +723,22 @@ function resolveSize(root: Element): SizeResolution | undefined {
       height = viewBox.height
     }
   } else {
-    if (widthDim.kind !== 'px' || heightDim.kind !== 'px') return undefined
+    if (widthDim.kind !== 'px' || heightDim.kind !== 'px') return { fail: 'invalid' }
     width = widthDim.value
     height = heightDim.value
-    outViewBox = `0 0 ${formatNumber(width)} ${formatNumber(height)}`
+    const outW = formatNumber(width)
+    const outH = formatNumber(height)
+    const formattedW = Number(outW)
+    const formattedH = Number(outH)
+    if (!Number.isFinite(formattedW) || formattedW <= 0) return { fail: 'invalid' }
+    if (!Number.isFinite(formattedH) || formattedH <= 0) return { fail: 'invalid' }
+    outViewBox = `0 0 ${outW} ${outH}`
+    viewBoxWidth = formattedW
+    viewBoxHeight = formattedH
   }
 
-  if (!Number.isFinite(width) || !Number.isFinite(height)) return undefined
-  return { width, height, viewBox: outViewBox }
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return { fail: 'invalid' }
+  return { width, height, viewBox: outViewBox, viewBoxWidth, viewBoxHeight }
 }
 
 function checkDimensionLimits(size: SizeResolution): boolean {
@@ -737,7 +777,38 @@ function toHexByte(n: number): string {
   return Math.min(255, Math.max(0, Math.round(n))).toString(16).padStart(2, '0')
 }
 
+function parseRgbFunction(trimmed: string): PaintValue | undefined {
+  if (!trimmed.endsWith(')')) return undefined
+  const lower = trimmed.toLowerCase()
+  let isRgba: boolean
+  let prefixLen: number
+  if (lower.startsWith('rgb(')) {
+    isRgba = false
+    prefixLen = 4
+  } else if (lower.startsWith('rgba(')) {
+    isRgba = true
+    prefixLen = 5
+  } else {
+    return undefined
+  }
+  const inner = trimmed.slice(prefixLen, -1)
+  if (inner.includes('(') || inner.includes(')')) return undefined
+  const parts = inner.split(',')
+  if (parts.length !== (isRgba ? 4 : 3)) return undefined
+  const r = parseRgbChannel(parts[0]!)
+  const g = parseRgbChannel(parts[1]!)
+  const b = parseRgbChannel(parts[2]!)
+  if (r === undefined || g === undefined || b === undefined) return undefined
+  if (!isRgba) {
+    return { kind: 'color', hex: `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`, alpha: 1 }
+  }
+  const a = parseAlpha(parts[3]!)
+  if (a === undefined) return undefined
+  return { kind: 'color', hex: `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`, alpha: a }
+}
+
 function parsePaint(raw: string, allowNone: boolean, allowUrl: boolean): PaintValue | undefined {
+  if (raw.length > MAX_STYLE_VALUE_LENGTH) return undefined
   const trimmed = raw.trim()
   const lower = trimmed.toLowerCase()
   if (lower === 'none') {
@@ -761,23 +832,8 @@ function parsePaint(raw: string, allowNone: boolean, allowUrl: boolean): PaintVa
   if (named) {
     return { kind: 'color', hex: named, alpha: 1 }
   }
-  const rgbMatch = RE_RGB.exec(trimmed)
-  if (rgbMatch) {
-    const r = parseRgbChannel(rgbMatch[1]!)
-    const g = parseRgbChannel(rgbMatch[2]!)
-    const b = parseRgbChannel(rgbMatch[3]!)
-    if (r === undefined || g === undefined || b === undefined) return undefined
-    return { kind: 'color', hex: `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`, alpha: 1 }
-  }
-  const rgbaMatch = RE_RGBA.exec(trimmed)
-  if (rgbaMatch) {
-    const r = parseRgbChannel(rgbaMatch[1]!)
-    const g = parseRgbChannel(rgbaMatch[2]!)
-    const b = parseRgbChannel(rgbaMatch[3]!)
-    const a = parseAlpha(rgbaMatch[4]!)
-    if (r === undefined || g === undefined || b === undefined || a === undefined) return undefined
-    return { kind: 'color', hex: `#${toHexByte(r)}${toHexByte(g)}${toHexByte(b)}`, alpha: a }
-  }
+  const rgb = parseRgbFunction(trimmed)
+  if (rgb) return rgb
   if (allowUrl) {
     const urlMatch = RE_URL_FRAGMENT.exec(trimmed)
     if (urlMatch) {
@@ -844,8 +900,7 @@ function parseFontWeight(raw: string): string | undefined {
 }
 
 function parseStrokeWidth(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  const match = /^([+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(px)?$/.exec(trimmed)
+  const match = RE_POSITIVE_DIM.exec(raw.trim())
   if (!match) return undefined
   const value = Number(match[1])
   if (!Number.isFinite(value) || value < 0 || value > MAX_STROKE_WIDTH) return undefined
@@ -870,6 +925,7 @@ function parseDashArray(raw: string): string | undefined {
 }
 
 function validateSimplePresentationProp(name: string, raw: string): string | undefined {
+  if (raw.length > MAX_STYLE_VALUE_LENGTH) return undefined
   const trimmed = raw.trim()
   if (name === 'fill-opacity' || name === 'stroke-opacity' || name === 'opacity' || name === 'stop-opacity') {
     const alpha = parseAlpha(trimmed)
@@ -898,6 +954,7 @@ function validateSimplePresentationProp(name: string, raw: string): string | und
 }
 
 function parseDeclarationBlock(raw: string, out: Map<string, string>): boolean {
+  if (raw.length > MAX_CSS_BYTES) return false
   if (raw.includes('/*') || raw.includes('\\') || raw.includes('{') || raw.includes('}')) {
     return false
   }
@@ -912,7 +969,7 @@ function parseDeclarationBlock(raw: string, out: Map<string, string>): boolean {
     if (colon <= 0) return false
     const prop = trimmed.slice(0, colon).trim().toLowerCase()
     const val = trimmed.slice(colon + 1).trim()
-    if (val === '') return false
+    if (val === '' || val.length > MAX_STYLE_VALUE_LENGTH) return false
 
     if (prop === 'font') {
       const match = RE_FONT_SHORTHAND.exec(val)
@@ -1015,9 +1072,7 @@ function parseStyleSheet(css: string, ctx: ValidationContext): boolean {
   return true
 }
 
-function parseSimpleSelector(
-  sel: string,
-): { specificity: 1 | 2 | 3; tag: string | undefined; className: string | undefined } | undefined {
+function parseSimpleSelector(sel: string): SimpleSelector | undefined {
   if (sel.startsWith('.')) {
     const className = sel.slice(1)
     if (!RE_CSS_IDENT.test(className)) return undefined
@@ -1075,26 +1130,51 @@ function parseStopOffset(raw: string): string | undefined {
 
 interface TransformResult {
   value: string
-  scale: number
+  matrix: Matrix2x2
+}
+
+function multiplyMatrix(m1: Matrix2x2, m2: Matrix2x2): Matrix2x2 {
+  const [a1, b1, c1, d1] = m1
+  const [a2, b2, c2, d2] = m2
+  return [a1 * a2 + c1 * b2, b1 * a2 + d1 * b2, a1 * c2 + c1 * d2, b1 * c2 + d1 * d2]
+}
+
+function matrixMaxScale(matrix: Matrix2x2): number {
+  const [a, b, c, d] = matrix
+  return (Math.hypot(a + d, b - c) + Math.hypot(a - d, b + c)) / 2
 }
 
 function parseTransform(
   raw: string,
-  parentScale: number,
+  parentMatrix: Matrix2x2,
   ctx: ValidationContext,
 ): TransformResult | undefined {
+  if (raw.length > MAX_ATTR_VALUE_LENGTH) {
+    ctx.failReason = 'limit'
+    return undefined
+  }
   const text = raw.trim()
-  if (text === '') return { value: '', scale: parentScale }
-  const re = /([a-zA-Z]+)\s*\(([^()]*)\)/g
-  let lastIndex = 0
+  if (text === '') return { value: '', matrix: parentMatrix }
+  let pos = 0
   let opCount = 0
-  let localScale = 1
+  let localMatrix: Matrix2x2 = IDENTITY_MATRIX
+  let currentMatrix: Matrix2x2 = parentMatrix
   const normalized: string[] = []
 
-  for (const match of text.matchAll(re)) {
-    const gap = text.slice(lastIndex, match.index).trim()
-    if (gap !== '' && gap !== ',') return undefined
-    lastIndex = match.index + match[0].length
+  while (pos < text.length) {
+    if (opCount > 0) {
+      RE_TRANSFORM_SEP.lastIndex = pos
+      const sepMatch = RE_TRANSFORM_SEP.exec(text)
+      if (!sepMatch) return undefined
+      pos = RE_TRANSFORM_SEP.lastIndex
+      if (pos >= text.length) return undefined
+    }
+
+    RE_TRANSFORM_OP.lastIndex = pos
+    const match = RE_TRANSFORM_OP.exec(text)
+    if (!match) return undefined
+    pos = RE_TRANSFORM_OP.lastIndex
+
     opCount += 1
     if (opCount > MAX_TRANSFORM_OPS) {
       ctx.failReason = 'limit'
@@ -1113,38 +1193,60 @@ function parseTransform(
       return undefined
     }
 
-    const opScale = validateTransformOp(fn, nums)
-    if (opScale === undefined) return undefined
-    localScale *= opScale
-    if (parentScale * localScale > MAX_TRANSFORM_SCALE) {
+    const opMatrix = validateTransformOp(fn, nums)
+    if (!opMatrix) return undefined
+    const opScale = matrixMaxScale(opMatrix)
+    localMatrix = multiplyMatrix(localMatrix, opMatrix)
+    currentMatrix = multiplyMatrix(currentMatrix, opMatrix)
+    const localScale = matrixMaxScale(localMatrix)
+    const totalScale = matrixMaxScale(currentMatrix)
+    if (
+      !Number.isFinite(opScale) ||
+      !Number.isFinite(localScale) ||
+      !Number.isFinite(totalScale) ||
+      opScale > MAX_TRANSFORM_SCALE ||
+      localScale > MAX_TRANSFORM_SCALE ||
+      totalScale > MAX_TRANSFORM_SCALE
+    ) {
       ctx.failReason = 'limit'
       return undefined
     }
     normalized.push(`${fn}(${nums.map(formatNumber).join(' ')})`)
   }
 
-  if (text.slice(lastIndex).trim() !== '') return undefined
-  return { value: normalized.join(' '), scale: parentScale * localScale }
+  return { value: normalized.join(' '), matrix: currentMatrix }
 }
 
-function validateTransformOp(fn: string, nums: number[]): number | undefined {
-  if (fn === 'translate') return nums.length === 1 || nums.length === 2 ? 1 : undefined
-  if (fn === 'rotate') return nums.length === 1 || nums.length === 3 ? 1 : undefined
-  if (fn === 'skewX' || fn === 'skewY') {
+function validateTransformOp(fn: string, nums: number[]): Matrix2x2 | undefined {
+  if (fn === 'translate') {
+    return nums.length === 1 || nums.length === 2 ? IDENTITY_MATRIX : undefined
+  }
+  if (fn === 'rotate') {
+    if (nums.length !== 1 && nums.length !== 3) return undefined
+    const rad = (nums[0]! * Math.PI) / 180
+    const cos = Math.cos(rad)
+    const sin = Math.sin(rad)
+    return [cos, sin, -sin, cos]
+  }
+  if (fn === 'skewX') {
     if (nums.length !== 1 || Math.abs(nums[0]!) >= 89.9) return undefined
-    return 1
+    const rad = (nums[0]! * Math.PI) / 180
+    return [1, 0, Math.tan(rad), 1]
+  }
+  if (fn === 'skewY') {
+    if (nums.length !== 1 || Math.abs(nums[0]!) >= 89.9) return undefined
+    const rad = (nums[0]! * Math.PI) / 180
+    return [1, Math.tan(rad), 0, 1]
   }
   if (fn === 'scale') {
     if (nums.length !== 1 && nums.length !== 2) return undefined
-    const sx = Math.abs(nums[0]!)
-    const sy = Math.abs(nums[1] ?? nums[0]!)
-    return Math.max(1, sx, sy)
+    const sx = nums[0]!
+    const sy = nums[1] ?? sx
+    return [sx, 0, 0, sy]
   }
   if (fn === 'matrix') {
     if (nums.length !== 6) return undefined
-    const scaleX = Math.hypot(nums[0]!, nums[1]!)
-    const scaleY = Math.hypot(nums[2]!, nums[3]!)
-    return Math.max(1, scaleX, scaleY)
+    return [nums[0]!, nums[1]!, nums[2]!, nums[3]!]
   }
   return undefined
 }
@@ -1181,12 +1283,12 @@ function readPathNumber(d: string, start: number): { value: number; next: number
   let pos = start
   while (pos < d.length && (isXmlWhitespace(d.charCodeAt(pos)) || d[pos] === ',')) pos += 1
   if (pos >= d.length) return undefined
-  const slice = d.slice(pos)
-  const match = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(slice)
+  RE_PATH_NUMBER.lastIndex = pos
+  const match = RE_PATH_NUMBER.exec(d)
   if (!match) return undefined
   const value = Number(match[0])
   if (!Number.isFinite(value)) return undefined
-  return { value, next: pos + match[0].length }
+  return { value, next: RE_PATH_NUMBER.lastIndex }
 }
 
 function readPathFlag(d: string, start: number): { value: number; next: number } | undefined {
@@ -1297,9 +1399,9 @@ function validateElementSpecificAttr(
   tag: string,
   name: string,
   value: string,
-  parentScale: number,
+  parentMatrix: Matrix2x2,
   ctx: ValidationContext,
-): { normalized: string; nextScale?: number } | undefined {
+): { normalized: string; nextMatrix?: Matrix2x2 } | undefined {
   if (name === 'id') {
     const trimmed = value.trim()
     return RE_SAFE_ID.test(trimmed) ? { normalized: trimmed } : undefined
@@ -1327,9 +1429,9 @@ function validateElementSpecificAttr(
     return { normalized: value }
   }
   if (name === 'transform' || name === 'gradientTransform') {
-    const parsed = parseTransform(value, parentScale, ctx)
+    const parsed = parseTransform(value, parentMatrix, ctx)
     if (!parsed) return undefined
-    return { normalized: parsed.value, nextScale: parsed.scale }
+    return { normalized: parsed.value, nextMatrix: parsed.matrix }
   }
   if (name === 'd') {
     const parsed = validatePathData(value, ctx)
@@ -1392,7 +1494,7 @@ function scanAndValidateTree(
   el: Element,
   isRoot: boolean,
   parentTag: string | undefined,
-  parentScale: number,
+  parentMatrix: Matrix2x2,
   ctx: ValidationContext,
 ): boolean {
   const tag = el.tagName
@@ -1414,7 +1516,7 @@ function scanAndValidateTree(
   }
 
   const normalizedAttrs = new Map<string, string>()
-  let currentScale = parentScale
+  let currentMatrix = parentMatrix
 
   for (const attr of Array.from(el.attributes)) {
     const name = attr.name
@@ -1449,12 +1551,12 @@ function scanAndValidateTree(
     if (PRESENTATION_ATTRS.has(name) || STOP_PRESENTATION_ATTRS.has(name)) {
       continue
     }
-    const checked = validateElementSpecificAttr(tag, name, attr.value, currentScale, ctx)
+    const checked = validateElementSpecificAttr(tag, name, attr.value, currentMatrix, ctx)
     if (!checked) {
       if (!ctx.failReason) ctx.failReason = 'invalid'
       return false
     }
-    if (checked.nextScale !== undefined) currentScale = checked.nextScale
+    if (checked.nextMatrix !== undefined) currentMatrix = checked.nextMatrix
     const isRootDim = tag === 'svg' && (name === 'width' || name === 'height')
     if (name !== 'class' && name !== 'style' && name !== 'viewBox' && !isRootDim) {
       if (checked.normalized !== '') normalizedAttrs.set(name, checked.normalized)
@@ -1501,7 +1603,7 @@ function scanAndValidateTree(
       ctx.failReason = 'unsupported'
       return false
     }
-    if (!scanAndValidateTree(child as Element, false, tag, currentScale, ctx)) return false
+    if (!scanAndValidateTree(child as Element, false, tag, currentMatrix, ctx)) return false
   }
 
   return true
@@ -1800,13 +1902,19 @@ export function prepareSvgPreview(source: string): SvgPreview {
       resolvedAttrs: new WeakMap<Element, Map<string, string>>(),
     }
 
-    if (!scanAndValidateTree(root, true, undefined, 1, ctx)) {
-      return { ok: false, reason: ctx.failReason ?? 'unsupported' }
+    const size = resolveSize(root)
+    if ('fail' in size) return { ok: false, reason: size.fail }
+    if (!checkDimensionLimits(size)) return { ok: false, reason: 'limit' }
+
+    const rootMatrix: Matrix2x2 = [size.width / size.viewBoxWidth, 0, 0, size.height / size.viewBoxHeight]
+    const rootScale = matrixMaxScale(rootMatrix)
+    if (!Number.isFinite(rootScale) || rootScale > MAX_TRANSFORM_SCALE) {
+      return { ok: false, reason: 'limit' }
     }
 
-    const size = resolveSize(root)
-    if (!size) return { ok: false, reason: 'invalid' }
-    if (!checkDimensionLimits(size)) return { ok: false, reason: 'limit' }
+    if (!scanAndValidateTree(root, true, undefined, rootMatrix, ctx)) {
+      return { ok: false, reason: ctx.failReason ?? 'unsupported' }
+    }
 
     if (!applyStaticStyles(root, ctx)) {
       return { ok: false, reason: ctx.failReason ?? 'unsupported' }

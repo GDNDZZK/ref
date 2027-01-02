@@ -23,6 +23,10 @@ const VALID_SVG = [
 const SECOND_SVG = '<svg viewBox="0 0 120 60"><circle cx="60" cy="30" r="24" fill="#2e9d5b"/></svg>'
 const STREAM_PARTIAL =
   '<svg viewBox="0 0 160 80"><rect x="4" y="4" width="60" height="40" fill="#325aaf"/><rect x="70"'
+const STREAM_PARTIAL_2 =
+  '<svg viewBox="0 0 160 80"><rect x="4" y="4" width="60" height="40" fill="#325aaf"/><circle cx="110" cy="40" r="18" fill="#2e9d5b"/>'
+const STREAM_PARTIAL_3 =
+  '<svg viewBox="0 0 160 80"><rect x="4" y="4" width="60" height="40" fill="#325aaf"/><circle cx="110" cy="40" r="18" fill="#2e9d5b"/><rect x="130" y="10" width="20" height="20" fill="#e0a400"/>'
 const STREAM_UNSAFE =
   '<svg viewBox="0 0 160 80"><rect x="4" y="4" width="60" height="40" fill="#325aaf"/><script>x</script>'
 
@@ -268,6 +272,61 @@ describe('SvgBlock', () => {
     expect(truncated.find('.error-banner').exists()).toBe(false)
     truncated.unmount()
     expect(revokedUrls).toHaveLength(createdUrls.length)
+  })
+
+  it('keeps the last decoded streaming frame when a newer streaming candidate fails to decode and revokes only once', async (): Promise<void> => {
+    vi.useFakeTimers()
+    const wrapper = mountSvgBlock(
+      makeBlock({
+        key: 'm3:0',
+        streaming: true,
+        fenceClosed: false,
+        text: STREAM_PARTIAL,
+      }),
+    )
+
+    // First trial frame renders and finishes loading -> becomes lastValid.
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(createdUrls).toEqual(['blob:svg-test-1'])
+    await wrapper.get('img.diagram').trigger('load')
+    await nextTick()
+    expect(revokedUrls).toEqual([])
+
+    // Second trial frame arrives; previous loaded URL stays retained until the new frame decodes.
+    await wrapper.setProps({
+      block: makeBlock({ key: 'm3:0', streaming: true, fenceClosed: false, text: STREAM_PARTIAL_2 }),
+    })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(createdUrls).toEqual(['blob:svg-test-1', 'blob:svg-test-2'])
+    expect(wrapper.get('img.diagram').attributes('src')).toBe('blob:svg-test-2')
+    expect(revokedUrls).toEqual([])
+
+    // Second trial frame fails to decode -> falls back to lastValid and revokes only the failed URL.
+    await wrapper.get('img.diagram').trigger('error')
+    await nextTick()
+    await nextTick()
+    expect(wrapper.get('img.diagram').attributes('src')).toBe('blob:svg-test-1')
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+    expect(revokedUrls).toEqual(['blob:svg-test-2'])
+
+    // Third trial frame loads successfully -> previous lastValid URL is now revoked.
+    await wrapper.setProps({
+      block: makeBlock({ key: 'm3:0', streaming: true, fenceClosed: false, text: STREAM_PARTIAL_3 }),
+    })
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+    expect(createdUrls).toEqual(['blob:svg-test-1', 'blob:svg-test-2', 'blob:svg-test-3'])
+    expect(wrapper.get('img.diagram').attributes('src')).toBe('blob:svg-test-3')
+    expect(revokedUrls).toEqual(['blob:svg-test-2'])
+
+    await wrapper.get('img.diagram').trigger('load')
+    await nextTick()
+    expect(revokedUrls).toEqual(['blob:svg-test-2', 'blob:svg-test-1'])
+
+    wrapper.unmount()
+    expect(revokedUrls).toEqual(['blob:svg-test-2', 'blob:svg-test-1', 'blob:svg-test-3'])
   })
 
   it('follows theme switches until overridden and routes both BlockView and RichContent entries', async (): Promise<void> => {

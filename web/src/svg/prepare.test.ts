@@ -232,6 +232,52 @@ describe('prepareSvgPreview', () => {
     const hugePath = `<svg viewBox="0 0 10 10"><path d="M0 0 ${'L1 1 '.repeat(14_000)}"/></svg>`
     expect(prepareSvgPreview(hugePath)).toEqual({ ok: false, reason: 'limit' })
   })
+
+  it('rejects ReDoS-shaped rgb(), numeric suffixes, and transform attributes quickly', (): void => {
+    const cases: readonly string[] = [
+      `<svg viewBox="0 0 10 10"><rect fill="rgb(${' '.repeat(2500)}1, 2, 3)"/></svg>`,
+      `<svg viewBox="0 0 10 10"><rect fill="rgba(${' '.repeat(40_000)}1, 2, 3, 1)"/></svg>`,
+      `<svg viewBox="0 0 10 10"><rect x="${'1'.repeat(3000)}x" width="5" height="5"/></svg>`,
+      `<svg viewBox="0 0 10 10"><rect stroke-width="${'9'.repeat(40_000)}pxx" width="5" height="5"/></svg>`,
+      `<svg viewBox="0 0 10 10"><g transform="${'a'.repeat(3000)}"><rect/></g></svg>`,
+      `<svg viewBox="0 0 10 10"><g transform="${'a'.repeat(40_000)}"><rect/></g></svg>`,
+    ]
+    const start = performance.now()
+    for (const input of cases) {
+      expect(prepareSvgPreview(input).ok).toBe(false)
+    }
+    expect(performance.now() - start).toBeLessThan(200)
+  })
+
+  it('rejects cumulative matrix/skew scale amplification and tiny viewBox rounding to zero', (): void => {
+    expect(
+      prepareSvgPreview('<svg viewBox="0 0 100 100"><g transform="skewX(89) skewY(89)"><rect/></g></svg>'),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><g transform="skewX(89)"><g transform="skewY(89)"><rect/></g></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 100 100"><g transform="matrix(1 0 40 1 0 0) matrix(1 40 0 1 0 0)"><rect/></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg viewBox="0 0 0.5 0.5" width="100" height="100"><g transform="scale(10)"><rect/></g></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'limit' })
+    expect(
+      prepareSvgPreview(
+        '<svg width="100" height="100" viewBox="0 0 0.00001 0.00001"><rect width="0.00001" height="0.00001"/></svg>',
+      ),
+    ).toEqual({ ok: false, reason: 'invalid' })
+    const validTransform = prepareSvgPreview(
+      '<svg viewBox="0 0 100 100"><g transform="skewX(30) rotate(15)"><rect width="10" height="10"/></g></svg>',
+    )
+    expect(validTransform.ok).toBe(true)
+  })
 })
 
 describe('completeSvgStreamingPrefix', () => {
@@ -274,8 +320,7 @@ describe('completeSvgStreamingPrefix', () => {
     expect(prepared.ok).toBe(true)
 
     // Unclosed comment at tail is dropped cleanly.
-    const withUnclosedComment =
-      '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/><!-- unclosed >'
+    const withUnclosedComment = '<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/><!-- unclosed >'
     const fromComment = completeSvgStreamingPrefix(withUnclosedComment)
     expect(fromComment).toBe('<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="20"/></svg>')
 

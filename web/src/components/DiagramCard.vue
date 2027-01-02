@@ -36,6 +36,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   toggle: []
   toggleBackdrop: []
+  imageLoaded: [url: string]
   decodeFailed: [url: string]
 }>()
 
@@ -53,9 +54,7 @@ const imageReady = ref(false)
 
 const label = computed(() => props.block.language || props.kind)
 const showingDiagram = computed(() => props.diagram !== undefined && !props.showingSource)
-const canOpenLightbox = computed(
-  () => showingDiagram.value && (props.kind === 'mermaid' || imageReady.value),
-)
+const canOpenLightbox = computed(() => showingDiagram.value && (props.kind === 'mermaid' || imageReady.value))
 const showBackdropToggle = computed(
   () => props.kind === 'svg' && showingDiagram.value && props.svgBackdrop !== undefined,
 )
@@ -116,6 +115,7 @@ function onImageLoad(event: Event): void {
   if (!url || !image.isConnected) return
   if (matchesCurrentUrl(image, url)) {
     imageReady.value = true
+    emit('imageLoaded', url)
   }
 }
 
