@@ -2,13 +2,16 @@ import { flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
-import { createAppI18n } from '../i18n/index.ts'
+import { createAppI18n, translate } from '../i18n/index.ts'
 import { assistantMessage, info, snapshot, toolPart, userMessage } from '../model/testMessages.ts'
+import { PROTOCOL_VERSION } from '../proto/generated'
 import type { RestoreOffer, SessionInfo, SessionSnapshot } from '../proto/generated'
 import type { ImageLink } from '../net/imageGet.ts'
+import { RefApi } from '../net/api.ts'
 import type { RestoreAnswer } from '../net/api.ts'
-import { RefError } from '../net/connection.ts'
+import { RefConnection, RefError } from '../net/connection.ts'
 import type { ConnectionState } from '../net/connection.ts'
+import type { TransportHandlers } from '../net/transport.ts'
 import { STORAGE_KEY } from '../settings/model.ts'
 import { useNoticesStore } from './notices.ts'
 import { useSettingsStore } from './settings.ts'
@@ -736,8 +739,11 @@ describe('restore offer', () => {
     })
 
     await workspace.openSession('ses_1')
+    await nextTick()
 
     expect(api.attach).toHaveBeenCalledWith('ses_1', true, expect.any(Number))
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(workspace.chat('ses_1').attachment).toBe('foreground')
     expect(workspace.mode).toBe('single')
     expect(workspace.currentId).toBe('ses_1')
     expect(workspace.restoreOffer).toBeUndefined()
@@ -1375,15 +1381,32 @@ describe('split view', () => {
     )
 
     await workspace.openSession('ses_hist')
+    await nextTick()
     expect(workspace.mode).toBe('single')
     expect(workspace.currentId).toBe('ses_hist')
     expect(workspace.zoomedId).toBeUndefined()
     expect(workspace.live.some((entry) => entry.id === 'ses_hist')).toBe(true)
+    expect(workspace.chat('ses_hist').attachment).toBe('foreground')
     expect(api.watchAll).toHaveBeenLastCalledWith(false)
     expect(api.attach).toHaveBeenCalledWith('ses_hist', true, 50)
-    expect(api.detach).toHaveBeenCalledWith('ses_1')
-    expect(api.detach).toHaveBeenCalledWith('ses_2')
-    expect(api.detach).toHaveBeenCalledWith('ses_4')
+    expect(api.detach).not.toHaveBeenCalledWith('ses_hist')
+    const detached = api.detach.mock.calls.map(([id]) => id as string).sort()
+    expect(detached).toEqual(['ses_1', 'ses_2', 'ses_4'])
+
+    // Subsequent live events keep updating ses_hist, and reconnect re-attaches it in foreground.
+    workspace.onFrame({
+      kind: 'event',
+      session_id: 'ses_hist',
+      event: { type: 'message', message: userMessage('u2', 'after open') },
+    })
+    await painted()
+    expect(workspace.chat('ses_hist').seqOf('u2')).toBe(1)
+
+    api.attach.mockClear()
+    api.listSessions.mockResolvedValue([resumedHistory])
+    await workspace.onConnected(true, { url: 'ws://x/ws', cwd: '/work', sessionId: undefined, split: false })
+    expect(api.attach).toHaveBeenCalledWith('ses_hist', true, 50)
+    expect(workspace.chat('ses_hist').attachment).toBe('foreground')
   })
 
   it('clears zoomedId when the zoomed tile session is closed or gone', async () => {
@@ -2238,15 +2261,25 @@ describe('session resolution and target jumps', () => {
       }
       return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
     })
+    await workspace.openSession('ses_1')
+    api.detach.mockClear()
 
-    // 1. jumpToMessage fails via notify without throwing -> pendingScrollSeq must be cleared.
+    // 1a. Non-timeout jump error rolls back uncommitted foreground and clears pendingScrollSeq.
     api.messagesRange.mockRejectedValueOnce(new Error('range failed'))
+    await expect(workspace.openSession('ses_2', { seq: 1 })).rejects.toThrow('range failed')
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.chat('ses_2').attachment).toBe('detached')
+    expect(workspace.chat('ses_2').pendingScrollSeq).toBeUndefined()
+    expect(api.detach).toHaveBeenCalledWith('ses_2')
+
+    // 1b. Pagination timeout opens target with existing snapshot, clears pendingScrollSeq, and notifies.
+    api.messagesRange.mockRejectedValueOnce(new RefError('Session request timed out', 'session_rpc_timeout'))
     await workspace.openSession('ses_2', { seq: 1 })
     expect(workspace.currentId).toBe('ses_2')
     expect(workspace.chat('ses_2').pendingScrollSeq).toBeUndefined()
-    expect(useNoticesStore().notices.map((n) => n.text)).toContain('range failed')
+    expect(useNoticesStore().notices.map((n) => n.text)).toContain(translate('connection.sessionRpcTimeout'))
 
-    // 2. openSession is superseded while jumpToMessage is in flight -> pendingScrollSeq must be cleared.
+    // 2. openSession is superseded while jumpToMessage is in flight -> pendingScrollSeq cleared & detached.
     let resolveRange!: (value: unknown) => void
     api.messagesRange.mockImplementationOnce(
       () =>
@@ -2255,7 +2288,7 @@ describe('session resolution and target jumps', () => {
         }),
     )
     const openingTwo = workspace.openSession('ses_3', { seq: 1 })
-    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(3))
     const openingOne = workspace.openSession('ses_1')
     resolveRange({
       messages: [userMessage('u0', 'zero'), userMessage('u1b', 'one')],
@@ -2265,6 +2298,7 @@ describe('session resolution and target jumps', () => {
     })
     await Promise.all([openingTwo, openingOne])
     expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.chat('ses_3').attachment).toBe('detached')
     expect(workspace.chat('ses_3').pendingScrollSeq).toBeUndefined()
   })
 
@@ -2598,5 +2632,454 @@ describe('observer mode (readonly)', () => {
     const readonlyResult = await workspace.setGoal('ses_1', null)
     expect(readonlyResult).toBeUndefined()
     expect(api.setGoal).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('E1/E2b subscription ownership and synchronous switches', () => {
+  function deferredPromise<T>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+    return { promise, resolve, reject }
+  }
+
+  it('switches and detaches sessions synchronously without calling startViewTransition', async () => {
+    const doc = document as Document & { startViewTransition?: (cb: () => void) => unknown }
+    const hadProp = 'startViewTransition' in doc
+    const original = doc.startViewTransition
+    const startViewTransition = vi.fn()
+    doc.startViewTransition = startViewTransition
+    try {
+      const workspace = setup([session('ses_1'), session('ses_2')])
+      await workspace.openSession('ses_1')
+      await workspace.openSession('ses_2')
+      await workspace.openSession('ses_1')
+      await workspace.detachCurrent()
+      expect(startViewTransition).not.toHaveBeenCalled()
+    } finally {
+      if (hadProp) doc.startViewTransition = original
+      else delete doc.startViewTransition
+    }
+  })
+
+  it('protects opening history from split across interleaved frames and delayed jumps', async () => {
+    const s1 = session('ses_1', { attached: 0 })
+    const s2 = session('ses_2', { attached: 0 })
+    const s3 = session('ses_3', { attached: 2 }) // attached in another client, never owned by split
+    const s4 = session('ses_4', { attached: 0 })
+    const workspace = setup([s1, s2, s3, s4])
+    await workspace.openSession('ses_1')
+    await workspace.enterSplit()
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [session('ses_1', { attached: 1 }), s2, s3, s4],
+    })
+    await nextTick()
+    workspace.zoomTile('ses_2')
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    const resumed = session('ses_hist', { live: true, attached: 1 })
+    const rangeGate = deferredPromise<unknown>()
+    api.attach.mockResolvedValueOnce(
+      snapshot([userMessage('m4', 'four'), userMessage('m5', 'five')], {
+        info: resumed,
+        more_before: true,
+        start_seq: 4,
+        total_messages: 6,
+      }),
+    )
+    api.messagesRange.mockReturnValueOnce(rangeGate.promise)
+
+    const opening = workspace.openSession('ses_hist', { seq: 1 })
+    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(1))
+    // Interleave sessions & info updates while jump is still pending in split mode.
+    workspace.onFrame({
+      kind: 'sessions',
+      sessions: [session('ses_1', { attached: 1 }), s2, s3, s4, resumed],
+    })
+    workspace.onFrame({ kind: 'event', session_id: 'ses_hist', event: { type: 'info', info: resumed } })
+    await nextTick()
+    expect(api.detach).not.toHaveBeenCalledWith('ses_hist')
+
+    rangeGate.resolve({
+      messages: [userMessage('m0', 'zero'), userMessage('m1', 'one')],
+      more_before: false,
+      start_seq: 0,
+      end_seq: 2,
+    })
+    await opening
+    await nextTick()
+    expect(workspace.mode).toBe('single')
+    expect(workspace.currentId).toBe('ses_hist')
+    expect(workspace.chat('ses_hist').attachment).toBe('foreground')
+    expect(workspace.chat('ses_hist').pendingScrollSeq).toBe(1)
+    expect(api.detach).not.toHaveBeenCalledWith('ses_hist')
+    expect(api.detach).not.toHaveBeenCalledWith('ses_3')
+    expect(api.detach.mock.calls.map(([id]) => id as string).sort()).toEqual(['ses_1', 'ses_2', 'ses_4'])
+  })
+
+  it('re-attaches a promoted tile as watching when jump fails and handles in-flight close', async () => {
+    const s1 = session('ses_1', { attached: 0 })
+    const s2 = session('ses_2', { attached: 0 })
+    const workspace = setup([s1, s2])
+    await workspace.openSession('ses_1')
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_2') {
+        return Promise.resolve(
+          snapshot([userMessage('m4', 'four')], {
+            info: s2,
+            more_before: true,
+            start_seq: 4,
+            total_messages: 5,
+          }),
+        )
+      }
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+    await workspace.enterSplit()
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    // Promoting tile ses_2 then failing jump detaches foreground and re-attaches ses_2 as watching.
+    api.messagesRange.mockRejectedValueOnce(new Error('jump broke'))
+    await expect(workspace.openSession('ses_2', { seq: 1 })).rejects.toThrow('jump broke')
+    expect(workspace.mode).toBe('split')
+    expect(workspace.currentId).toBe('ses_1')
+    expect(api.detach).toHaveBeenCalledWith('ses_2')
+    expect(api.attach).toHaveBeenCalledWith('ses_2', false, 50)
+    expect(workspace.chat('ses_2').attachment).toBe('watching')
+    expect(workspace.chat('ses_2').pendingScrollSeq).toBeUndefined()
+
+    // Closing H while openSession(H) is in flight cancels without sending a stray detach.
+    api.detach.mockClear()
+    const attachGate = deferredPromise<SessionSnapshot>()
+    api.attach.mockReturnValueOnce(attachGate.promise)
+    const openingH = workspace.openSession('ses_hist')
+    await vi.waitFor(() => expect(api.attach).toHaveBeenLastCalledWith('ses_hist', true, 50))
+    workspace.onFrame({ kind: 'event', session_id: 'ses_hist', event: { type: 'closed' } })
+    await flushPromises()
+    attachGate.resolve(snapshot([userMessage('u1', 'hi')], { info: session('ses_hist') }))
+    await openingH
+    expect(workspace.currentId).toBe('ses_1')
+    expect(api.detach).not.toHaveBeenCalledWith('ses_hist')
+  })
+
+  it('handles A->B->C, duplicate H->H, in-flight watch promotion, and reopen during detach', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2'), session('ses_3'), session('ses_h')])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    // Rapid A -> B -> C: B is skipped before attaching; only C remains foreground.
+    const gateA = deferredPromise<SessionSnapshot>()
+    api.attach.mockReturnValueOnce(gateA.promise)
+    const openA = workspace.openSession('ses_2')
+    await flushPromises()
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, 50)
+    const openB = workspace.openSession('ses_3')
+    const openC = workspace.openSession('ses_h')
+    gateA.resolve(snapshot([userMessage('u1', 'hi')], { info: session('ses_2') }))
+    await Promise.all([openA, openB, openC])
+    expect(workspace.currentId).toBe('ses_h')
+    expect(api.attach.mock.calls.map(([id]) => id)).toEqual(['ses_2', 'ses_h'])
+    expect(api.detach).toHaveBeenCalledWith('ses_2')
+    expect(api.detach).toHaveBeenCalledWith('ses_1')
+    expect(workspace.chat('ses_h').attachment).toBe('foreground')
+
+    // Duplicate clicks on same uncommitted target H -> H clean up round 1 before round 2 attaches.
+    api.attach.mockClear()
+    api.detach.mockClear()
+    const dupGate = deferredPromise<SessionSnapshot>()
+    api.attach.mockReturnValueOnce(dupGate.promise)
+    const first = workspace.openSession('ses_2')
+    await flushPromises()
+    expect(api.attach).toHaveBeenCalledWith('ses_2', true, 50)
+    const second = workspace.openSession('ses_2')
+    dupGate.resolve(snapshot([userMessage('u1', 'hi')], { info: session('ses_2') }))
+    await Promise.all([first, second])
+    expect(workspace.currentId).toBe('ses_2')
+    expect(api.attach.mock.calls.filter(([id]) => id === 'ses_2')).toHaveLength(2)
+    expect(api.detach).toHaveBeenCalledWith('ses_2')
+    expect(workspace.chat('ses_2').attachment).toBe('foreground')
+
+    // Reopening during an in-flight detachCurrent waits for detach and never clears the new currentId.
+    api.attach.mockClear()
+    api.detach.mockClear()
+    const detachGate = deferredPromise<void>()
+    api.detach.mockReturnValueOnce(detachGate.promise)
+    const detaching = workspace.detachCurrent()
+    const reopening = workspace.openSession('ses_2')
+    await flushPromises()
+    expect(api.attach).not.toHaveBeenCalled()
+    detachGate.resolve()
+    await Promise.all([detaching, reopening])
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_2').attachment).toBe('foreground')
+  })
+
+  it('hands off in-flight tile watch to open, detaches late tile on leave, and cancels enterSplit', async () => {
+    const s1 = session('ses_1', { attached: 0 })
+    const s2 = session('ses_2', { attached: 0 })
+    const s3 = session('ses_3', { attached: 0 })
+    const workspace = setup([s1, s2, s3])
+    await workspace.openSession('ses_1')
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    // 1. enterSplit cancelled while watchAll(true) is in flight sends watchAll(false) and stays single.
+    const watchGate = deferredPromise<SessionInfo[]>()
+    api.watchAll.mockReturnValueOnce(watchGate.promise)
+    const entering = workspace.enterSplit()
+    await flushPromises()
+    const leaving = workspace.leaveSplit()
+    watchGate.resolve([s1, s2, s3])
+    await Promise.all([entering, leaving])
+    expect(workspace.mode).toBe('single')
+    expect(api.watchAll).toHaveBeenLastCalledWith(false)
+
+    // 2. Tile s2 being watched gets promoted; late tile s3 finishes after leaveSplit and detaches itself.
+    const watchS2 = deferredPromise<SessionSnapshot>()
+    const watchS3 = deferredPromise<SessionSnapshot>()
+    api.attach.mockImplementation((id: string, foreground: boolean) => {
+      if (!foreground && id === 'ses_2') return watchS2.promise
+      if (!foreground && id === 'ses_3') return watchS3.promise
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+    api.watchAll.mockResolvedValue([session('ses_1', { attached: 1 }), s2, s3])
+    const enteringSplit = workspace.enterSplit()
+    await vi.waitFor(() => expect(api.attach).toHaveBeenCalledWith('ses_3', false, 50))
+    const promoteS2 = workspace.openSession('ses_2')
+    watchS2.resolve(snapshot([userMessage('u1', 'hi')], { info: s2 }))
+    await promoteS2
+    expect(workspace.mode).toBe('single')
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_2').attachment).toBe('foreground')
+    expect(api.detach).not.toHaveBeenCalledWith('ses_2')
+
+    // Late tile s3 resolves after split ended -> immediately detaches itself.
+    watchS3.resolve(snapshot([userMessage('u1', 'hi')], { info: s3 }))
+    await enteringSplit
+    await flushPromises()
+    expect(api.detach).toHaveBeenCalledWith('ses_3')
+    expect(workspace.chat('ses_3').attachment).toBe('detached')
+  })
+
+  it('observer openSession shares in-flight ensureTile without waiting for unrelated tiles', async () => {
+    connection.readonly = true
+    const s1 = session('ses_1', { attached: 1 })
+    const s2 = session('ses_2', { attached: 1 })
+    const workspace = setup([s1, s2])
+    const gateS1 = deferredPromise<SessionSnapshot>()
+    const gateS2 = deferredPromise<SessionSnapshot>()
+    api.watchAll.mockResolvedValueOnce([s1, s2])
+    api.attach.mockImplementation((id: string) => (id === 'ses_1' ? gateS1.promise : gateS2.promise))
+
+    const connecting = workspace.onConnected(false, {
+      url: 'ws://ref-web/ws',
+      cwd: '',
+      sessionId: undefined,
+      split: false,
+    })
+    await vi.waitFor(() => expect(api.attach).toHaveBeenCalledTimes(2))
+
+    // Opening ses_1 joins the in-flight tile job and focuses once ses_1 resolves, while ses_2 is pending.
+    const opening = workspace.openSession('ses_1')
+    gateS1.resolve(snapshot([userMessage('u1', 'hi')], { info: s1 }))
+    await opening
+    expect(workspace.tileFocusId).toBe('ses_1')
+    expect(api.attach).toHaveBeenCalledTimes(2)
+    expect(api.attach).not.toHaveBeenCalledWith('ses_1', true, expect.anything())
+
+    gateS2.resolve(snapshot([userMessage('u1', 'hi')], { info: s2 }))
+    await connecting
+  })
+
+  it('prevents stale finally and deferred restore from affecting a new backend with the same id', async () => {
+    const workspace = setup([session('ses_1')])
+    await workspace.openSession('ses_1')
+    api.listSessions.mockResolvedValue([])
+    connection.hello = {
+      cwd: '/server',
+      restore_offer: { sessions: [{ info: session('ses_1', { live: false }), interrupted: false }] },
+    }
+    await workspace.onConnected(true, { url: 'ws://x/ws', cwd: '/work', sessionId: undefined, split: false })
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    const staleAttach = deferredPromise<SessionSnapshot>()
+    api.attach.mockReturnValueOnce(staleAttach.promise)
+    const staleOpen = workspace.openSession('ses_1')
+    await vi.waitFor(() => expect(api.attach).toHaveBeenCalledTimes(1))
+    // Switch backend and open a fresh session that reuses id ses_1.
+    workspace.resetForBackendSwitch()
+    api.attach.mockResolvedValueOnce(snapshot([userMessage('u_new', 'fresh')], { info: session('ses_1') }))
+    await workspace.openSession('ses_1')
+    const freshChat = workspace.chat('ses_1')
+    expect(freshChat.attachment).toBe('foreground')
+
+    staleAttach.reject(new Error('old backend gone'))
+    await expect(staleOpen).rejects.toThrow('old backend gone')
+    expect(workspace.currentId).toBe('ses_1')
+    expect(workspace.chat('ses_1')).toBe(freshChat)
+    expect(freshChat.attachment).toBe('foreground')
+    expect(api.detach).not.toHaveBeenCalled()
+  })
+})
+
+describe('E3 bounded navigation RPCs and reconnect reconciliation', () => {
+  it('lets a newer click win after a messages timeout without probing extra old pages', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2')])
+    api.attach.mockImplementation((id: string) => {
+      if (id === 'ses_1') {
+        return Promise.resolve(
+          snapshot([userMessage('m10', 'ten')], {
+            info: session('ses_1'),
+            more_before: true,
+            start_seq: 10,
+            total_messages: 11,
+          }),
+        )
+      }
+      return Promise.resolve(snapshot([userMessage('u1', 'hi')], { info: session(id) }))
+    })
+    let rejectRange!: (error: unknown) => void
+    api.messagesRange.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectRange = reject
+        }),
+    )
+    const openA = workspace.openSession('ses_1', { messageId: 'm0' })
+    await vi.waitFor(() => expect(api.messagesRange).toHaveBeenCalledTimes(1))
+    const openB = workspace.openSession('ses_2')
+    rejectRange(new RefError('Session request timed out', 'session_rpc_timeout'))
+    await Promise.all([openA, openB])
+    expect(api.messagesRange).toHaveBeenCalledTimes(1)
+    expect(workspace.currentId).toBe('ses_2')
+    expect(workspace.chat('ses_1').attachment).toBe('detached')
+    expect(workspace.chat('ses_2').attachment).toBe('foreground')
+    expect(useNoticesStore().notices).toEqual([])
+  })
+
+  it('reconciles committed view on reconnect and releases stale uncommitted foreground locally', async () => {
+    const workspace = setup([session('ses_1'), session('ses_2'), session('ses_3', { attached: 0 })])
+    await workspace.openSession('ses_1')
+    // Simulate a stale foreground chat left behind before disconnect while currentId is ses_1.
+    await workspace.chat('ses_2').attach(true)
+    expect(workspace.chat('ses_2').attachment).toBe('foreground')
+    // Simulate currentId accidentally detached before reconnect.
+    workspace.chat('ses_1').releaseAfterDisconnect()
+    expect(workspace.chat('ses_1').attachment).toBe('detached')
+    api.attach.mockClear()
+    api.detach.mockClear()
+
+    api.listSessions.mockResolvedValue([session('ses_1'), session('ses_2')])
+    await workspace.onConnected(true, { url: 'ws://x/ws', cwd: '/work', sessionId: undefined, split: false })
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(api.attach).toHaveBeenCalledTimes(1)
+    expect(api.attach).toHaveBeenCalledWith('ses_1', true, 50)
+    expect(workspace.chat('ses_1').attachment).toBe('foreground')
+    expect(workspace.chat('ses_2').attachment).toBe('detached')
+  })
+
+  it('unblocks openChain on real RefConnection half-open attach timeout and recovers on reconnect', async () => {
+    vi.useFakeTimers()
+    class HalfOpenSocket {
+      sent: Record<string, unknown>[] = []
+      closedByClient = false
+      readonly handlers: TransportHandlers
+      constructor(handlers: TransportHandlers) {
+        this.handlers = handlers
+      }
+      send(text: string): void {
+        this.sent.push(JSON.parse(text) as Record<string, unknown>)
+      }
+      close(): void {
+        this.closedByClient = true
+        this.handlers.closed('closed')
+      }
+      respond(id: unknown, result: unknown = {}): void {
+        this.handlers.message(JSON.stringify({ kind: 'response', id, ok: true, result, error: null }))
+      }
+    }
+    const sockets: HalfOpenSocket[] = []
+    const realConnection = new RefConnection({
+      connect: (handlers) => {
+        const socket = new HalfOpenSocket(handlers)
+        sockets.push(socket)
+        return socket
+      },
+      client: 'ref-web-test',
+      cwd: '/work',
+      retryDelaysMs: [100],
+    })
+    const realApi = new RefApi(realConnection)
+    const origGetApi = connection.getApi
+    realConnection.onState((state) => {
+      connectionState.value = state
+    })
+    connection.getApi = () => realApi as unknown as typeof api
+    try {
+      realConnection.open()
+      const first = sockets[0]!
+      first.handlers.opened()
+      first.respond(first.sent[0]!['id'], {
+        server_version: '1',
+        protocol: PROTOCOL_VERSION,
+        cwd: '/work',
+      })
+      await flushPromises()
+      expect(realConnection.state).toBe('open')
+
+      const workspace = useWorkspaceStore()
+      const notices = useNoticesStore()
+      const openOne = workspace.openSession('ses_1')
+      void openOne.catch(() => undefined)
+      await flushPromises()
+      expect(first.sent.some((m) => m['op'] === 'attach')).toBe(true)
+      const openTwo = workspace.openSession('ses_2')
+      void openTwo.catch(() => undefined)
+
+      // Half-open socket swallows attach; at 15s it times out, fails queued opens boundedly, and reconnects.
+      await vi.advanceTimersByTimeAsync(15_000)
+      await expect(openOne).rejects.toMatchObject({ code: 'session_rpc_timeout' })
+      await expect(openTwo).rejects.toThrow('not connected')
+      notices.pushError(await openOne.catch((error: unknown) => error))
+      expect(notices.notices.map((n) => n.text)).toContain(translate('connection.sessionRpcTimeout'))
+      expect(first.closedByClient).toBe(true)
+      expect(realConnection.state).toBe('connecting')
+
+      // Reconnect opens second socket; new clicks work immediately without replaying old clicks.
+      await vi.advanceTimersByTimeAsync(100)
+      const second = sockets[1]!
+      second.handlers.opened()
+      second.respond(second.sent[0]!['id'], {
+        server_version: '1',
+        protocol: PROTOCOL_VERSION,
+        cwd: '/work',
+      })
+      await flushPromises()
+      expect(realConnection.state).toBe('open')
+      expect(second.sent.map((m) => m['op'])).toEqual(['hello'])
+
+      const openAfter = workspace.openSession('ses_3')
+      await flushPromises()
+      expect(second.sent.some((m) => m['op'] === 'attach')).toBe(true)
+      const attachMsg = second.sent.find((m) => m['op'] === 'attach')!
+      second.respond(attachMsg['id'], {
+        snapshot: snapshot([userMessage('u1', 'ok')], { info: session('ses_3') }),
+      })
+      await openAfter
+      expect(workspace.currentId).toBe('ses_3')
+      expect(workspace.chat('ses_3').attachment).toBe('foreground')
+    } finally {
+      connection.getApi = origGetApi
+      realConnection.close()
+      vi.useRealTimers()
+    }
   })
 })

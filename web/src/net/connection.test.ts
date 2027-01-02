@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { PROTOCOL_VERSION } from '../proto/generated'
 import type { NotifyKind } from '../proto/generated'
-import { RefConnection, RefError, RefResponseError } from './connection.ts'
+import { RefConnection, RefError, RefFrameError, RefResponseError } from './connection.ts'
 import type { ConnectionState } from './connection.ts'
 import { RefApi } from './api.ts'
 import type { TransportHandlers } from './transport.ts'
@@ -595,4 +595,163 @@ describe('RefConnection', () => {
     await api.setFocus(true, ['ses_1'])
     expect(socket.sent).toHaveLength(beforeCount)
   })
+
+  it('times out messages at 8s, ignores first late reply, and stays open', async () => {
+    const env = setup()
+    onTestFinished(() => env.connection.close())
+    const socket = await openFully(env)
+
+    const page = env.connection.request({ op: 'messages', session_id: 'ses_1', limit: 50 })
+    const id = socket.sent[1]!['id'] as number
+    let settled = false
+    const markSettled = () => {
+      settled = true
+    }
+    void page.then(markSettled, markSettled)
+
+    await vi.advanceTimersByTimeAsync(7_999)
+    expect(settled).toBe(false)
+    expect(env.connection.state).toBe('open')
+
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(page).rejects.toBeInstanceOf(RefError)
+    await expect(page).rejects.not.toBeInstanceOf(RefResponseError)
+    await expect(page).rejects.toMatchObject({ code: 'session_rpc_timeout' })
+    expect(env.connection.state).toBe('open')
+    expect(socket.closedByClient).toBe(false)
+
+    // First late response is silently ignored; second late response and unknown ids report unmatched.
+    socket.respond(id, { messages: [], more_before: false, start_seq: 0, end_seq: 0 })
+    expect(env.errors).toEqual([])
+    socket.respond(id, { messages: [], more_before: false, start_seq: 0, end_seq: 0 })
+    socket.respond(999_999, {})
+    expect(env.errors).toHaveLength(2)
+    expect(env.errors[0]).toBeInstanceOf(RefFrameError)
+    expect(env.errors[1]).toBeInstanceOf(RefFrameError)
+
+    // Subsequent requests on the same socket still work.
+    const ping = env.connection.request({ op: 'ping' })
+    socket.respond(socket.sent[2]!['id'], { pong: true })
+    await expect(ping).resolves.toEqual({ pong: true })
+  })
+
+  it('clears timers on normal settlement, send throw, and close without stray errors', async () => {
+    const env = setup()
+    onTestFinished(() => env.connection.close())
+    const socket = await openFully(env)
+
+    // Normal settlement clears its timer.
+    const attached = env.connection.request({ op: 'attach', session_id: 'ses_1', foreground: true })
+    socket.respond(socket.sent[1]!['id'], { snapshot: {} })
+    await expect(attached).resolves.toEqual({ snapshot: {} })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(env.connection.state).toBe('open')
+    expect(env.sockets).toHaveLength(1)
+
+    // Synchronous transport.send throw removes pending and clears its timer.
+    const sendSpy = vi.spyOn(socket, 'send').mockImplementationOnce(() => {
+      throw new Error('socket write failed')
+    })
+    await expect(
+      env.connection.request({ op: 'attach', session_id: 'ses_2', foreground: true }),
+    ).rejects.toThrow('socket write failed')
+    sendSpy.mockRestore()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(env.connection.state).toBe('open')
+    expect(env.sockets).toHaveLength(1)
+
+    // Closing right before timeout fails pending once and does not reconnect.
+    const pending = env.connection.request({ op: 'detach', session_id: 'ses_1' })
+    await vi.advanceTimersByTimeAsync(14_999)
+    env.connection.close('bye')
+    await expect(pending).rejects.toThrow('the connection was closed')
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(env.connection.state).toBe('closed')
+    expect(env.sockets).toHaveLength(1)
+  })
+
+  it('does not apply navigation timeouts to long config saves and treats ok:false normally', async () => {
+    const env = setup()
+    onTestFinished(() => env.connection.close())
+    const socket = await openFully(env)
+
+    const save = env.connection.request(configRequests[0]!)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(env.connection.state).toBe('open')
+    socket.respond(socket.sent[1]!['id'], { files: [] })
+    await expect(save).resolves.toEqual({ files: [] })
+
+    const refused = env.connection.request({ op: 'attach', session_id: 'ses_1', foreground: true })
+    socket.serverSends({
+      kind: 'response',
+      id: socket.sent[2]!['id'],
+      ok: false,
+      result: null,
+      error: 'not found',
+      code: 'not_found',
+    })
+    await expect(refused).rejects.toBeInstanceOf(RefResponseError)
+    await expect(refused).rejects.toMatchObject({ code: 'not_found' })
+    expect(env.connection.state).toBe('open')
+  })
+
+  it.each([
+    { op: 'attach' as const, session_id: 'ses_1', foreground: true },
+    { op: 'watch_all' as const, enabled: true },
+    { op: 'detach' as const, session_id: 'ses_1' },
+  ])(
+    'reconnects on $op 15s timeout without re-entering lost or replaying writes',
+    async (request) => {
+      const env = setup([100, 200])
+      onTestFinished(() => env.connection.close())
+      const socket = await openFully(env)
+      const seenFrames: string[] = []
+      env.connection.onFrame((frame) => seenFrames.push(frame.kind))
+
+      const nav = env.connection.request(request)
+      const save = env.connection.request(configRequests[0]!)
+      const navId = socket.sent[1]!['id']
+      const saveId = socket.sent[2]!['id']
+      let navSettled = false
+      const markSettled = () => {
+        navSettled = true
+      }
+      void nav.then(markSettled, markSettled)
+      void save.catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(14_999)
+      expect(navSettled).toBe(false)
+      expect(env.connection.state).toBe('open')
+
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(nav).rejects.toBeInstanceOf(RefError)
+      await expect(nav).rejects.not.toBeInstanceOf(RefResponseError)
+      await expect(nav).rejects.toMatchObject({ code: 'session_rpc_timeout' })
+      await expect(save).rejects.toThrow('the connection was lost')
+      await expect(save).rejects.not.toBeInstanceOf(RefResponseError)
+      expect(socket.closedByClient).toBe(true)
+      expect(env.connection.state).toBe('connecting')
+      // Synchronous closed re-entry did not double-advance backoff or open two sockets.
+      expect(env.sockets).toHaveLength(1)
+
+      // Late messages and responses on the old socket are ignored.
+      socket.respond(navId, {})
+      socket.respond(saveId, { files: [] })
+      socket.serverSends({ kind: 'sessions', sessions: [] })
+      expect(seenFrames).toEqual([])
+      expect(env.errors).toEqual([])
+
+      // Second socket opens after first backoff delay (100ms) and does not replay any write.
+      await vi.advanceTimersByTimeAsync(100)
+      expect(env.sockets).toHaveLength(2)
+      const second = env.sockets[1]!
+      second.handlers.opened()
+      second.respond(second.sent[0]!['id'], {
+        server_version: '1',
+        protocol: PROTOCOL_VERSION,
+        cwd: '/work',
+      })
+      await vi.waitFor(() => expect(env.connection.state).toBe('open'))
+      expect(second.sent.map((entry) => entry['op'])).toEqual(['hello'])
+    },
+  )
 })

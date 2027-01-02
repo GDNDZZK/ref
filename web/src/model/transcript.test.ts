@@ -425,6 +425,47 @@ describe('Transcript: streaming', () => {
     transcript.flush(LATER)
     expect(kinds(transcript.blocks)).toEqual(['user', 'reasoning'])
   })
+
+  it('ignores empty text and reasoning deltas on existing parts without scheduling frames', () => {
+    const { transcript, errors } = streaming()
+    transcript.flush(LATER)
+    expect(transcript.needsFlush).toBe(false)
+
+    transcript.apply(textDelta('a1', 0, ''), LATER)
+    expect(transcript.needsFlush).toBe(false)
+    expect(transcript.flush(LATER + 16)).toBe(false)
+    expect(errors).toEqual([])
+
+    // Wrong-type empty delta still reports an error.
+    transcript.apply(
+      { type: 'delta', message_id: 'a1', index: 0, delta: { type: 'reasoning', text: '' } },
+      LATER + 16,
+    )
+    expect(errors).toHaveLength(1)
+    expect(transcript.needsFlush).toBe(false)
+  })
+
+  it('allows one structural flush for an empty delta that creates a new part, then stops', () => {
+    const { transcript } = streaming()
+    transcript.flush(LATER)
+    expect(transcript.needsFlush).toBe(false)
+
+    transcript.apply(
+      { type: 'delta', message_id: 'a1', index: 1, delta: { type: 'reasoning', text: '' } },
+      LATER,
+    )
+    expect(transcript.needsFlush).toBe(true)
+    transcript.flush(LATER)
+    expect(transcript.needsFlush).toBe(false)
+    expect(transcript.flush(LATER + 16)).toBe(false)
+
+    // A non-empty delta on another part afterwards still paces and drains cleanly.
+    transcript.apply(textDelta('a1', 0, 'hello'), LATER + 16)
+    expect(transcript.needsFlush).toBe(true)
+    transcript.flush(LATER * 2)
+    expect(transcript.needsFlush).toBe(false)
+    expect(shownOf(transcript)).toBe('hello')
+  })
 })
 
 describe('Transcript: permissions', () => {

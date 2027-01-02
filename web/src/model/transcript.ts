@@ -531,7 +531,8 @@ export class Transcript {
     const { entry } = existing
     const parts = entry.message.parts
 
-    if (index === parts.length) this.setPart(entry, index, emptyPartFor(delta, index, now), now)
+    const created = index === parts.length
+    if (created) this.setPart(entry, index, emptyPartFor(delta, index, now), now)
     const part = parts[index]
     if (!part) {
       this.options.reportError(`delta for part ${index} of message ${messageId}, which has ${parts.length}`)
@@ -542,9 +543,13 @@ export class Transcript {
       part.raw_input += delta.text
       if (part.purpose === '') part.purpose = partialPurpose(part.raw_input) ?? ''
     } else if (delta.type === part.type && (part.type === 'text' || part.type === 'reasoning')) {
-      part.text += delta.text
-      this.pacer.push({ stream: streamKey(messageId, index), text: delta.text }, now)
-      this.pacedMessages.add(messageId)
+      if (delta.text.length > 0) {
+        part.text += delta.text
+        this.pacer.push({ stream: streamKey(messageId, index), text: delta.text }, now)
+        this.pacedMessages.add(messageId)
+      } else if (!created) {
+        return
+      }
     } else {
       this.options.reportError(
         `${delta.type} delta for a ${part.type} part (message ${messageId}, part ${index})`,

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { computed } from 'vue'
+import { computed, nextTick } from 'vue'
 import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
 import type { ImageLink } from '../net/imageGet.ts'
@@ -2162,5 +2162,364 @@ describe('ChatSession', () => {
       text: 'plan',
     })
     expect(api.getGoalFile).toHaveBeenCalledWith('ses_ro', 'msg_1', 'call_1', '/repo/plan.md')
+  })
+
+  it('stops RAF flushing on empty deltas, detach, dispose, and ignores detached chat deltas', async () => {
+    const callbacks = new Map<number, FrameRequestCallback>()
+    let nextRafId = 1
+    const rafSpy = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++
+      callbacks.set(id, cb)
+      return id
+    })
+    const cafSpy = vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation((id) => {
+      callbacks.delete(id)
+    })
+    const step = async (now: number) => {
+      await nextTick()
+      const batch = [...callbacks.entries()]
+      callbacks.clear()
+      for (const [, cb] of batch) cb(now)
+      await nextTick()
+    }
+    const textDelta = (message_id: string, text: string): SessionEvent => ({
+      type: 'delta',
+      message_id,
+      index: 0,
+      delta: { type: 'text', text },
+    })
+    const busyInfo = info({ id: 'ses_1', status: { state: 'busy' } })
+    const { api, session } = setup(busyInfo)
+    const { session: other } = setup(info({ id: 'ses_other', status: { state: 'busy' } }))
+    api.attach.mockResolvedValue(
+      snapshot([userMessage('u1', 'hi'), assistantMessage('a1', [textPart('')])], { info: busyInfo }),
+    )
+    try {
+      const baseNow = performance.now()
+      // Snapshot flushes synchronously without scheduling an extra RAF frame.
+      await session.attach(true)
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Empty delta on an existing part schedules zero frames.
+      session.applyEvent(textDelta('a1', ''))
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Empty delta creating a new part allows one structural frame, then pending drops to 0.
+      session.applyEvent({
+        type: 'delta',
+        message_id: 'a1',
+        index: 1,
+        delta: { type: 'reasoning', text: '' },
+      })
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 100)
+      expect(callbacks.size).toBe(0)
+
+      // Non-empty delta drives frames until drained, then pending drops to 0.
+      session.applyEvent(textDelta('a1', 'hello'))
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 1_000)
+      await step(baseNow + 2_000)
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello')).toBe(true)
+
+      // Failed detach keeps attachment and event processing intact.
+      api.detach.mockRejectedValueOnce(new Error('detach failed'))
+      await expect(session.detach()).rejects.toThrow('detach failed')
+      expect(session.attachment).toBe('foreground')
+
+      // Successful detach settles, stops flushing, ignores detached chat deltas, keeps info/closed.
+      session.applyEvent(textDelta('a1', ' world'))
+      await session.detach()
+      await nextTick()
+      expect(session.attachment).toBe('detached')
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello world')).toBe(true)
+
+      session.applyEvent(textDelta('a1', ' ignored'))
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+      expect(session.blocks.some((b) => b.kind === 'markdown' && b.text === 'hello world')).toBe(true)
+
+      session.applyEvent({ type: 'info', info: info({ id: 'ses_1', status: { state: 'idle' } }) })
+      await nextTick()
+      expect(session.busy).toBe(false)
+      expect(callbacks.size).toBe(0)
+      session.applyEvent({ type: 'closed' })
+      await nextTick()
+      expect(callbacks.size).toBe(0)
+
+      // Re-attaching resumes normal playback; disposing one session leaves another playing.
+      await session.attach(true)
+      await other.attach(true)
+      session.applyEvent(textDelta('a1', 'first'))
+      other.applyEvent({ type: 'message', message: assistantMessage('b1', [textPart('')]) })
+      other.applyEvent(textDelta('b1', 'second'))
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      session.dispose()
+      await nextTick()
+      expect(callbacks.size).toBe(1)
+      await step(baseNow + 5_000)
+      await step(baseNow + 10_000)
+      expect(callbacks.size).toBe(0)
+      expect(other.blocks.some((b) => b.kind === 'markdown' && b.text === 'second')).toBe(true)
+    } finally {
+      session.dispose()
+      other.dispose()
+      callbacks.clear()
+      rafSpy.mockRestore()
+      cafSpy.mockRestore()
+    }
+  })
+
+  it('honors stillWanted during resolve/jump and propagates navigation range errors', async () => {
+    const { api, notify, session } = setup()
+    session.setWindowSize(2)
+    api.attach.mockResolvedValueOnce(
+      snapshot([userMessage('m10', 'ten'), userMessage('m11', 'eleven')], {
+        more_before: true,
+        start_seq: 10,
+        total_messages: 12,
+      }),
+    )
+    let wanted = true
+    const messagesRange = vi.fn(async (_id: string, start: number, end: number) => {
+      wanted = false
+      return {
+        messages: [userMessage(`m${start}`, 'msg')],
+        more_before: start > 0,
+        start_seq: start,
+        end_seq: end,
+      }
+    })
+    Object.assign(api, { messagesRange })
+    await session.attach(true)
+
+    // Backward scan stops after the single in-flight page once stillWanted turns false.
+    await expect(session.resolveMessageSeq({ messageId: 'm0' }, () => wanted)).resolves.toBeUndefined()
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+
+    // Jump stops before installing window when stillWanted turns false in flight.
+    messagesRange.mockClear()
+    wanted = true
+    const beforeGen = session.generation
+    await session.jumpToMessage(2, () => wanted)
+    expect(messagesRange).toHaveBeenCalledTimes(1)
+    expect(session.generation).toBe(beforeGen)
+
+    // Navigation jump (with stillWanted) propagates errors without calling notify; manual jump notifies.
+    messagesRange.mockRejectedValueOnce(new Error('nav range failed'))
+    await expect(session.jumpToMessage(2, () => true)).rejects.toThrow('nav range failed')
+    expect(notify).not.toHaveBeenCalled()
+
+    messagesRange.mockRejectedValueOnce(new Error('manual range failed'))
+    await expect(session.jumpToMessage(2)).resolves.toBeUndefined()
+    expect(notify).toHaveBeenCalledWith('error', 'manual range failed')
+    session.dispose()
+  })
+
+  it('releaseAfterDisconnect detaches locally without RPC and blocks stale attach replies', async () => {
+    const { api, session } = setup()
+    await session.attach(true)
+    api.detach.mockClear()
+
+    let finishAttach!: (value: SessionSnapshot) => void
+    api.attach.mockReturnValueOnce(
+      new Promise<SessionSnapshot>((resolve) => {
+        finishAttach = resolve
+      }),
+    )
+    const pendingResync = session.resync()
+    session.releaseAfterDisconnect()
+    expect(api.detach).not.toHaveBeenCalled()
+    expect(session.attachment).toBe('detached')
+
+    finishAttach(snapshot([userMessage('u_late', 'late')], { info: info({ id: 'ses_1' }) }))
+    await pendingResync
+    expect(session.attachment).toBe('detached')
+    expect(session.seqOf('u_late')).toBeUndefined()
+    session.dispose()
+  })
+
+  it('readImageForExport reads direct blobs without fetch and checks fetch options in bridge mode', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+    const directBlob = new Blob([pngBytes], { type: 'image/png' })
+    const { api, session } = setup()
+    const prompt = pictureMessage('u1')
+    const prose = assistantMessage('a1', [textPart('![pic](https://example.test/p.png)')], { time_end: 1 })
+    const storedId = 'u1:1:0'
+    const previewId = markdownImageId('a1', 0, 'https://example.test/p.png')
+    const bridgeUrl = `${location.origin}/api/image/v1/${'c'.repeat(64)}`
+    const getImage = vi.fn(async (_sid: string, key: string): Promise<ImageLink> => {
+      if (key === storedId) {
+        return { url: 'blob:direct-stored', mime: 'image/png', size: directBlob.size, blob: directBlob }
+      }
+      return { url: bridgeUrl, mime: 'image/png', size: pngBytes.byteLength }
+    })
+    Object.assign(api, { getImage })
+    api.attach.mockResolvedValueOnce(snapshot([prompt, prose], { info: info({ id: 'ses_1' }) }))
+    await session.attach(true)
+
+    const storedUrl = await session.imageUrl(storedId)
+    const previewUrl = await session.markdownImageUrl('a1', 0, 'https://example.test/p.png')
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      return new Response(pngBytes, {
+        status: 200,
+        headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) },
+      })
+    })
+    try {
+      // Direct mode returns original blob without calling fetch.
+      const directResult = await session.readImageForExport(storedId, storedUrl, new AbortController().signal)
+      expect(directResult).toBe(directBlob)
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // Bridge mode sends explicit same-origin export GET with no-store and X-Ref-Image-Export: 1.
+      const exportController = new AbortController()
+      const bridgeResult = await session.readImageForExport(previewId, previewUrl, exportController.signal)
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      const [reqUrl, reqInit] = fetchSpy.mock.calls[0]!
+      expect(reqUrl).toBe(bridgeUrl)
+      expect(reqInit).toMatchObject({
+        method: 'GET',
+        mode: 'same-origin',
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        headers: { 'X-Ref-Image-Export': '1' },
+      })
+      expect(reqInit?.signal).toBeInstanceOf(AbortSignal)
+      expect(reqInit?.signal).not.toBe(exportController.signal)
+      expect(bridgeResult.type).toBe('image/png')
+      expect(bridgeResult.size).toBe(pngBytes.byteLength)
+      expect(new Uint8Array(await bridgeResult.arrayBuffer())).toEqual(pngBytes)
+    } finally {
+      fetchSpy.mockRestore()
+      session.dispose()
+    }
+  })
+
+  it('readImageForExport retains temporary viewer, honors abort, and rejects revoked or replaced images', async () => {
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6])
+    const size48MiB = 48 * 1024 * 1024
+    const { api, session } = setup()
+    const m1 = pictureMessage('m1')
+    const m2 = pictureMessage('m2')
+    const m3 = pictureMessage('m3')
+    const m4 = pictureMessage('m4')
+    const prose = assistantMessage('a1', [textPart('![p](https://example.test/x.png)')], { time_end: 1 })
+    const id1 = 'm1:1:0'
+    const id2 = 'm2:1:0'
+    const id3 = 'm3:1:0'
+    const id4 = 'm4:1:0'
+    const previewId = markdownImageId('a1', 0, 'https://example.test/x.png')
+    const url1 = `${location.origin}/api/image/v1/${'1'.repeat(64)}`
+    const url2 = `${location.origin}/api/image/v1/${'2'.repeat(64)}`
+    const url3 = `${location.origin}/api/image/v1/${'3'.repeat(64)}`
+    const url4 = `${location.origin}/api/image/v1/${'4'.repeat(64)}`
+    const urlP = `${location.origin}/api/image/v1/${'5'.repeat(64)}`
+    const getImage = vi.fn(async (_sid: string, key: string): Promise<ImageLink> => {
+      if (key === id1) return { url: url1, mime: 'image/png', size: size48MiB }
+      if (key === id2) return { url: url2, mime: 'image/png', size: size48MiB }
+      if (key === id3) return { url: url3, mime: 'image/png', size: size48MiB }
+      if (key === id4) return { url: url4, mime: 'image/png', size: pngBytes.byteLength }
+      return { url: urlP, mime: 'image/png', size: pngBytes.byteLength }
+    })
+    Object.assign(api, { getImage })
+    api.attach.mockResolvedValueOnce(snapshot([m1, m2, m3, m4, prose], { info: info({ id: 'ses_1' }) }))
+    await session.attach(true)
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      // Unbound or mismatched URL rejects with preview_unbound without calling fetch.
+      await expect(
+        session.readImageForExport(id1, url1, new AbortController().signal),
+      ).rejects.toMatchObject({ code: 'preview_unbound' })
+      expect(fetchSpy).not.toHaveBeenCalled()
+
+      // Load m1 (48 MiB) + m2 (48 MiB = full 96 MiB capacity); start export of m1 with pending fetch.
+      await session.imageUrl(id1)
+      const m2Viewer = new AbortController()
+      await session.imageUrl(id2, false, m2Viewer.signal)
+      await expect(
+        session.readImageForExport(id1, `${url1}bad`, new AbortController().signal),
+      ).rejects.toMatchObject({ code: 'preview_unbound' })
+      fetchSpy.mockImplementationOnce(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            const reqSignal = init?.signal
+            reqSignal?.addEventListener(
+              'abort',
+              () => reject(reqSignal.reason ?? new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            )
+          }),
+      )
+      const exportController = new AbortController()
+      const exporting = session.readImageForExport(id1, url1, exportController.signal)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(1))
+
+      // While exporting, m1 is retained by its temporary viewer so m3 (48 MiB) cannot evict m1.
+      await expect(session.imageUrl(id3)).rejects.toMatchObject({ code: 'preview_limit' })
+      expect(session.storedUrl(id1)).toBe(url1)
+
+      // Aborting exportController aborts export cleanly without aborting m2Viewer and releases m1's viewer.
+      exportController.abort(new DOMException('Cancelled', 'AbortError'))
+      await expect(exporting).rejects.toThrow('Cancelled')
+      expect(m2Viewer.signal.aborted).toBe(false)
+      // Now m1 has no active viewer, so retrying m3 (48 MiB) can evict m1 cleanly.
+      await expect(session.imageUrl(id3, true)).resolves.toBe(url3)
+      expect(session.storedUrl(id1)).toBeUndefined()
+      m2Viewer.abort()
+
+      // Replacement of the same stored id (revision bump) during fetch rejects even if same URL reloads.
+      await session.imageUrl(id4)
+      let resolveReplacementFetch!: (response: Response) => void
+      fetchSpy.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveReplacementFetch = resolve
+          }),
+      )
+      const replacedExport = session.readImageForExport(id4, url4, new AbortController().signal)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2))
+      session.applyEvent({ type: 'message', message: pictureMessage('m4') })
+      await session.imageUrl(id4)
+      resolveReplacementFetch(
+        new Response(pngBytes, {
+          status: 200,
+          headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) },
+        }),
+      )
+      await expect(replacedExport).rejects.toMatchObject({ code: 'preview_unbound' })
+
+      // Disconnect / preview suspension during an in-flight bridge fetch rejects with preview_unbound.
+      const previewUrl = await session.markdownImageUrl('a1', 0, 'https://example.test/x.png')
+      let resolvePreviewFetch!: (response: Response) => void
+      fetchSpy.mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolvePreviewFetch = resolve
+          }),
+      )
+      const previewExport = session.readImageForExport(previewId, previewUrl, new AbortController().signal)
+      await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3))
+      session.suspendImagePreviews()
+      resolvePreviewFetch(
+        new Response(pngBytes, {
+          status: 200,
+          headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) },
+        }),
+      )
+      await expect(previewExport).rejects.toMatchObject({ code: 'preview_unbound' })
+    } finally {
+      fetchSpy.mockRestore()
+      session.dispose()
+    }
   })
 })

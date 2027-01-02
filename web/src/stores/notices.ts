@@ -84,6 +84,10 @@ export const useNoticesStore = defineStore('notices', () => {
       push('error', translate(`chat.preview.${code}`))
       return
     }
+    if (code === 'session_rpc_timeout') {
+      push('error', translate('connection.sessionRpcTimeout'))
+      return
+    }
     push('error', describeError(error))
   }
 
