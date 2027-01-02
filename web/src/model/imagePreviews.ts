@@ -3,7 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { shallowReactive } from 'vue'
 import type { RefApi } from '../net/api.ts'
 import { RefError } from '../net/connection.ts'
-import type { ImageLink } from '../net/imageGet.ts'
+import { localImageBlob, readImageBlob, type ImageLink } from '../net/imageGet.ts'
 
 const MIB = 1024 * 1024
 const MAX_ACTIVE = 2
@@ -16,6 +16,19 @@ function isTransientFailure(code: string): boolean {
 export function markdownImageId(messageId: string, partIndex: number, src: string): string {
   const digest = bytesToHex(sha256(new TextEncoder().encode(src)))
   return `${messageId}:m${partIndex}:${digest}`
+}
+
+interface LocalImageData {
+  mime: string
+  data: string
+}
+
+export function localImageReader(image: LocalImageData): (signal: AbortSignal) => Promise<Blob> {
+  const { mime, data } = image
+  return async (signal: AbortSignal): Promise<Blob> => {
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    return localImageBlob(mime, data)
+  }
 }
 
 // All visible tiles on one connection share the same two slots.
@@ -87,6 +100,26 @@ export class ImagePreviews {
 
   error(id: string): string | undefined {
     return this.failures.get(id)?.code
+  }
+
+  async readOriginal(id: string, url: string, signal: AbortSignal): Promise<Blob> {
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    const link = this.links.get(id)
+    if (!link || link.url !== url) {
+      throw new RefError('Image expired', 'preview_unbound')
+    }
+    if (link.size > this.maxBytes) {
+      throw new RefError('Image too large', 'preview_limit')
+    }
+    const blob = await readImageBlob(link, signal)
+    if (signal.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (this.links.get(id) !== link) {
+      throw new RefError('Image expired', 'preview_unbound')
+    }
+    if (blob.size > this.maxBytes) {
+      throw new RefError('Image too large', 'preview_limit')
+    }
+    return blob
   }
 
   decodeFailed(id: string, url: string, allowAutoRetry = false): boolean {

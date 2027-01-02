@@ -210,6 +210,14 @@ impl Link {
     fn get(&self, web: &Web, cookie: &str) -> RequestBuilder {
         web.http.get(web.url(&self.path())).header("Cookie", cookie)
     }
+
+    fn export_get(&self, web: &Web, cookie: &str) -> RequestBuilder {
+        self.get(web, cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty")
+    }
 }
 
 async fn assert_denied(req: RequestBuilder) {
@@ -245,6 +253,18 @@ fn check_headers(response: &Response, stable: bool) -> String {
     assert!(tag.starts_with('"') && tag.ends_with('"'));
     assert_eq!(tag.len(), 66);
     tag.to_owned()
+}
+
+fn check_export_headers(response: &Response) {
+    let headers = response.headers();
+    assert_eq!(headers["cache-control"], "private, no-store");
+    assert_eq!(headers["vary"], "Cookie");
+    assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert!(headers.contains_key("content-security-policy"));
+    assert!(!headers.contains_key("access-control-allow-origin"));
+    assert!(!headers.contains_key("etag"));
 }
 
 #[tokio::test]
@@ -503,4 +523,222 @@ async fn tls_bind_sets_secure_cookie_and_enforces_https_origin() {
         "ref_img=; Path=/api/image/v1/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"
     );
     assert_denied(link.get(&web, &cookie)).await;
+}
+
+#[tokio::test]
+async fn export_get_security_and_role_isolation() {
+    let env = Env::new("img-export");
+    let (web, listener) = start(
+        &env,
+        &[
+            "--key",
+            OWNER_KEY,
+            "--observer-key",
+            OBSERVER_KEY,
+            "--token",
+            "full-upstream-token",
+            "--observer-token",
+            "obs-upstream-token",
+        ],
+    )
+    .await;
+
+    let mut owner = Tab::open_as(&web, &listener, OWNER_KEY, false).await;
+    let mut observer = Tab::open_as(&web, &listener, OBSERVER_KEY, true).await;
+
+    let owner_link = owner.link(2, STORED, GIF, false, Some("original-v1")).await;
+    let obs_link = observer
+        .link(2, STORED, GIF2, false, Some("observer-v1"))
+        .await;
+    assert_ne!(owner_link.object, obs_link.object);
+
+    let owner_cookie = owner_link.bind(&web).await;
+    let obs_cookie = obs_link.bind(&web).await;
+
+    // Normal GET keeps ETag and 304 semantics.
+    let normal = owner_link.get(&web, &owner_cookie).send().await.unwrap();
+    assert_eq!(normal.status(), 200);
+    let etag = check_headers(&normal, true);
+    let normal_bytes = normal.bytes().await.unwrap();
+    assert_eq!(normal_bytes.as_ref(), GIF);
+
+    let cond = owner_link
+        .get(&web, &owner_cookie)
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cond.status(), 304);
+
+    // Explicit export GET returns exact same bytes with no-store and ignores If-None-Match.
+    let exported = owner_link
+        .export_get(&web, &owner_cookie)
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exported.status(), 200);
+    assert_eq!(exported.headers()["content-type"], "image/gif");
+    check_export_headers(&exported);
+    assert_eq!(exported.bytes().await.unwrap(), normal_bytes);
+
+    // Matching Origin header is allowed on export GET.
+    let with_origin = owner_link
+        .export_get(&web, &owner_cookie)
+        .header("Origin", web.origin())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(with_origin.status(), 200);
+    check_export_headers(&with_origin);
+    assert_eq!(with_origin.bytes().await.unwrap().as_ref(), GIF);
+
+    // Role isolation: owner can export both; observer can export observer only, never owner.
+    let req = obs_link.export_get(&web, &owner_cookie);
+    let owner_reads_obs = req.send().await.unwrap();
+    assert_eq!(owner_reads_obs.status(), 200);
+    check_export_headers(&owner_reads_obs);
+    assert_eq!(owner_reads_obs.bytes().await.unwrap().as_ref(), GIF2);
+
+    let req = obs_link.export_get(&web, &obs_cookie);
+    let obs_reads_obs = req.send().await.unwrap();
+    assert_eq!(obs_reads_obs.status(), 200);
+    check_export_headers(&obs_reads_obs);
+    assert_eq!(obs_reads_obs.bytes().await.unwrap().as_ref(), GIF2);
+
+    assert_denied(owner_link.export_get(&web, &obs_cookie)).await;
+
+    // Plain GET without X-Ref-Image-Export still rejects Sec-Fetch-Dest: empty.
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+
+    // Missing, wrong, duplicated, cross-site, Origin-mismatched, Range, HEAD, and unauthenticated
+    // export requests are all denied uniformly with 404 no-store.
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "1"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "0")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "no-cors")
+            .header("Sec-Fetch-Dest", "image"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "1"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("Sec-Fetch-Site", "same-origin"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("Sec-Fetch-Mode", "same-origin"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .get(&web, &owner_cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "cors")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("Origin", "http://evil.example"),
+    )
+    .await;
+    assert_denied(
+        owner_link
+            .export_get(&web, &owner_cookie)
+            .header("Range", "bytes=0-1"),
+    )
+    .await;
+    assert_denied(
+        web.http
+            .head(web.url(&owner_link.path()))
+            .header("Cookie", &owner_cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        web.http
+            .get(web.url(&owner_link.path()))
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+    assert_denied(
+        web.http
+            .post(web.url("/api/image/v1/logout"))
+            .header("Origin", web.origin())
+            .header("Cookie", &owner_cookie)
+            .header("X-Ref-Image-Export", "1")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("Sec-Fetch-Mode", "same-origin")
+            .header("Sec-Fetch-Dest", "empty"),
+    )
+    .await;
+
+    // After logout, both normal GET and export GET are denied.
+    let logged_out = web
+        .http
+        .post(web.url("/api/image/v1/logout"))
+        .header("Origin", web.origin())
+        .header("Cookie", &owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logged_out.status(), 204);
+    assert_denied(owner_link.get(&web, &owner_cookie)).await;
+    assert_denied(owner_link.export_get(&web, &owner_cookie)).await;
 }
