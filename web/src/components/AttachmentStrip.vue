@@ -20,7 +20,7 @@ const {
   close: closeImageMenu,
   cancel: cancelImageMenu,
 } = useImageMenu()
-let activeToken: string | undefined
+let activeAttachment: { token: string; image: Attachment['image']; mime: string; data: string } | undefined
 
 function onImageMenu(event: MouseEvent, attachment: Attachment): void {
   const { token, name, image } = attachment
@@ -28,9 +28,11 @@ function onImageMenu(event: MouseEvent, attachment: Attachment): void {
   if (!mime || !data) return
   const isCurrent = (): boolean =>
     props.attachments.some(
-      (entry) => entry.token === token && entry.image.mime === mime && entry.image.data === data,
+      (entry) =>
+        entry.token === token &&
+        (entry.image === image || (entry.image.mime === mime && entry.image.data === data)),
     )
-  activeToken = token
+  activeAttachment = { token, image, mime, data }
   openImageMenu(
     event,
     {
@@ -43,10 +45,18 @@ function onImageMenu(event: MouseEvent, attachment: Attachment): void {
 }
 
 watch(
-  () => props.attachments.map((entry) => `${entry.token}:${entry.image.mime}:${entry.image.data}`).join('\0'),
-  () => {
-    if (activeToken && !props.attachments.some((entry) => entry.token === activeToken)) {
-      activeToken = undefined
+  () => props.attachments.map((entry) => entry),
+  (entries) => {
+    const active = activeAttachment
+    if (!active) return
+    const stillPresent = entries.some((entry) => {
+      if (entry.token !== active.token) return false
+      return (
+        entry.image === active.image || (entry.image.mime === active.mime && entry.image.data === active.data)
+      )
+    })
+    if (!stillPresent) {
+      activeAttachment = undefined
       cancelImageMenu()
     }
   },

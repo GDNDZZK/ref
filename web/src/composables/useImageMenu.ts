@@ -89,7 +89,18 @@ export function useImageMenu(): ImageMenuController {
 
     const guarded = guardImage(image, isCurrent)
     // Invoke exportImage synchronously inside the click stack so clipboard copy keeps user activation.
-    const task = exportImage(guarded, action, controller.signal)
+    let task: Promise<void>
+    try {
+      task = exportImage(guarded, action, controller.signal)
+    } catch (error) {
+      if (!controller.signal.aborted) controller.abort()
+      if (activeController === controller) activeController = undefined
+      if (!disposed && !isAbortError(error)) {
+        const code: ImageExportErrorCode = !isCurrent() ? 'expired' : exportImageErrorCode(error)
+        reportError(code)
+      }
+      return
+    }
     void task
       .catch((error: unknown) => {
         if (disposed || controller.signal.aborted || isAbortError(error)) return
@@ -97,6 +108,7 @@ export function useImageMenu(): ImageMenuController {
         reportError(code)
       })
       .finally(() => {
+        if (!controller.signal.aborted) controller.abort()
         if (activeController === controller) activeController = undefined
       })
   }

@@ -25,6 +25,7 @@ export class ImageExportError extends Error {
 const DIAGRAM_EXPORT_SCALE = 2
 const MAX_DIAGRAM_DIM = 4096
 const MAX_BITMAP_PIXELS = 32_000_000
+const JPEG_HEADER_SCAN_BYTES = 256 * 1024
 const MAX_STEM_LENGTH = 64
 
 const MIME_EXTENSIONS: Readonly<Record<string, string>> = {
@@ -131,26 +132,144 @@ function resolveSafeDiagramSvg(image: Extract<ExportImage, { kind: 'svg' | 'merm
   return image.svg
 }
 
-function resolveDiagramRasterSize(width: number, height: number): { width: number; height: number } {
+type ImageSize = { width: number; height: number }
+
+function u16be(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset]! << 8) | bytes[offset + 1]!
+}
+
+function u16le(bytes: Uint8Array, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8)
+}
+
+function u24le(bytes: Uint8Array, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8) | (bytes[offset + 2]! << 16)
+}
+
+function u32be(bytes: Uint8Array, offset: number): number {
+  const high = (bytes[offset]! << 24) | (bytes[offset + 1]! << 16)
+  const low = (bytes[offset + 2]! << 8) | bytes[offset + 3]!
+  return (high | low) >>> 0
+}
+
+function u32le(bytes: Uint8Array, offset: number): number {
+  const low = bytes[offset]! | (bytes[offset + 1]! << 8)
+  const high = (bytes[offset + 2]! << 16) | (bytes[offset + 3]! << 24)
+  return (low | high) >>> 0
+}
+
+function hasBytes(bytes: Uint8Array, expected: readonly number[], offset = 0): boolean {
+  if (bytes.length < offset + expected.length) return false
+  for (let i = 0; i < expected.length; i += 1) {
+    if (bytes[offset + i] !== expected[i]) return false
+  }
+  return true
+}
+
+function parsePngDimensions(bytes: Uint8Array): ImageSize | undefined {
+  if (bytes.length < 24) return undefined
+  if (!hasBytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return undefined
+  if (!hasBytes(bytes, [0x49, 0x48, 0x44, 0x52], 12)) return undefined
+  return { width: u32be(bytes, 16), height: u32be(bytes, 20) }
+}
+
+function parseGifDimensions(bytes: Uint8Array): ImageSize | undefined {
+  if (bytes.length < 10) return undefined
+  if (!hasBytes(bytes, [0x47, 0x49, 0x46, 0x38])) return undefined
+  if ((bytes[4] !== 0x37 && bytes[4] !== 0x39) || bytes[5] !== 0x61) return undefined
+  return { width: u16le(bytes, 6), height: u16le(bytes, 8) }
+}
+
+function parseWebpDimensions(bytes: Uint8Array): ImageSize | undefined {
+  if (bytes.length < 20) return undefined
+  if (!hasBytes(bytes, [0x52, 0x49, 0x46, 0x46]) || !hasBytes(bytes, [0x57, 0x45, 0x42, 0x50], 8)) {
+    return undefined
+  }
+  if (hasBytes(bytes, [0x56, 0x50, 0x38, 0x20], 12)) {
+    if (bytes.length < 30 || !hasBytes(bytes, [0x9d, 0x01, 0x2a], 23)) return undefined
+    return { width: u16le(bytes, 26) & 0x3fff, height: u16le(bytes, 28) & 0x3fff }
+  }
+  if (hasBytes(bytes, [0x56, 0x50, 0x38, 0x4c], 12)) {
+    if (bytes.length < 25 || bytes[20] !== 0x2f) return undefined
+    const bits = u32le(bytes, 21)
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }
+  }
+  if (hasBytes(bytes, [0x56, 0x50, 0x38, 0x58], 12)) {
+    if (bytes.length < 30) return undefined
+    return { width: u24le(bytes, 24) + 1, height: u24le(bytes, 27) + 1 }
+  }
+  return undefined
+}
+
+function parseJpegDimensions(bytes: Uint8Array): ImageSize | undefined {
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined
+  let offset = 2
+  while (offset + 1 < bytes.length) {
+    if (bytes[offset] !== 0xff) return undefined
+    while (offset < bytes.length && bytes[offset] === 0xff) offset += 1
+    if (offset >= bytes.length) return undefined
+    const marker = bytes[offset++]!
+    if (marker === 0xd9 || marker === 0xda) return undefined
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue
+    if (offset + 2 > bytes.length) return undefined
+    const length = u16be(bytes, offset)
+    if (length < 2 || offset + length > bytes.length) return undefined
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
+    if (isSof) {
+      if (length < 7) return undefined
+      return { width: u16be(bytes, offset + 5), height: u16be(bytes, offset + 3) }
+    }
+    offset += length
+  }
+  return undefined
+}
+
+function parseBitmapDimensions(bytes: Uint8Array, mime: string): ImageSize | undefined {
+  let dims: ImageSize | undefined
+  switch (mime) {
+    case 'image/png':
+      dims = parsePngDimensions(bytes)
+      break
+    case 'image/jpeg':
+      dims = parseJpegDimensions(bytes)
+      break
+    case 'image/gif':
+      dims = parseGifDimensions(bytes)
+      break
+    case 'image/webp':
+      dims = parseWebpDimensions(bytes)
+      break
+    default:
+      return undefined
+  }
+  if (!dims || dims.width <= 0 || dims.height <= 0) return undefined
+  return dims
+}
+
+async function readBitmapDimensions(blob: Blob, signal: AbortSignal): Promise<ImageSize | undefined> {
+  if (signal.aborted) throw abortError(signal)
+  const mime = normalizedMime(blob.type)
+  const sliceLimit = mime === 'image/jpeg' ? JPEG_HEADER_SCAN_BYTES : 64
+  let buffer: ArrayBuffer
+  try {
+    buffer = await blob.slice(0, Math.min(blob.size, sliceLimit)).arrayBuffer()
+  } catch {
+    return undefined
+  }
+  if (signal.aborted) throw abortError(signal)
+  return parseBitmapDimensions(new Uint8Array(buffer), mime)
+}
+
+function resolveDiagramRasterSize(width: number, height: number): ImageSize {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
     throw new ImageExportError('failed')
   }
   const maxDim = Math.max(width, height)
-  if (maxDim > MAX_DIAGRAM_DIM) throw new ImageExportError('limit')
-
   const scale = Math.min(DIAGRAM_EXPORT_SCALE, MAX_DIAGRAM_DIM / maxDim)
-  const targetW = Math.round(width * scale)
-  const targetH = Math.round(height * scale)
-  if (
-    !Number.isFinite(targetW) ||
-    !Number.isFinite(targetH) ||
-    targetW < 1 ||
-    targetH < 1 ||
-    targetW > MAX_DIAGRAM_DIM ||
-    targetH > MAX_DIAGRAM_DIM ||
-    targetW * targetH > MAX_BITMAP_PIXELS
-  ) {
-    throw new ImageExportError('limit')
+  const targetW = Math.min(MAX_DIAGRAM_DIM, Math.max(1, Math.round(width * scale)))
+  const targetH = Math.min(MAX_DIAGRAM_DIM, Math.max(1, Math.round(height * scale)))
+  if (!Number.isFinite(targetW) || !Number.isFinite(targetH) || targetW < 1 || targetH < 1) {
+    throw new ImageExportError('failed')
   }
   return { width: targetW, height: targetH }
 }
@@ -244,15 +363,20 @@ async function renderToPng(
     }
 
     canvas = document.createElement('canvas')
-    canvas.width = targetW
-    canvas.height = targetH
-    const ctx = canvas.getContext('2d')
-    if (!ctx) throw new ImageExportError('failed')
-    if (options) {
-      ctx.fillStyle = options.background || '#ffffff'
-      ctx.fillRect(0, 0, targetW, targetH)
-    }
+    let ctx: CanvasRenderingContext2D | null
     try {
+      canvas.width = targetW
+      canvas.height = targetH
+      ctx = canvas.getContext('2d')
+    } catch {
+      throw new ImageExportError('failed')
+    }
+    if (!ctx) throw new ImageExportError('failed')
+    try {
+      if (options) {
+        ctx.fillStyle = options.background || '#ffffff'
+        ctx.fillRect(0, 0, targetW, targetH)
+      }
       ctx.drawImage(img, 0, 0, targetW, targetH)
     } catch {
       throw new ImageExportError('failed')
@@ -261,8 +385,12 @@ async function renderToPng(
   } finally {
     URL.revokeObjectURL(tempUrl)
     if (canvas) {
-      canvas.width = 0
-      canvas.height = 0
+      try {
+        canvas.width = 0
+        canvas.height = 0
+      } catch {
+        // Ignore teardown errors on already-invalidated canvases.
+      }
     }
   }
 }
@@ -279,6 +407,10 @@ async function pngBlob(image: ExportImage, signal: AbortSignal): Promise<Blob> {
     if (signal.aborted) throw abortError(signal)
     if (!sourceBlob || sourceBlob.size <= 0 || !extensionForMime(sourceBlob.type)) {
       throw new ImageExportError('failed')
+    }
+    const headerSize = await readBitmapDimensions(sourceBlob, signal)
+    if (headerSize && headerSize.width * headerSize.height > MAX_BITMAP_PIXELS) {
+      throw new ImageExportError('limit')
     }
     return renderToPng(sourceBlob, signal)
   }
@@ -316,6 +448,11 @@ function isClipboardDeniedError(error: unknown): boolean {
   return error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')
 }
 
+function isPromiseItemUnsupportedError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  return error instanceof DOMException && (error.name === 'NotSupportedError' || error.name === 'DataError')
+}
+
 async function copyImage(image: ExportImage, signal: AbortSignal): Promise<void> {
   if (signal.aborted) throw abortError(signal)
   if (!globalThis.isSecureContext) throw new ImageExportError('insecure')
@@ -325,54 +462,97 @@ async function copyImage(image: ExportImage, signal: AbortSignal): Promise<void>
     throw new ImageExportError('insecure')
   }
 
+  const blobController = new AbortController()
+  const onParentAbort = () => blobController.abort(abortError(signal))
+  signal.addEventListener('abort', onParentAbort, { once: true })
+
   let blobFailure: unknown
   let hasBlobFailure = false
-  const blobPromise = pngBlob(image, signal).catch((error: unknown) => {
-    blobFailure = error
-    hasBlobFailure = true
-    throw error
-  })
-  // Attach a handler so synchronous ClipboardItem rejection cannot leave an unhandled promise rejection.
+  let resolvedBlob: Blob | undefined
+  const blobPromise = pngBlob(image, blobController.signal).then(
+    (blob) => {
+      resolvedBlob = blob
+      return blob
+    },
+    (error: unknown) => {
+      blobFailure = error
+      hasBlobFailure = true
+      throw error
+    },
+  )
+  // Attach a handler so synchronous or early rejection cannot leave an unhandled promise rejection.
   blobPromise.catch(() => {})
 
-  let item: ClipboardItem
-  try {
-    item = new ClipboardItemCtor({ 'image/png': blobPromise })
-  } catch (error) {
-    if (error instanceof TypeError) {
-      let resolvedBlob: Blob
-      try {
-        resolvedBlob = await blobPromise
-      } catch (readError) {
-        throw normalizeExportError(readError, signal)
-      }
+  const hasActiveGesture = (): boolean => {
+    const activation = (globalThis.navigator as Navigator & { userActivation?: { isActive?: boolean } })
+      ?.userActivation
+    return !activation || activation.isActive !== false
+  }
+
+  const writeResolvedBlob = async (blob: Blob): Promise<void> => {
+    if (signal.aborted) throw abortError(signal)
+    if (!hasActiveGesture()) throw new ImageExportError('denied')
+    try {
+      const fallbackItem = new ClipboardItemCtor({ 'image/png': blob })
+      await clipboard.write([fallbackItem])
+    } catch (fallbackError) {
       if (signal.aborted) throw abortError(signal)
-      const activation = (globalThis.navigator as Navigator & { userActivation?: { isActive?: boolean } })
-        ?.userActivation
-      if (activation && activation.isActive === false) {
-        throw new ImageExportError('denied')
-      }
-      try {
-        const fallbackItem = new ClipboardItemCtor({ 'image/png': resolvedBlob })
-        await clipboard.write([fallbackItem])
-        return
-      } catch (fallbackError) {
-        if (signal.aborted) throw abortError(signal)
-        if (isClipboardDeniedError(fallbackError)) throw new ImageExportError('denied')
-        throw new ImageExportError('failed')
-      }
+      if (isClipboardDeniedError(fallbackError)) throw new ImageExportError('denied')
+      throw new ImageExportError('failed')
     }
-    if (isClipboardDeniedError(error)) throw new ImageExportError('denied')
-    throw new ImageExportError('failed')
+  }
+
+  const writeFallback = async (): Promise<void> => {
+    if (resolvedBlob) {
+      await writeResolvedBlob(resolvedBlob)
+      return
+    }
+    if (!hasActiveGesture()) {
+      blobController.abort()
+      throw new ImageExportError('denied')
+    }
+    let blob: Blob
+    try {
+      blob = await blobPromise
+    } catch (readError) {
+      throw normalizeExportError(readError, signal)
+    }
+    await writeResolvedBlob(blob)
   }
 
   try {
-    await clipboard.write([item])
-  } catch (error) {
-    if (signal.aborted) throw abortError(signal)
-    if (hasBlobFailure) throw normalizeExportError(blobFailure, signal)
-    if (isClipboardDeniedError(error)) throw new ImageExportError('denied')
-    throw new ImageExportError('failed')
+    let item: ClipboardItem
+    try {
+      item = new ClipboardItemCtor({ 'image/png': blobPromise })
+    } catch (error) {
+      if (isPromiseItemUnsupportedError(error)) {
+        await writeFallback()
+        return
+      }
+      blobController.abort()
+      if (isClipboardDeniedError(error)) throw new ImageExportError('denied')
+      throw new ImageExportError('failed')
+    }
+
+    try {
+      await clipboard.write([item])
+    } catch (error) {
+      if (signal.aborted) throw abortError(signal)
+      if (hasBlobFailure) {
+        blobController.abort()
+        throw normalizeExportError(blobFailure, signal)
+      }
+      if (isPromiseItemUnsupportedError(error)) {
+        await writeFallback()
+        return
+      }
+      blobController.abort()
+      if (isClipboardDeniedError(error)) throw new ImageExportError('denied')
+      throw new ImageExportError('failed')
+    }
+  } finally {
+    signal.removeEventListener('abort', onParentAbort)
+    blobController.abort()
   }
 }
 

@@ -59,7 +59,8 @@ describe('ConfigJsonEditor', () => {
     expect(wrapper.get('.json-editor').classes()).toContain('highlighted')
     expect(wrapper.get('.highlight-layer').attributes('aria-hidden')).toBe('true')
     expect(wrapper.find('.highlight-layer b').exists()).toBe(false)
-    expect(wrapper.findAll('.highlight-layer .token').map((el) => el.text()).join('')).toBe(initial)
+    const initialTokens = wrapper.findAll('.highlight-layer .token').map((el) => el.text())
+    expect(initialTokens.join('')).toBe(initial)
     expect(wrapper.find('.trailing-newline').exists()).toBe(false)
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
 
@@ -134,7 +135,8 @@ describe('ConfigJsonEditor', () => {
     resolvers[1]!(tokenResult('{"file":2}'))
     await flushPromises()
     expect(wrapper.get('.json-editor').classes()).toContain('highlighted')
-    expect(wrapper.findAll('.highlight-layer .token').map((el) => el.text()).join('')).toBe('{"file":2}')
+    const updatedTokens = wrapper.findAll('.highlight-layer .token').map((el) => el.text())
+    expect(updatedTokens.join('')).toBe('{"file":2}')
 
     // Mismatched token concatenation falls back to native textarea text.
     vi.mocked(highlight).mockResolvedValueOnce({ text: '{"file":3}', tokens: [] })

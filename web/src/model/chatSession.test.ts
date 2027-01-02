@@ -2477,45 +2477,35 @@ describe('ChatSession', () => {
       expect(session.storedUrl(id1)).toBeUndefined()
       m2Viewer.abort()
 
-      // Replacement of the same stored id (revision bump) during fetch rejects even if same URL reloads.
+      // Replacement of the same stored id (revision bump) immediately aborts the in-flight bridge fetch.
       await session.imageUrl(id4)
-      let resolveReplacementFetch!: (response: Response) => void
+      let replacementSignal: AbortSignal | undefined
       fetchSpy.mockImplementationOnce(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveReplacementFetch = resolve
+        (_input, init) =>
+          new Promise<Response>(() => {
+            replacementSignal = init?.signal ?? undefined
           }),
       )
       const replacedExport = session.readImageForExport(id4, url4, new AbortController().signal)
       await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(2))
       session.applyEvent({ type: 'message', message: pictureMessage('m4') })
-      await session.imageUrl(id4)
-      resolveReplacementFetch(
-        new Response(pngBytes, {
-          status: 200,
-          headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) },
-        }),
-      )
+      expect(replacementSignal?.aborted).toBe(true)
       await expect(replacedExport).rejects.toMatchObject({ code: 'preview_unbound' })
+      await session.imageUrl(id4)
 
-      // Disconnect / preview suspension during an in-flight bridge fetch rejects with preview_unbound.
+      // Disconnect / preview suspension immediately aborts an in-flight bridge fetch.
       const previewUrl = await session.markdownImageUrl('a1', 0, 'https://example.test/x.png')
-      let resolvePreviewFetch!: (response: Response) => void
+      let previewSignal: AbortSignal | undefined
       fetchSpy.mockImplementationOnce(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolvePreviewFetch = resolve
+        (_input, init) =>
+          new Promise<Response>(() => {
+            previewSignal = init?.signal ?? undefined
           }),
       )
       const previewExport = session.readImageForExport(previewId, previewUrl, new AbortController().signal)
       await vi.waitFor(() => expect(fetchSpy).toHaveBeenCalledTimes(3))
       session.suspendImagePreviews()
-      resolvePreviewFetch(
-        new Response(pngBytes, {
-          status: 200,
-          headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.byteLength) },
-        }),
-      )
+      expect(previewSignal?.aborted).toBe(true)
       await expect(previewExport).rejects.toMatchObject({ code: 'preview_unbound' })
     } finally {
       fetchSpy.mockRestore()

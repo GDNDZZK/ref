@@ -136,11 +136,18 @@ describe('useImageMenu', () => {
     expect(controller.errorText.value).toBeTruthy()
     expect(notices.notices).toHaveLength(1)
 
-    exportImageSpy.mockRejectedValueOnce(new ImageExportError('denied'))
+    let failedSignal: AbortSignal | undefined
+    exportImageSpy.mockImplementationOnce(
+      (_image: ExportImage, _action: ImageAction, signal: AbortSignal) => {
+        failedSignal = signal
+        return Promise.reject(new ImageExportError('denied'))
+      },
+    )
     current = true
     controller.open(makeMouseEvent(), bitmap, () => current)
     controller.menu.value!.items[0]!.run()
     await flushPromises()
+    expect(failedSignal?.aborted).toBe(true)
     expect(controller.errorText.value).toBeTruthy()
     expect(notices.notices.length).toBeGreaterThanOrEqual(1)
     wrapper.unmount()

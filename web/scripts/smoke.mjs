@@ -233,7 +233,7 @@ function restoreConfigLayoutFixture() {
 function measureConfigGeometry({ wide, maxDialogWidth, tolerance, centerlineTolerance }) {
   const issues = []
   const dialog = document.querySelector('.config-dialog')
-  if (!dialog) return { issues: ['config dialog is not open'], hasSubscription: false }
+  if (!dialog) return { issues: ['config dialog is not open'], hasSubscription: false, hasResets: false }
   const dialogRect = dialog.getBoundingClientRect()
   if (dialogRect.width > maxDialogWidth + tolerance) {
     issues.push(`dialog width ${Math.round(dialogRect.width)}px exceeds ${maxDialogWidth}px`)
@@ -243,7 +243,7 @@ function measureConfigGeometry({ wide, maxDialogWidth, tolerance, centerlineTole
   }
   const bar = dialog.querySelector('.subscription-bar')
   const header = bar?.querySelector(':scope > .sub-header')
-  if (!bar || !header) return { issues, hasSubscription: false }
+  if (!bar || !header) return { issues, hasSubscription: false, hasResets: false }
 
   if (bar.querySelectorAll('.sub-main').length > 0) {
     issues.push('subscription bar still contains a second .sub-main row')
@@ -254,7 +254,7 @@ function measureConfigGeometry({ wide, maxDialogWidth, tolerance, centerlineTole
   const controls = header.querySelector(':scope > .sub-controls')
   if (!meta || !controls) {
     issues.push('missing .sub-meta or .sub-controls inside .sub-header')
-    return { issues, hasSubscription: true }
+    return { issues, hasSubscription: true, hasResets: false }
   }
 
   const rect = (el) => el.getBoundingClientRect()
@@ -323,7 +323,7 @@ function measureConfigGeometry({ wide, maxDialogWidth, tolerance, centerlineTole
     }
   }
 
-  return { issues, hasSubscription: true }
+  return { issues, hasSubscription: true, hasResets: Boolean(resets) }
 }
 
 function measureConfigJsonEditor() {
@@ -402,6 +402,13 @@ async function checkConfigLayout(page, problems) {
         tolerance: CONFIG_LAYOUT_TOLERANCE_PX,
         centerlineTolerance: CONFIG_CENTERLINE_TOLERANCE_PX,
       })
+      if (fixtureInstalled) {
+        if (!report.hasSubscription) {
+          problems.push(`config layout (${vp.name}): subscription bar did not mount for fixture`)
+        } else if (!report.hasResets) {
+          problems.push(`config layout (${vp.name}): subscription reset group (.sub-resets) did not mount`)
+        }
+      }
       for (const issue of report.issues) {
         problems.push(`config layout (${vp.name}): ${issue}`)
       }

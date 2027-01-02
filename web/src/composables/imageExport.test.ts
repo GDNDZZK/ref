@@ -243,14 +243,23 @@ describe('imageExport', () => {
     expect(canvasSpy.widths[1]).toBe(4096)
     expect(canvasSpy.heights[1]).toBe(2048)
 
-    // Logical size > 4096 fails explicitly with limit.
+    // Logical size > 4096 is also scaled proportionally down to 4096 without falsely reporting limit.
+    await exportImage(
+      { kind: 'svg', svg: SAMPLE_SVG, width: 5000, height: 2000, background: '#ffffff' },
+      'png',
+      new AbortController().signal,
+    )
+    expect(canvasSpy.widths[2]).toBe(4096)
+    expect(canvasSpy.heights[2]).toBe(1638)
+
+    // Non-positive or non-finite logical sizes fail explicitly with failed.
     await expect(
       exportImage(
-        { kind: 'svg', svg: SAMPLE_SVG, width: 5000, height: 2000, background: '#ffffff' },
+        { kind: 'svg', svg: SAMPLE_SVG, width: 0, height: 100, background: '#ffffff' },
         'png',
         new AbortController().signal,
       ),
-    ).rejects.toMatchObject({ code: 'limit' })
+    ).rejects.toMatchObject({ code: 'failed' })
   })
 
   it('sanitizes Mermaid SVG on export and rejects unsafe Mermaid markup', async () => {
@@ -304,6 +313,7 @@ describe('imageExport', () => {
       },
     )
 
+    const { createdUrls, revokedUrls } = setupPlatformMocks({ clipboardWrite })
     const image: ExportImage = {
       kind: 'bitmap',
       read: async () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }),
@@ -374,5 +384,72 @@ describe('imageExport', () => {
       ),
     ).rejects.toMatchObject({ code: 'failed' })
     expect(revokedUrls).toEqual(createdUrls.map((entry) => entry.url))
+  })
+
+  it('rejects >32 MP PNG, JPEG, GIF, and WebP headers before image decoding', async () => {
+    const pngHeader = new Uint8Array(24)
+    pngHeader.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0)
+    pngHeader.set([0x49, 0x48, 0x44, 0x52], 12)
+    new DataView(pngHeader.buffer).setUint32(16, 8000, false)
+    new DataView(pngHeader.buffer).setUint32(20, 5000, false)
+
+    const jpegHeader = new Uint8Array(21)
+    jpegHeader.set([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x13, 0x88, 0x1f, 0x40, 0x03], 0)
+
+    const gifHeader = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x40, 0x1f, 0x88, 0x13])
+
+    const webpHeader = new Uint8Array(30)
+    webpHeader.set([0x52, 0x49, 0x46, 0x46], 0)
+    webpHeader.set([0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58], 8)
+    webpHeader[24] = 7999 & 0xff
+    webpHeader[25] = (7999 >> 8) & 0xff
+    webpHeader[27] = 4999 & 0xff
+    webpHeader[28] = (4999 >> 8) & 0xff
+
+    const cases: Array<[Uint8Array, string]> = [
+      [pngHeader, 'image/png'],
+      [jpegHeader, 'image/jpeg'],
+      [gifHeader, 'image/gif'],
+      [webpHeader, 'image/webp'],
+    ]
+    for (const [bytes, mime] of cases) {
+      const { createdUrls } = setupPlatformMocks({ naturalWidth: 10, naturalHeight: 10 })
+      const blob = new Blob([bytes], { type: mime })
+      await expect(
+        exportImage({ kind: 'bitmap', read: async () => blob }, 'copy', new AbortController().signal),
+      ).rejects.toMatchObject({ code: 'limit' })
+      expect(createdUrls).toHaveLength(0)
+    }
+  })
+
+  it('aborts child blob work on early clipboard failure and falls back on Promise write error', async () => {
+    let childSignal: AbortSignal | undefined
+    setupPlatformMocks({
+      clipboardWrite: vi.fn().mockRejectedValue(new DOMException('Denied', 'NotAllowedError')),
+    })
+    const slow: ExportImage = {
+      kind: 'bitmap',
+      read: (sig) => {
+        childSignal = sig
+        return new Promise<Blob>(() => {})
+      },
+    }
+    await expect(exportImage(slow, 'copy', new AbortController().signal)).rejects.toMatchObject({
+      code: 'denied',
+    })
+    expect(childSignal?.aborted).toBe(true)
+
+    const write = vi.fn().mockImplementationOnce(async () => {
+      throw new TypeError('Promise ClipboardItem unsupported')
+    })
+    write.mockResolvedValueOnce(undefined)
+    const { constructedItems } = setupPlatformMocks({ clipboardWrite: write, userActivationActive: true })
+    const png: ExportImage = {
+      kind: 'bitmap',
+      read: async () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' }),
+    }
+    await exportImage(png, 'copy', new AbortController().signal)
+    expect(write).toHaveBeenCalledTimes(2)
+    expect(constructedItems[1]?.['image/png']).toBeInstanceOf(Blob)
   })
 })
