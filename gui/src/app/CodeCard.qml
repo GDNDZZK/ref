@@ -95,14 +95,14 @@ Rectangle {
 
 	function syncSource() {
 		const next = content
-		const current = source.text
+		const current = sourceEdit.text
 		if (next === current)
 			return
 		if (current.length > 0 && next.length > current.length && next.startsWith(current)) {
-			source.insert(current.length, next.slice(current.length))
+			sourceEdit.insert(current.length, next.slice(current.length))
 			return
 		}
-		source.text = next
+		sourceEdit.text = next
 	}
 
 	function scheduleMermaidTrial() {
@@ -128,7 +128,7 @@ Rectangle {
 		}
 	}
 
-	Component.onCompleted: { syncSource(); scheduleMermaidTrial() }
+	Component.onCompleted: { syncSource(); scheduleMermaidTrial(); syncSvgReadyFromImage() }
 	onLanguageChanged: {
 		mermaidTrialTimer.stop()
 		if (hasDiagramService)
@@ -312,21 +312,21 @@ Rectangle {
 			smooth: width !== logicalWidth || Math.abs((Screen.devicePixelRatio || 1) * UiScale.factor - dpr) > 0.001
 			source: card.showMermaidDiagram || card.shouldLoadSvg ? card.diagramUrl : ""
 			onStatusChanged: {
-				const currentSource = source.toString()
+				const currentSource = diagramImage.source.toString()
 				if (currentSource === "" || currentSource !== card.diagramUrl)
 					return
 				if (card.isSvg) {
-					if (status === Image.Ready) {
+					if (diagramImage.status === Image.Ready) {
 						card.svgReadyUrl = currentSource
 						card.svgReadyKey = card.stripQuery(currentSource)
-					} else if (status === Image.Error && !card.streaming) {
+					} else if (diagramImage.status === Image.Error && !card.streaming) {
 						card.svgReadyUrl = ""
 						card.svgReadyKey = ""
 						card.svgError = qsTr("SVG preview unavailable")
 					}
 					return
 				}
-				if (status === Image.Error && card.mermaidAvailable && !card.streaming) {
+				if (diagramImage.status === Image.Error && card.mermaidAvailable && !card.streaming) {
 					const err = Mermaid.errorFor(currentSource)
 					card.mermaidError = err !== "" ? err : qsTr("Failed to render diagram")
 				}
@@ -393,9 +393,9 @@ Rectangle {
 		objectName: "codeCardViewport"
 		y: header.height
 		width: card.width
-		height: source.implicitHeight
+		height: sourceEdit.implicitHeight
 		visible: !card.showDiagram
-		contentWidth: source.width
+		contentWidth: sourceEdit.width
 		contentHeight: height
 		flickableDirection: Flickable.HorizontalFlick
 		boundsBehavior: Flickable.StopAtBounds
@@ -414,9 +414,9 @@ Rectangle {
 		}
 
 		TextEdit {
-			id: source
+			id: sourceEdit
 			objectName: "codeCardSource"
-			width: Math.max(viewport.width, Math.ceil(source.contentWidth) + source.leftPadding + source.rightPadding)
+			width: Math.max(viewport.width, Math.ceil(sourceEdit.contentWidth) + sourceEdit.leftPadding + sourceEdit.rightPadding)
 			leftPadding: 14
 			rightPadding: 14
 			bottomPadding: 12
@@ -464,7 +464,7 @@ Rectangle {
 
 	// An empty or unknown language resolves to no definition: plain text.
 	SyntaxHighlighter {
-		textEdit: source
+		textEdit: sourceEdit
 		definition: card.language
 		theme: Theme.syntaxTheme
 	}

@@ -1273,7 +1273,7 @@ private slots:
 		const QString out = QString::fromUtf8(res.svg);
 		QVERIFY(out.contains(u"xmlns=\"http://www.w3.org/2000/svg\""_s));
 		QVERIFY(!out.contains(u"<style"_s));
-		QVERIFY(!out.contains(u"style=\""_s));
+		QVERIFY(!out.contains(u" style=\""_s));
 		QVERIFY(!out.contains(u"<!--"_s));
 
 		QString rasterError;

@@ -236,9 +236,21 @@ private:
 		}
 		else if(op == u"detach"_s || op == u"background"_s)
 		{
+			bool wasAttached = false;
 			if(m_sessions.contains(id))
 			{
-				m_sessions[id][u"attached"_s] = 0;
+				const int prev = m_sessions[id].value(u"attached"_s).toInt();
+				if(prev > 0)
+				{
+					m_sessions[id][u"attached"_s] = prev - 1;
+					wasAttached = true;
+				}
+			}
+			if(wasAttached)
+			{
+				m_fake.send({{u"kind"_s, u"event"_s},
+				             {u"session_id"_s, id},
+				             {u"event"_s, QJsonObject{{u"type"_s, u"info"_s}, {u"info"_s, m_sessions.value(id)}}}});
 			}
 			m_fake.respond(request, {});
 		}
@@ -4896,6 +4908,7 @@ void TestMainWindow::zoomedTileSwitchUsesFullWidthFromFirstFrame()
 	}(), 3000);
 	verifyDirectSwap(a, b, u"ses_c"_s, true);
 	QCOMPARE(findByTypePrefix(b.tile, "SessionPane"), b.pane.data());
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s) && f.workspace->session(u"ses_c"_s)->isForeground());
 
 	// Stream content and scroll mid-way on B, then verify both survive unzoom + non-zero flick.contentY + direct swap.
 	f.fake.send({{u"kind"_s, u"event"_s},
@@ -4950,6 +4963,7 @@ void TestMainWindow::zoomedTileSwitchUsesFullWidthFromFirstFrame()
 	}(), 3000);
 	QCOMPARE(flick->property("contentY").toReal(), 100.0);
 	verifyDirectSwap(a, b, u"ses_c"_s, false);
+	QTRY_VERIFY(f.workspace->session(u"ses_c"_s) && f.workspace->session(u"ses_c"_s)->isForeground());
 	QCOMPARE(flick->property("contentY").toReal(), 100.0);
 	QCOMPARE(findByTypePrefix(a.tile, "SessionPane"), a.pane.data());
 	QCOMPARE(findByTypePrefix(b.tile, "SessionPane"), b.pane.data());

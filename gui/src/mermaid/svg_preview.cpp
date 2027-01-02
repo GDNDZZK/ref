@@ -2378,7 +2378,7 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 	const QString xmlSource = trimmed.toString();
 	QXmlStreamReader reader(xmlSource);
 	reader.setNamespaceProcessing(true);
-	reader.setEntityExpansionLimit(0);
+	reader.setEntityExpansionLimit(1);
 	StaticSvg doc;
 	FontResolver fonts;
 	QList<qsizetype> openStack;
