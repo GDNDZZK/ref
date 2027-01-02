@@ -27,42 +27,85 @@ const props = defineProps<{
 const frame = useTemplateRef<HTMLElement>('frame')
 const column = useTemplateRef<HTMLElement>('column')
 
+let sizeObserver: ResizeObserver | undefined
 let naturalHeight = 0
 let measured = false
+let hasInitialHeight = false
 let easedHeight = 0 // starts at the natural height; the observer reports it after the first layout
 const easing = ref(false) // from the start of streaming until caught up after it ends
 
+function stopMeasuring(): void {
+  sizeObserver?.disconnect()
+  sizeObserver = undefined
+  easing.value = false
+  measured = false
+  hasInitialHeight = false
+  naturalHeight = 0
+  easedHeight = 0
+  if (frame.value) frame.value.style.height = ''
+}
+
+function startMeasuring(): void {
+  if (!frame.value || !column.value || prefersReducedMotion()) {
+    stopMeasuring()
+    return
+  }
+  if (!sizeObserver) {
+    sizeObserver = new ResizeObserver((entries) => {
+      const size = entries[0]?.borderBoxSize?.[0]
+      if (!size) return
+      if (!measured && !hasInitialHeight) easedHeight = size.blockSize
+      measured = true
+      naturalHeight = size.blockSize
+    })
+    sizeObserver.observe(column.value)
+  }
+  easing.value = true
+}
+
 useFrame(easing, (frameSeconds) => {
-  if (!frame.value || !measured) return
+  if (!frame.value || prefersReducedMotion()) {
+    stopMeasuring()
+    return
+  }
+  if (!measured) {
+    if (!props.streaming) stopMeasuring()
+    return
+  }
   easedHeight = chase(easedHeight, naturalHeight, frameSeconds)
-  easing.value = props.streaming || !arrived(easedHeight, naturalHeight)
-  frame.value.style.height = easing.value ? `${easedHeight}px` : ''
+  if (props.streaming || !arrived(easedHeight, naturalHeight)) {
+    frame.value.style.height = `${easedHeight}px`
+    return
+  }
+  stopMeasuring()
 })
 
 watch(
   () => props.streaming,
   (isStreaming) => {
-    if (!isStreaming || easing.value || !frame.value || prefersReducedMotion()) return
+    if (!isStreaming) {
+      if (!measured || prefersReducedMotion() || arrived(easedHeight, naturalHeight)) {
+        stopMeasuring()
+      }
+      return
+    }
+    if (prefersReducedMotion()) {
+      stopMeasuring()
+      return
+    }
+    if (easing.value || !frame.value) return
     easedHeight = frame.value.offsetHeight
-    easing.value = true
+    hasInitialHeight = true
+    startMeasuring()
   },
 )
 
-const sizeObserver = new ResizeObserver((entries) => {
-  const size = entries[0]?.borderBoxSize[0]
-  if (!size) return
-  if (!measured) easedHeight = size.blockSize
-  measured = true
-  naturalHeight = size.blockSize
-})
-
 onMounted(() => {
   if (!frame.value || !column.value) return
-  easing.value = props.streaming && !prefersReducedMotion()
-  sizeObserver.observe(column.value)
+  if (props.streaming && !prefersReducedMotion()) startMeasuring()
   if (props.fresh) enter(frame.value)
 })
-onBeforeUnmount(() => sizeObserver.disconnect())
+onBeforeUnmount(stopMeasuring)
 
 function enter(element: HTMLElement): void {
   if (prefersReducedMotion()) return

@@ -59,6 +59,8 @@ const hoveredMessageId = ref('')
 const scroller = useTemplateRef<HTMLElement>('scroller')
 const rows = useTemplateRef<HTMLElement>('rows')
 const scrubberTrack = useTemplateRef<HTMLElement>('scrubberTrack')
+const pageVisible = ref(!document.hidden)
+const paneVisible = inject(paneVisibleKey, ref(true))
 
 // --- Position & scrubber metrics.
 const windowedProgress = ref(1)
@@ -167,6 +169,7 @@ function isScrubberFrozen(): boolean {
 }
 
 function freezeScrubber(progressOverride?: number): void {
+  suspendPositionMeasure()
   if (progressOverride !== undefined) {
     frozenScrubber.value = { progress: progressOverride, thumbHeight: liveThumbHeight.value }
     return
@@ -182,6 +185,7 @@ function freezeScrubber(progressOverride?: number): void {
 function tryUnfreezeScrubber(): void {
   if (isScrubberFrozen()) return
   frozenScrubber.value = undefined
+  if (positionPending) updatePosition()
 }
 
 function finishTransition(serial: number): void {
@@ -229,46 +233,77 @@ function messageCoordAt(orderedSpans: readonly MessageSpan[], y: number): number
   return last.seq + 1
 }
 
-function updatePosition(): void {
-  if (isScrubberFrozen()) return
-  syncViewportMetrics()
+let unmounted = false
+let positionFrame = 0
+let positionPending = false
+
+function isPositionSuspended(): boolean {
+  return (
+    unmounted ||
+    document.hidden ||
+    !pageVisible.value ||
+    !paneVisible.value ||
+    isScrubberFrozen() ||
+    undoTransitioning
+  )
+}
+
+function cancelPositionMeasure(): void {
+  if (positionFrame === 0) return
+  cancelAnimationFrame(positionFrame)
+  positionFrame = 0
+}
+
+function suspendPositionMeasure(): void {
+  if (positionFrame === 0) return
+  cancelPositionMeasure()
+  if (!unmounted) positionPending = true
+}
+
+function measurePosition(): void {
+  if (isPositionSuspended()) return
+  const view = scroller.value
+  const container = rows.value
+  const track = scrubberTrack.value
+
+  // Batch layout reads before writing reactive position metrics.
+  const nextScrollTop = view?.scrollTop
+  const nextClientHeight = view?.clientHeight
+  const nextScrollHeight = view?.scrollHeight
+  const nextTrackHeight = track?.clientHeight
   const total = totalMessages.value
+  const fallback = total > 0 ? Math.min(total, renderedLoadedEnd.value || total) : 0
+  const viewRect = total > 0 && view && container ? view.getBoundingClientRect() : undefined
+  const spans = new Map<number, { top: number; bottom: number }>()
+  if (viewRect && viewRect.bottom > viewRect.top && container) {
+    for (const el of container.querySelectorAll<HTMLElement>('[data-seq]:not([data-leaving])')) {
+      const seq = Number(el.dataset.seq)
+      if (!Number.isInteger(seq) || seq < 0) continue
+      const rect = el.getBoundingClientRect()
+      const existing = spans.get(seq)
+      if (!existing) spans.set(seq, { top: rect.top, bottom: rect.bottom })
+      else {
+        existing.top = Math.min(existing.top, rect.top)
+        existing.bottom = Math.max(existing.bottom, rect.bottom)
+      }
+    }
+  }
+
+  if (nextScrollTop !== undefined && nextClientHeight !== undefined && nextScrollHeight !== undefined) {
+    scrollTopRef.value = nextScrollTop
+    clientHeightRef.value = nextClientHeight
+    scrollHeightRef.value = nextScrollHeight
+  }
+  if (nextTrackHeight !== undefined) {
+    trackHeightRef.value = nextTrackHeight
+  }
+
   if (total <= 0) {
     windowedProgress.value = 0
     emitBottomSeq(0)
     return
   }
-
-  const view = scroller.value
-  const container = rows.value
-  const fallback = Math.min(total, renderedLoadedEnd.value || total)
-  if (!view || !container) {
-    windowedProgress.value = clamp(fallback / total, 0, 1)
-    emitBottomSeq(fallback)
-    return
-  }
-
-  const viewRect = view.getBoundingClientRect()
-  if (viewRect.bottom <= viewRect.top) {
-    windowedProgress.value = clamp(fallback / total, 0, 1)
-    emitBottomSeq(fallback)
-    return
-  }
-
-  const spans = new Map<number, { top: number; bottom: number }>()
-  for (const el of container.querySelectorAll<HTMLElement>('[data-seq]:not([data-leaving])')) {
-    const seq = Number(el.dataset.seq)
-    if (!Number.isInteger(seq) || seq < 0) continue
-    const rect = el.getBoundingClientRect()
-    const existing = spans.get(seq)
-    if (!existing) spans.set(seq, { top: rect.top, bottom: rect.bottom })
-    else {
-      existing.top = Math.min(existing.top, rect.top)
-      existing.bottom = Math.max(existing.bottom, rect.bottom)
-    }
-  }
-
-  if (spans.size === 0) {
+  if (!viewRect || viewRect.bottom <= viewRect.top || spans.size === 0) {
     windowedProgress.value = clamp(fallback / total, 0, 1)
     emitBottomSeq(fallback)
     return
@@ -292,6 +327,24 @@ function updatePosition(): void {
   }
   const seq1Based = Math.min(total, (pickedSeq ?? orderedSpans[0]!.seq) + 1)
   emitBottomSeq(seq1Based)
+}
+
+function updatePosition(): void {
+  if (isPositionSuspended()) {
+    cancelPositionMeasure()
+    if (!unmounted) positionPending = true
+    return
+  }
+  if (positionFrame !== 0) return
+  positionFrame = requestAnimationFrame(() => {
+    positionFrame = 0
+    if (isPositionSuspended()) {
+      if (!unmounted) positionPending = true
+      return
+    }
+    positionPending = false
+    measurePosition()
+  })
 }
 
 // --- Rows that appeared after the history was loaded play their entrance; rows that went away
@@ -395,6 +448,7 @@ function cancelUndoTransition(): void {
   glideActive = false
   undoTransitioning = false
   if (leaving.value.length === 0) batchFadeOnly.value = false
+  if (positionPending) updatePosition()
 }
 
 // Leaving rows are already cleared here but still in the DOM until Vue flushes, so read `atEnd()` after nextTick.
@@ -619,6 +673,7 @@ watch(
             void nextTick(() => void runUndoSnapAndReveal(undoRun))
           }
         }
+        if (undoTransitioning) suspendPositionMeasure()
       } else {
         leaving.value = [...staying, ...addedLeaving]
         if (isBatchOrTailRemoval) {
@@ -1153,14 +1208,19 @@ let selectionSerial = 0
 const lightboxOpen = ref(false)
 const selectedKey = ref<string>()
 const everOpenedLightbox = ref(false)
-const pageVisible = ref(!document.hidden)
-const paneVisible = inject(paneVisibleKey, ref(true))
 watch(paneVisible, (shown) => {
-  if (!shown) lightboxOpen.value = false
+  if (!shown) {
+    lightboxOpen.value = false
+    suspendPositionMeasure()
+    return
+  }
+  if (positionPending) updatePosition()
 })
 
 function visibilityChanged(): void {
   pageVisible.value = !document.hidden
+  if (!pageVisible.value) suspendPositionMeasure()
+  else if (positionPending) updatePosition()
 }
 
 function imageKey(image: ImageRef): string {
@@ -1391,6 +1451,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
+  positionPending = false
+  cancelPositionMeasure()
   document.removeEventListener('visibilitychange', visibilityChanged)
   releaseSelection()
   window.removeEventListener('keydown', onKeydown)

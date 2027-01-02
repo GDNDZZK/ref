@@ -26,7 +26,10 @@ export function setTheme(choice: ThemeChoice, origin?: ThemeOrigin): void {
   const nextDark =
     choice === 'dark' || (choice === 'system' && window.matchMedia?.('(prefers-color-scheme: dark)').matches)
   const radial = origin ? { x: origin.x, y: origin.y, expand: !nextDark } : undefined
-  void crossfade(() => settings.update((draft) => (draft.theme = choice)), 'slow', radial)
+  const transition = crossfade(() => settings.update((draft) => (draft.theme = choice)), 'slow', radial)
+  void transition.catch((error: unknown) => {
+    console.error('Theme transition failed:', error)
+  })
 }
 
 export function toggleTheme(origin?: ThemeOrigin): void {

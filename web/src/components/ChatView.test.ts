@@ -1,7 +1,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { h, nextTick, onMounted, ref, shallowReactive, shallowRef } from 'vue'
+import { h, nextTick, onMounted, ref, shallowReactive, shallowRef, type Ref } from 'vue'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import type { ChatScroll } from '../composables/chatScroll.ts'
 import { chatSessionKey, paneVisibleKey } from '../composables/chatSessionContext.ts'
@@ -136,6 +136,35 @@ function holdFrames(): { step(): Promise<void>; pending(): number; restore(): vo
     restore() {
       frames.clear()
       vi.unstubAllGlobals()
+    },
+  }
+}
+
+function stubFrames(): { step(): Promise<void>; pending(): number; restore(): void } {
+  const frames = new Map<number, FrameRequestCallback>()
+  let serial = 0
+  let time = performance.now()
+  const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+    frames.set(++serial, callback)
+    return serial
+  })
+  const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((handle) => {
+    frames.delete(handle)
+  })
+  return {
+    pending: () => frames.size,
+    async step() {
+      time = Math.max(time + 16, performance.now())
+      for (const [handle, callback] of [...frames]) {
+        if (frames.delete(handle)) callback(time)
+      }
+      await flushPromises()
+      await nextTick()
+    },
+    restore() {
+      frames.clear()
+      rafSpy.mockRestore()
+      cancelSpy.mockRestore()
     },
   }
 }
@@ -326,6 +355,7 @@ function setupChatView(
     hasOlder?: boolean
     hasNewer?: boolean
     blocks?: readonly Block[]
+    paneVisible?: Ref<boolean>
   } = {},
 ) {
   let rowsHeight = options.rowsHeight ?? 200
@@ -365,6 +395,7 @@ function setupChatView(
     props: { session: session as unknown as ChatSession, following: true },
     global: {
       plugins: [createAppI18n(['en'])],
+      ...(options.paneVisible ? { provide: { [paneVisibleKey as symbol]: options.paneVisible } } : {}),
       stubs: {
         BlockView: {
           props: ['block', 'fresh', 'leaving', 'fadeOnly'],
@@ -2332,13 +2363,16 @@ describe('ChatView scroll geometry', () => {
 
 describe('ChatView pagination and message scrubber', () => {
   const originalResizeObserver = globalThis.ResizeObserver
+  let frames!: ReturnType<typeof stubFrames>
 
   beforeEach(() => {
     MockResizeObserver.instances = []
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver
+    frames = stubFrames()
   })
 
   afterEach(() => {
+    frames.restore()
     vi.restoreAllMocks()
     globalThis.ResizeObserver = originalResizeObserver
   })
@@ -2401,7 +2435,7 @@ describe('ChatView pagination and message scrubber', () => {
       hasNewer: false,
     })
     setRowsHeight(1000)
-    await nextTick()
+    await frames.step()
 
     const track = wrapper.get('.scrubber-track')
     const trackEl = track.element as HTMLElement
@@ -2462,7 +2496,7 @@ describe('ChatView pagination and message scrubber', () => {
     vi.spyOn(stubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 500, bottom: 800 } as DOMRect)
 
     setRowsHeight(1000)
-    await nextTick()
+    await frames.step()
     // Block index 1 (0-based seq 1 -> 1-based 2) spans viewport bottom (400).
     expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([2])
 
@@ -2488,7 +2522,7 @@ describe('ChatView pagination and message scrubber', () => {
       hasNewer: true,
     })
     setRowsHeight(1000)
-    await nextTick()
+    await frames.step()
 
     const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
     Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
@@ -2528,7 +2562,7 @@ describe('ChatView pagination and message scrubber', () => {
     })
     scroller.scrollTop = 1000 + PAGE_PADDING
     setRowsHeight(1000)
-    await nextTick()
+    await frames.step()
 
     const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
     Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 200 })
@@ -2641,7 +2675,7 @@ describe('ChatView pagination and message scrubber', () => {
       k7: { top: 400, bottom: 800 },
     })
     setRowsHeight(1200)
-    await nextTick()
+    await frames.step()
 
     // Nominal visible estimate (400 / 120 = 3.333) over 10 total on a 400px track -> thumbHeight = 133px.
     const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
@@ -2668,7 +2702,7 @@ describe('ChatView pagination and message scrubber', () => {
       k7: { top: 400, bottom: 800 },
     })
     setRowsHeight(2400)
-    await nextTick()
+    await frames.step()
     expect(thumb.style.height).toBe('133px')
 
     // Windowed following && !hasNewer pins thumb to the very bottom without intra-message drift.
@@ -2681,7 +2715,7 @@ describe('ChatView pagination and message scrubber', () => {
     await nextTick()
     mockStubRects({ k8: { top: 0, bottom: 300 }, k9: { top: 300, bottom: 500 } })
     setRowsHeight(1200)
-    await nextTick()
+    await frames.step()
     expect(thumb.style.height).toBe('133px')
     expect(thumb.style.transform).toBe('translateY(267px)')
 
@@ -2737,7 +2771,7 @@ describe('ChatView pagination and message scrubber', () => {
       scrollOffset = offset
       scroller.scrollTop = offset
       setRowsHeight(2000)
-      await nextTick()
+      await frames.step()
       observedHeights.push(thumb.style.height)
       observedTops.push(Number.parseFloat(thumb.style.transform.replace('translateY(', '')))
     }
@@ -2777,7 +2811,7 @@ describe('ChatView pagination and message scrubber', () => {
     vi.spyOn(topStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 134, bottom: 254 } as DOMRect)
     vi.spyOn(topStubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 268, bottom: 500 } as DOMRect)
     setRowsHeight(800)
-    await nextTick()
+    await frames.step()
 
     const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
     expect(thumb.style.transform).toBe('translateY(0px)')
@@ -2799,7 +2833,7 @@ describe('ChatView pagination and message scrubber', () => {
     vi.spyOn(bottomStubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 4, bottom: 240 } as DOMRect)
     vi.spyOn(bottomStubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 254, bottom: 400 } as DOMRect)
     setRowsHeight(800)
-    await nextTick()
+    await frames.step()
 
     // thumbHeight = max(24, round(400 * (400/120)/100)) = 24px -> maxTop = 376px.
     expect(thumb.style.height).toBe('24px')
@@ -2901,7 +2935,7 @@ describe('ChatView pagination and message scrubber', () => {
       } as DOMRect)
     }
     rowsObserver.trigger([rowsEl])
-    await nextTick()
+    await frames.step()
 
     const thumb = wrapper.get('.scrubber-thumb').element as HTMLElement
     const settledHeight = thumb.style.height
@@ -2953,7 +2987,7 @@ describe('ChatView pagination and message scrubber', () => {
     vi.spyOn(k11, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 200 } as DOMRect)
     vi.spyOn(k12, 'getBoundingClientRect').mockReturnValue({ top: 350, bottom: 550 } as DOMRect)
     scrollerEl.dispatchEvent(new Event('scroll'))
-    await nextTick()
+    await frames.step()
     expect(wrapper.emitted('bottomSeq')?.length ?? 0).toBeGreaterThan(beforeJumpCount)
     expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([13])
     expect(thumb.style.transform).not.toBe(beforeJumpTransform)
@@ -3022,7 +3056,7 @@ describe('ChatView pagination and message scrubber', () => {
       hasNewer: false,
     })
     setRowsHeight(1200)
-    await nextTick()
+    await frames.step()
 
     const trackEl = wrapper.get('.scrubber-track').element as HTMLElement
     Object.defineProperty(trackEl, 'clientHeight', { configurable: true, get: () => 400 })
@@ -3057,6 +3091,132 @@ describe('ChatView pagination and message scrubber', () => {
     expect(wrapper.get('.scrubber-track').classes()).not.toContain('dragging')
     expect(wrapper.find('.scrubber-tooltip').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it('coalesces mount, resize, and scroll triggers into at most one scan per frame', async () => {
+    const { wrapper, session, seqMap, scroller, rows, setRowsHeight, setClientHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 10,
+      loadedStart: 3,
+      loadedEnd: 6,
+      hasOlder: true,
+      hasNewer: true,
+      blocks: [makeBlock('k3', 'm3'), makeBlock('k4', 'm4'), makeBlock('k5', 'm5')],
+    })
+    seqMap.set('m3', 3)
+    seqMap.set('m4', 4)
+    seqMap.set('m5', 5)
+    await wrapper.setProps({ following: false })
+    await nextTick()
+
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const stubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(stubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 180 } as DOMRect)
+    vi.spyOn(stubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 180, bottom: 500 } as DOMRect)
+    vi.spyOn(stubs[2]!, 'getBoundingClientRect').mockReturnValue({ top: 500, bottom: 800 } as DOMRect)
+
+    const querySpy = vi.spyOn(rows, 'querySelectorAll')
+    const scanCount = () =>
+      querySpy.mock.calls.filter(([selector]) => selector === '[data-seq]:not([data-leaving])').length
+
+    // Mount already scheduled a measurement frame; additional resize and scroll events share it.
+    expect(scanCount()).toBe(0)
+    setRowsHeight(1000)
+    setClientHeight(400)
+    scroller.scrollTop = 200
+    scroller.dispatchEvent(new Event('scroll'))
+    scroller.scrollTop = 0
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(scanCount()).toBe(0)
+    // Synchronous pagination trigger still fires before the coalesced RAF measures position.
+    expect(session.loadOlder).toHaveBeenCalledTimes(1)
+    expect(frames.pending()).toBe(1)
+
+    await frames.step()
+    expect(scanCount()).toBe(1)
+    expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([5])
+    wrapper.unmount()
+  })
+
+  it('skips position scans while hidden, resumes on show, and cancels pending frame on unmount', async () => {
+    const paneVisible = ref(false)
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const { wrapper, seqMap, scroller, rows, setRowsHeight } = setupChatView({
+      clientHeight: 400,
+      rowsHeight: 1000,
+      totalMessages: 5,
+      loadedStart: 0,
+      loadedEnd: 2,
+      hasOlder: false,
+      hasNewer: true,
+      blocks: [makeBlock('k0', 'm0'), makeBlock('k1', 'm1')],
+      paneVisible,
+    })
+    seqMap.set('m0', 0)
+    seqMap.set('m1', 1)
+    await wrapper.setProps({ following: false })
+    await nextTick()
+
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 400 } as DOMRect)
+    const stubs = wrapper.findAll('.block-stub').map((w) => w.element as HTMLElement)
+    vi.spyOn(stubs[0]!, 'getBoundingClientRect').mockReturnValue({ top: 0, bottom: 200 } as DOMRect)
+    vi.spyOn(stubs[1]!, 'getBoundingClientRect').mockReturnValue({ top: 200, bottom: 500 } as DOMRect)
+
+    const querySpy = vi.spyOn(rows, 'querySelectorAll')
+    const scanCount = () =>
+      querySpy.mock.calls.filter(([selector]) => selector === '[data-seq]:not([data-leaving])').length
+
+    // Hidden pane performs zero scans on mount, resize, or scroll.
+    setRowsHeight(1000)
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(frames.pending()).toBe(0)
+    await frames.step()
+    expect(scanCount()).toBe(0)
+
+    // Showing the pane schedules the deferred measurement once.
+    paneVisible.value = true
+    await nextTick()
+    expect(frames.pending()).toBe(1)
+    await frames.step()
+    expect(scanCount()).toBe(1)
+    expect(wrapper.emitted('bottomSeq')?.at(-1)).toEqual([2])
+
+    // Hiding the pane cancels a queued frame before it runs and resumes once shown again.
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(frames.pending()).toBe(1)
+    paneVisible.value = false
+    await nextTick()
+    expect(frames.pending()).toBe(0)
+    await frames.step()
+    expect(scanCount()).toBe(1)
+
+    paneVisible.value = true
+    await nextTick()
+    await frames.step()
+    expect(scanCount()).toBe(2)
+
+    // Hidden document skips scans until visibilitychange reports visible.
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    setRowsHeight(1000)
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(frames.pending()).toBe(0)
+    await frames.step()
+    expect(scanCount()).toBe(2)
+
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await frames.step()
+    expect(scanCount()).toBe(3)
+
+    // Unmounting cancels any pending measurement frame so zero scans run afterward.
+    scroller.dispatchEvent(new Event('scroll'))
+    expect(frames.pending()).toBe(1)
+    wrapper.unmount()
+    expect(frames.pending()).toBe(0)
+    await frames.step()
+    expect(scanCount()).toBe(3)
   })
 })
 
