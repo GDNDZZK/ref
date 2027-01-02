@@ -1855,71 +1855,118 @@ FocusScope {
 
 					Item {
 						id: subMainItem
-						width: parent.width
-						height: Math.max(28, subMetaRow.implicitHeight)
+						readonly property bool showTimestamp: dialog.subscriptionTimestampText !== ""
+						readonly property bool showResetAll: !dialog.confirmingReset
+						readonly property bool showUndoReset: dialog.editor.canUndoReset && !dialog.confirmingReset
+						readonly property bool showRedoReset: dialog.editor.canRedoReset && !dialog.confirmingReset
+						readonly property real metaLineHeight: Math.max(20, subGlobeIcon.height, subUrlLabel.implicitHeight,
+							subScheduleBadge.height, showTimestamp ? subTimeLabel.implicitHeight : 0)
+						readonly property real metaOtherWidth: subGlobeIcon.width + 8 + 8 + subScheduleBadge.implicitWidth
+							+ (showTimestamp ? 8 + subTimeWrap.implicitWidth : 0)
+						readonly property real requiredMetaWidth: metaOtherWidth + 80
+						readonly property real resetGroupNaturalWidth: Math.ceil(
+							subChangesButton.implicitWidth
+							+ (showResetAll ? 6 + subResetAllButton.implicitWidth : 0)
+							+ (showUndoReset ? 6 + subUndoResetButton.implicitWidth : 0)
+							+ (showRedoReset ? 6 + subRedoResetButton.implicitWidth : 0))
+						readonly property real editGroupNaturalWidth: Math.ceil(subEditButton.implicitWidth + 6 + subUnlinkButton.implicitWidth)
+						readonly property real actionsNaturalWidth: resetGroupNaturalWidth + 6 + editGroupNaturalWidth
+						readonly property bool stackActions: width < requiredMetaWidth + 10 + actionsNaturalWidth
+						readonly property real hostSingleLineAvail: subMetaRow.width - metaOtherWidth
 
-						Row {
+						width: parent.width
+						implicitHeight: stackActions
+							? (subMetaRow.implicitHeight + 6 + subActionsFlow.implicitHeight)
+							: Math.max(28, subMetaRow.implicitHeight, subActionsFlow.implicitHeight)
+						height: implicitHeight
+
+						Flow {
 							id: subMetaRow
-							anchors { left: parent.left; right: subActionsRow.left; rightMargin: 10; verticalCenter: parent.verticalCenter }
+							x: 0
+							y: subMainItem.stackActions ? 0 : Math.round((subMainItem.height - implicitHeight) / 2)
+							width: subMainItem.stackActions
+								? subMainItem.width
+								: Math.max(0, subMainItem.width - subMainItem.actionsNaturalWidth - 10)
 							spacing: 8
 
-							Icon {
-								id: subGlobeIcon
-								anchors.verticalCenter: parent.verticalCenter
-								name: "globe"
-								size: 16
-								color: Theme.infoText
-							}
-
 							Item {
-								anchors.verticalCenter: parent.verticalCenter
-								width: Math.max(80, Math.min(subUrlLabel.implicitWidth, subMainItem.width - subActionsRow.width - subGlobeIcon.width - subScheduleBadge.width - (subTimeWrap.visible ? subTimeWrap.width + 8 : 0) - 34))
-								height: subUrlLabel.implicitHeight
+								id: subHostGroup
+								width: subGlobeIcon.width + 8 + subUrlWrap.width
+								height: subMainItem.metaLineHeight
 
-								Text {
-									id: subUrlLabel
-									objectName: "configSubscriptionHostLabel"
-									textFormat: Text.PlainText
-									width: parent.width
-									text: dialog.selectedSubHost
-									color: Theme.text
-									font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
-									elide: Text.ElideRight
+								Icon {
+									id: subGlobeIcon
+									x: 0
+									anchors.verticalCenter: parent.verticalCenter
+									name: "globe"
+									size: 16
+									color: Theme.infoText
+								}
+
+								Item {
+									id: subUrlWrap
+									x: subGlobeIcon.width + 8
+									anchors.verticalCenter: parent.verticalCenter
+									width: Math.min(Math.ceil(subUrlLabel.implicitWidth),
+										Math.floor(subMainItem.hostSingleLineAvail >= 80
+											? subMainItem.hostSingleLineAvail
+											: Math.max(0, subMetaRow.width - subGlobeIcon.width - 8)))
+									height: subUrlLabel.implicitHeight
+
+									Text {
+										id: subUrlLabel
+										objectName: "configSubscriptionHostLabel"
+										textFormat: Text.PlainText
+										width: parent.width
+										text: dialog.selectedSubHost
+										color: Theme.text
+										font { family: Theme.monoFamily; pixelSize: Theme.smallFontSize }
+										elide: Text.ElideRight
+									}
 								}
 							}
 
-							Rectangle {
-								id: subScheduleBadge
-								anchors.verticalCenter: parent.verticalCenter
-								width: subScheduleLabel.implicitWidth + 12
-								height: 20
-								radius: 10
-								color: Theme.surface
-								border.color: Theme.border
+							Item {
+								width: subScheduleBadge.implicitWidth
+								height: subMainItem.metaLineHeight
 
-								Text {
-									id: subScheduleLabel
-									textFormat: Text.PlainText
-									anchors.centerIn: parent
-									text: dialog.subscriptionScheduleText
-									color: Theme.textMuted
-									font.pixelSize: Theme.microFontSize
+								Rectangle {
+									id: subScheduleBadge
+									anchors.verticalCenter: parent.verticalCenter
+									implicitWidth: Math.ceil(subScheduleLabel.implicitWidth + 12)
+									width: implicitWidth
+									height: 20
+									radius: 10
+									color: Theme.surface
+									border.color: Theme.border
+
+									Text {
+										id: subScheduleLabel
+										textFormat: Text.PlainText
+										anchors.centerIn: parent
+										text: dialog.subscriptionScheduleText
+										color: Theme.textMuted
+										font.pixelSize: Theme.microFontSize
+									}
 								}
 							}
 
 							Item {
 								id: subTimeWrap
-								visible: dialog.subscriptionTimestampText !== ""
-								anchors.verticalCenter: parent.verticalCenter
-								width: subTimeLabel.implicitWidth
-								height: subTimeLabel.implicitHeight
+								visible: subMainItem.showTimestamp
+								implicitWidth: Math.ceil(subTimeLabel.implicitWidth)
+								width: Math.min(implicitWidth, subMetaRow.width)
+								height: subMainItem.metaLineHeight
 
 								Text {
 									id: subTimeLabel
+									anchors.verticalCenter: parent.verticalCenter
+									width: parent.width
 									textFormat: Text.PlainText
 									text: dialog.subscriptionTimestampText
 									color: Theme.textMuted
 									font.pixelSize: Theme.smallFontSize
+									elide: Text.ElideRight
 								}
 
 								HoverHandler { id: subTimeHover }
@@ -1932,79 +1979,103 @@ FocusScope {
 							}
 						}
 
-						Row {
-							id: subActionsRow
-							anchors { right: parent.right; verticalCenter: parent.verticalCenter }
+						Flow {
+							id: subActionsFlow
+							width: Math.min(subMainItem.width, subMainItem.actionsNaturalWidth)
+							x: Math.max(0, subMainItem.width - width)
+							y: subMainItem.stackActions
+								? (subMetaRow.implicitHeight + 6)
+								: Math.round((subMainItem.height - implicitHeight) / 2)
 							spacing: 6
 
-							CompactActionButton {
-								objectName: "configSubscriptionEditButton"
-								iconName: "pencil"
-								text: qsTr("Edit")
-								enabled: !dialog.editor.busy
-								onClicked: dialog.guardOrRun({ type: "subscribe" })
+							Flow {
+								id: subResetGroup
+								width: Math.min(subMainItem.resetGroupNaturalWidth, subActionsFlow.width)
+								spacing: 6
+
+								CompactActionButton {
+									id: subChangesButton
+									objectName: "configSubscriptionChangesButton"
+									text: qsTr("Modified: %1").arg(dialog.changes.length)
+									active: dialog.showChanges
+									enabled: dialog.changes.length > 0
+									onClicked: dialog.showChanges = !dialog.showChanges
+								}
+								CompactActionButton {
+									id: subResetAllButton
+									objectName: "configResetAllButton"
+									visible: subMainItem.showResetAll
+									text: qsTr("Reset all")
+									enabled: dialog.canReset && (dialog.changes.length > 0 || dialog.effectiveDirty)
+									onClicked: dialog.requestReset({}, true)
+								}
+								CompactActionButton {
+									id: subUndoResetButton
+									objectName: "configUndoResetButton"
+									text: qsTr("Undo")
+									visible: subMainItem.showUndoReset
+									enabled: dialog.canReset
+									onClicked: dialog.undoReset(false)
+								}
+								CompactActionButton {
+									id: subRedoResetButton
+									objectName: "configRedoResetButton"
+									text: qsTr("Redo")
+									visible: subMainItem.showRedoReset
+									enabled: dialog.canReset
+									onClicked: dialog.undoReset(true)
+								}
 							}
 
-							CompactActionButton {
-								objectName: "configSubscriptionUnlinkButton"
-								danger: true
-								text: qsTr("Unlink")
-								enabled: !dialog.editor.busy
-								onClicked: dialog.guardOrRun({ type: "unlinkSubscription", file: dialog.editor.selectedFile })
+							Flow {
+								id: subEditGroup
+								width: Math.min(subMainItem.editGroupNaturalWidth, subActionsFlow.width)
+								spacing: 6
+
+								CompactActionButton {
+									id: subEditButton
+									objectName: "configSubscriptionEditButton"
+									iconName: "pencil"
+									text: qsTr("Edit")
+									enabled: !dialog.editor.busy
+									onClicked: dialog.guardOrRun({ type: "subscribe" })
+								}
+
+								CompactActionButton {
+									id: subUnlinkButton
+									objectName: "configSubscriptionUnlinkButton"
+									danger: true
+									text: qsTr("Unlink")
+									enabled: !dialog.editor.busy
+									onClicked: dialog.guardOrRun({ type: "unlinkSubscription", file: dialog.editor.selectedFile })
+								}
 							}
 						}
 					}
 
 					Flow {
+						id: subConfirmResetFlow
+						visible: dialog.confirmingReset
 						width: parent.width
 						spacing: 6
 
-						CompactActionButton {
-							objectName: "configSubscriptionChangesButton"
-							text: qsTr("Modified: %1").arg(dialog.changes.length)
-							active: dialog.showChanges
-							enabled: dialog.changes.length > 0
-							onClicked: dialog.showChanges = !dialog.showChanges
-						}
-						CompactActionButton {
-							objectName: "configResetAllButton"
-							visible: !dialog.confirmingReset
-							text: qsTr("Reset all")
-							enabled: dialog.canReset && (dialog.changes.length > 0 || dialog.effectiveDirty)
-							onClicked: dialog.requestReset({}, true)
-						}
-						CompactActionButton {
-							objectName: "configUndoResetButton"
-							text: qsTr("Undo")
-							visible: dialog.editor.canUndoReset && !dialog.confirmingReset
-							enabled: dialog.canReset
-							onClicked: dialog.undoReset(false)
-						}
-						CompactActionButton {
-							objectName: "configRedoResetButton"
-							text: qsTr("Redo")
-							visible: dialog.editor.canRedoReset && !dialog.confirmingReset
-							enabled: dialog.canReset
-							onClicked: dialog.undoReset(true)
-						}
 						Text {
-							visible: dialog.confirmingReset
 							textFormat: Text.PlainText
 							text: qsTr("Replace the whole draft with the latest upstream version?")
 							color: Theme.text
 							font.pixelSize: Theme.smallFontSize
 							width: Math.min(implicitWidth, parent.width)
+							height: Math.max(28, implicitHeight)
+							verticalAlignment: Text.AlignVCenter
 							wrapMode: Text.Wrap
 						}
 						CompactActionButton {
 							objectName: "configConfirmResetAllButton"
-							visible: dialog.confirmingReset
 							text: qsTr("Reset all")
 							enabled: dialog.canReset
 							onClicked: dialog.requestReset({}, true)
 						}
 						CompactActionButton {
-							visible: dialog.confirmingReset
 							text: qsTr("Cancel")
 							onClicked: dialog.confirmingReset = false
 						}
