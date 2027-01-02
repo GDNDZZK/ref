@@ -2,14 +2,27 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import type { ExportImage, ImageAction } from '../composables/imageExport.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import type { CodeBlock as CodeBlockModel } from '../model/blocks.ts'
 import { useSettingsStore } from '../stores/settings.ts'
+import { colors } from '../theme/generated/theme.ts'
 import BlockView from './BlockView.vue'
 import CodeBlock from './CodeBlock.vue'
 import DiagramCard from './DiagramCard.vue'
 import RichContent from './RichContent.vue'
 import SvgBlock from './SvgBlock.vue'
+
+const exportImageSpy = vi.hoisted(() => vi.fn())
+
+vi.mock('../composables/imageExport.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../composables/imageExport.ts')>()
+  return {
+    ...actual,
+    exportImage: (image: ExportImage, action: ImageAction, signal: AbortSignal) =>
+      exportImageSpy(image, action, signal),
+  }
+})
 
 const TRIAL_MAX_MS = 2000
 
@@ -70,6 +83,8 @@ function mountSvgBlock(block: CodeBlockModel): VueWrapper {
 
 beforeEach(() => {
   localStorage.clear()
+  exportImageSpy.mockReset()
+  exportImageSpy.mockResolvedValue(undefined)
   setActivePinia(createPinia())
   stubMatchMedia(false)
   createdUrls = []
@@ -372,5 +387,74 @@ describe('SvgBlock', () => {
     blockWrapper.unmount()
     richWrapper.unmount()
     expect(revokedUrls).toHaveLength(createdUrls.length)
+  })
+
+  it('opens 3-item diagram menu only after load, exports active backdrop, and resets on toggle', async () => {
+    const wrapper = mountSvgBlock(makeBlock())
+    const btn = wrapper.get('button.diagram-button').element
+    const img = wrapper.get('img.diagram')
+
+    // Before image load, right-click does not open menu.
+    const beforeLoad = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    btn.dispatchEvent(beforeLoad)
+    await nextTick()
+    expect(beforeLoad.defaultPrevented).toBe(false)
+    expect(document.body.querySelector('.menu')).toBeNull()
+
+    // After load, right-click opens 3-item menu with light backdrop and sanitized SVG.
+    await img.trigger('load')
+    const openMenu = new MouseEvent('contextmenu', {
+      clientX: 60,
+      clientY: 70,
+      bubbles: true,
+      cancelable: true,
+    })
+    btn.dispatchEvent(openMenu)
+    await nextTick()
+    expect(openMenu.defaultPrevented).toBe(true)
+    const buttons = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
+    expect(buttons).toHaveLength(3)
+    buttons[1]!.click()
+    await nextTick()
+    expect(exportImageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 'svg',
+        width: 160,
+        height: 80,
+        background: colors.light.background,
+      }),
+      'png',
+      expect.any(AbortSignal),
+    )
+    const firstExport = exportImageSpy.mock.calls[0]![0] as Extract<ExportImage, { kind: 'svg' }>
+    expect(firstExport.svg).not.toContain('original comment')
+
+    // Switching backdrop closes any open menu and updates subsequent export background.
+    btn.dispatchEvent(
+      new MouseEvent('contextmenu', { clientX: 60, clientY: 70, bubbles: true, cancelable: true }),
+    )
+    await nextTick()
+    expect(document.body.querySelector('.menu')).not.toBeNull()
+    await wrapper.get('button.backdrop-toggle').trigger('click')
+    await nextTick()
+    expect(document.body.querySelector('.menu')).toBeNull()
+
+    exportImageSpy.mockClear()
+    btn.dispatchEvent(
+      new MouseEvent('contextmenu', { clientX: 60, clientY: 70, bubbles: true, cancelable: true }),
+    )
+    await nextTick()
+    const darkButtons = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
+    darkButtons[2]!.click()
+    await nextTick()
+    expect(exportImageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'svg', background: colors.dark.background }),
+      'svg',
+      expect.any(AbortSignal),
+    )
+    // Component Blob URL stays intact until unmount.
+    expect(revokedUrls).toEqual([])
+    wrapper.unmount()
+    expect(revokedUrls).toEqual(['blob:svg-test-1'])
   })
 })

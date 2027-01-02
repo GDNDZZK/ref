@@ -4,9 +4,11 @@ import { useI18n } from 'vue-i18n'
 import { paneVisibleKey, useChatSession } from '../composables/chatSessionContext.ts'
 import { previewErrorKey, useImageLightbox } from '../composables/imageLightboxContext.ts'
 import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
+import { useImageMenu } from '../composables/useImageMenu.ts'
 import { safeLink, type PreviewAnchor } from '../markdown/markdown.ts'
 import type { ImageRef } from '../model/blocks.ts'
 import { motion } from '../theme/generated/motion.ts'
+import ContextMenu from './ContextMenu.vue'
 import { THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH } from './toolLimits.ts'
 
 const props = defineProps<{ image: ImageRef; anchor: PreviewAnchor }>()
@@ -16,6 +18,12 @@ const generation = session.previewGeneration
 const lightbox = useImageLightbox()
 const { t } = useI18n()
 const { copied, copy } = useCopyFeedback(() => navigator.clipboard.writeText(props.anchor.src), motion.slow)
+const {
+  menu: imageMenu,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
 const root = useTemplateRef<HTMLElement>('root')
 const alt = computed(() => props.anchor.alt || t('chat.preview.image'))
 const source = computed(() => {
@@ -61,10 +69,37 @@ function activate(): void {
   else if (error.value) void loadPreview(true)
 }
 
+function onImageMenu(event: MouseEvent): void {
+  const id = props.image.id
+  const currentUrl = url.value
+  if (!id || !currentUrl || !exposed.value || !paneVisible.value || document.hidden) return
+  if (session.previewGeneration !== generation) return
+  const revision = session.imageRevision(id)
+  const isCurrent = (): boolean =>
+    exposed.value &&
+    paneVisible.value &&
+    !document.hidden &&
+    session.previewGeneration === generation &&
+    props.image.id === id &&
+    session.imageRevision(id) === revision &&
+    ready.value &&
+    session.previewUrl(id) === currentUrl
+  openImageMenu(
+    event,
+    {
+      kind: 'bitmap',
+      name: props.image.name ?? undefined,
+      read: (signal) => session.readImageForExport(id, currentUrl, signal),
+    },
+    isCurrent,
+  )
+}
+
 function decodeFailed(event: Event): void {
   if (!exposed.value || !paneVisible.value || document.hidden) return
   const image = event.target as HTMLImageElement
   if (image.isConnected && image.src === url.value) {
+    cancelImageMenu()
     if (session.previewDecodeFailed(props.image.id!, image.src, generation, true)) {
       void loadPreview(true)
     }
@@ -78,6 +113,7 @@ function observe(): void {
   observer?.disconnect()
   observer = undefined
   if (!paneVisible.value || document.hidden || !root.value) {
+    cancelImageMenu()
     request?.abort()
     request = undefined
     ready.value = false
@@ -102,11 +138,13 @@ watch(
     request = undefined
     const unchanged = image.id === previous.id && revision === oldRevision
     if (!unchanged) {
+      cancelImageMenu()
       ready.value = false
       failure.value = ''
       if (image.id === previous.id && oldRevision > 0 && revision === 0) return
     }
     if (!shown) {
+      cancelImageMenu()
       if (!paneVisible.value || document.hidden || !ready.value || !session.previewUrl(image.id!)) {
         ready.value = false
         failure.value = ''
@@ -124,12 +162,18 @@ watch(
   },
 )
 
+watch(
+  () => session.previewGeneration,
+  () => cancelImageMenu(),
+)
+
 onMounted(() => {
   observe()
   document.addEventListener('visibilitychange', observe)
 })
 
 onBeforeUnmount(() => {
+  cancelImageMenu()
   document.removeEventListener('visibilitychange', observe)
   request?.abort()
   observer?.disconnect()
@@ -146,6 +190,7 @@ onBeforeUnmount(() => {
       :aria-disabled="!url && !error"
       :tabindex="url || error ? 0 : -1"
       @click="activate"
+      @contextmenu="onImageMenu"
     >
       <template v-if="url">
         <img :key="url" :src="url" :alt="alt" @error="decodeFailed" />
@@ -173,6 +218,13 @@ onBeforeUnmount(() => {
         {{ t('chat.preview.link') }}
       </a>
     </span>
+    <ContextMenu
+      v-if="imageMenu"
+      :x="imageMenu.x"
+      :y="imageMenu.y"
+      :items="imageMenu.items"
+      @close="closeImageMenu"
+    />
   </span>
 </template>
 

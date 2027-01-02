@@ -3,15 +3,19 @@
 // Read fresh from disk on every open and retry; never cached.
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { useI18n } from 'vue-i18n'
+import type { ExportImage } from '../../composables/imageExport.ts'
+import { useImageMenu } from '../../composables/useImageMenu.ts'
 import { describeError } from '../../errorMessage.ts'
 import type { CodeBlock as CodeBlockModel } from '../../model/blocks.ts'
 import { formatBytes } from '../../model/format.ts'
+import { localImageReader } from '../../model/imagePreviews.ts'
 import type { GoalFileContent } from '../../proto/generated'
 import { useDialogsStore } from '../../stores/dialogs.ts'
 import { useWorkspaceStore } from '../../stores/workspace.ts'
 import CodeBlock from '../CodeBlock.vue'
+import ContextMenu from '../ContextMenu.vue'
 import DialogButton from '../DialogButton.vue'
-import ImageLightbox from '../ImageLightbox.vue'
+import ImageLightbox, { type LightboxItem } from '../ImageLightbox.vue'
 import ModalDialog from '../ModalDialog.vue'
 import RichContent from '../RichContent.vue'
 
@@ -48,9 +52,16 @@ const isMarkdown = computed(() => MARKDOWN_EXTENSIONS.has(extension.value))
 const phase = ref<Phase>('loading')
 const error = ref('')
 const file = shallowRef<GoalFileContent | undefined>(undefined)
+const imageLoaded = ref(false)
 const imageFailed = ref(false)
 const lightboxOpen = ref(false)
 const lightboxEverOpened = ref(false)
+const {
+  menu: imageMenu,
+  open: openImageMenu,
+  close: closeImageMenu,
+  cancel: cancelImageMenu,
+} = useImageMenu()
 
 let attempt = 0
 let unmounted = false
@@ -81,13 +92,38 @@ const caption = computed(() => {
   return t('goal.file.onDisk', { size: formatBytes(current.bytes) })
 })
 
+const imageExport = computed<ExportImage | undefined>(() => {
+  const current = file.value
+  if (phase.value !== 'ready' || !current || current.type !== 'image' || imageFailed.value) return undefined
+  const { mime, data } = current.image
+  if (!mime || !data) return undefined
+  return {
+    kind: 'bitmap',
+    name: fileName.value,
+    read: localImageReader({ mime, data }),
+  }
+})
+
+const lightboxImages = computed<readonly LightboxItem[]>(() => {
+  if (!dataUrl.value || !imageExport.value) return []
+  return [
+    {
+      url: dataUrl.value,
+      caption: fileName.value,
+      exportImage: imageExport.value,
+    },
+  ]
+})
+
 async function load(): Promise<void> {
   const mine = ++attempt
   phase.value = 'loading'
   error.value = ''
   file.value = undefined
+  imageLoaded.value = false
   imageFailed.value = false
   lightboxOpen.value = false
+  cancelImageMenu()
   try {
     const loaded = await workspace.chat(props.sessionId).goalFile(props.messageId, props.callId, props.path)
     if (unmounted || mine !== attempt) return
@@ -102,15 +138,44 @@ async function load(): Promise<void> {
 
 function openLightbox(): void {
   if (!dataUrl.value || imageFailed.value) return
+  cancelImageMenu()
   lightboxEverOpened.value = true
   lightboxOpen.value = true
 }
 
+function onImageLoad(): void {
+  if (file.value?.type === 'image' && !imageFailed.value) {
+    imageLoaded.value = true
+  }
+}
+
 function onImageError(): void {
+  imageLoaded.value = false
   imageFailed.value = true
   lightboxOpen.value = false
+  cancelImageMenu()
   error.value = t('goal.file.imageDecodeFailed')
   phase.value = 'error'
+}
+
+function onImageMenu(event: MouseEvent): void {
+  const currentFile = file.value
+  const descriptor = imageExport.value
+  if (!currentFile || currentFile.type !== 'image' || !descriptor) return
+  const img = (event.currentTarget as HTMLElement | null)?.querySelector('img')
+  const ready = imageLoaded.value || Boolean(img?.complete && img.naturalWidth > 0)
+  if (!ready) return
+  const currentAttempt = attempt
+  openImageMenu(
+    event,
+    descriptor,
+    () =>
+      !unmounted &&
+      attempt === currentAttempt &&
+      phase.value === 'ready' &&
+      !imageFailed.value &&
+      file.value === currentFile,
+  )
 }
 
 onMounted(() => {
@@ -119,6 +184,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  cancelImageMenu()
 })
 </script>
 
@@ -148,8 +214,9 @@ onBeforeUnmount(() => {
           class="image-button"
           :aria-label="t('goal.file.openImage', { name: fileName })"
           @click="openLightbox"
+          @contextmenu="onImageMenu"
         >
-          <img class="image" :src="dataUrl" :alt="fileName" @error="onImageError" />
+          <img class="image" :src="dataUrl" :alt="fileName" @load="onImageLoad" @error="onImageError" />
         </button>
       </template>
     </div>
@@ -157,9 +224,15 @@ onBeforeUnmount(() => {
     <ImageLightbox
       v-if="lightboxEverOpened"
       :open="lightboxOpen"
-      :url="dataUrl"
-      :caption="fileName"
+      :images="lightboxImages"
       @close="lightboxOpen = false"
+    />
+    <ContextMenu
+      v-if="imageMenu"
+      :x="imageMenu.x"
+      :y="imageMenu.y"
+      :items="imageMenu.items"
+      @close="closeImageMenu"
     />
 
     <template #footer>

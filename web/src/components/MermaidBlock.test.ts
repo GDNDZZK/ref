@@ -2,14 +2,26 @@ import { mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import type { ExportImage, ImageAction } from '../composables/imageExport.ts'
 import { createAppI18n } from '../i18n/index.ts'
 import { mermaidCache } from '../mermaid/render.ts'
 import type { CodeBlock } from '../model/blocks.ts'
 import { useSettingsStore } from '../stores/settings.ts'
+import { colors } from '../theme/generated/theme.ts'
 import MermaidBlock from './MermaidBlock.vue'
 
 const TRIAL_MAX_MS = 2000
 const renderMermaidSvgSpy = vi.hoisted(() => vi.fn())
+const exportImageSpy = vi.hoisted(() => vi.fn())
+
+vi.mock('../composables/imageExport.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../composables/imageExport.ts')>()
+  return {
+    ...actual,
+    exportImage: (image: ExportImage, action: ImageAction, signal: AbortSignal) =>
+      exportImageSpy(image, action, signal),
+  }
+})
 
 vi.mock('../mermaid/render.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../mermaid/render.ts')>()
@@ -68,6 +80,8 @@ beforeEach(() => {
   localStorage.clear()
   mermaidCache.clear()
   renderMermaidSvgSpy.mockClear()
+  exportImageSpy.mockReset()
+  exportImageSpy.mockResolvedValue(undefined)
   setActivePinia(createPinia())
   stubMatchMedia(false)
 })
@@ -328,6 +342,60 @@ describe('MermaidBlock', () => {
       'flowchart TD\n  A[Start] --> B[End]\n  B --> D[Next]',
       expect.any(Object),
       { cache: false },
+    )
+  })
+
+  it('exports Mermaid diagrams from card and lightbox using the rendered frame background', async () => {
+    vi.useFakeTimers()
+    const wrapper = mountMermaidBlock(
+      makeBlock({ streaming: true, text: 'flowchart TD\n  A[Start] --> B[End]\n  B --> ' }),
+    )
+    vi.advanceTimersByTime(TRIAL_MAX_MS)
+    await nextTick()
+
+    const img = wrapper.get('img.diagram')
+    await img.trigger('load')
+
+    // Switching theme before the next trial succeeds must keep the light background of the displayed frame.
+    const settings = useSettingsStore()
+    settings.update((draft) => {
+      draft.theme = 'dark'
+    })
+    await nextTick()
+
+    const btn = wrapper.get('button.diagram-button').element
+    const ctx = new MouseEvent('contextmenu', { clientX: 50, clientY: 60, bubbles: true, cancelable: true })
+    btn.dispatchEvent(ctx)
+    await nextTick()
+    expect(ctx.defaultPrevented).toBe(true)
+    const items = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
+    expect(items).toHaveLength(3)
+    items[2]!.click()
+    await nextTick()
+    expect(exportImageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'mermaid', background: colors.light.background }),
+      'svg',
+      expect.any(AbortSignal),
+    )
+
+    // Opening lightbox passes the same diagram export descriptor.
+    exportImageSpy.mockClear()
+    await wrapper.get('button.diagram-button').trigger('click')
+    await nextTick()
+    const lbPic = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+    lbPic.dispatchEvent(new Event('load'))
+    lbPic.dispatchEvent(
+      new MouseEvent('contextmenu', { clientX: 90, clientY: 100, bubbles: true, cancelable: true }),
+    )
+    await nextTick()
+    const lbItems = document.body.querySelectorAll<HTMLButtonElement>('.menu button[role="menuitem"]')
+    expect(lbItems).toHaveLength(3)
+    lbItems[1]!.click()
+    await nextTick()
+    expect(exportImageSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'mermaid', background: colors.light.background }),
+      'png',
+      expect.any(AbortSignal),
     )
   })
 })

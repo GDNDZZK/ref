@@ -12,7 +12,7 @@ import { fileUriToPath, parseFileUris } from '../composer/sessionComposer.ts'
 import type { SessionComposer } from '../composer/sessionComposer.ts'
 import type { ChatSession } from '../model/chatSession.ts'
 import { hasComposerTokens, splitComposerTokens } from '../model/composerTokens.ts'
-import { prefersReducedMotion } from '../motion/reducedMotion.ts'
+import { localImageReader } from '../model/imagePreviews.ts'
 import { useCommandsStore } from '../stores/commands.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useDialogsStore } from '../stores/dialogs.ts'
@@ -82,10 +82,18 @@ const placeholder = computed(() => {
 const lightboxEverOpened = ref(false)
 const lightboxIndex = ref(-1)
 const lightboxImages = computed<LightboxItem[]>(() =>
-  draft.value.attachments.map((attachment) => ({
-    url: dataUrl(attachment.image),
-    caption: attachment.name ?? attachment.token,
-  })),
+  draft.value.attachments.map((attachment) => {
+    const { mime, data } = attachment.image
+    return {
+      url: dataUrl(attachment.image),
+      caption: attachment.name ?? attachment.token,
+      exportImage: {
+        kind: 'bitmap',
+        name: attachment.name,
+        read: localImageReader({ mime, data }),
+      },
+    }
+  }),
 )
 
 function openAttachmentPreview(index: number): void {
