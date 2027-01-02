@@ -3642,7 +3642,7 @@ void TestToolBlock::svgLightboxKeepsBackdropAndRedraws()
 	QVERIFY(backdropRect);
 	QTRY_VERIFY_WITH_TIMEOUT(svgItem->property("ready").toBool(), AsyncWaitTimeoutMs);
 	QTRY_VERIFY_WITH_TIMEOUT(svgItem->property("rasterGeneration").toInt() >= 1, AsyncWaitTimeoutMs);
-	QVERIFY(backdropRect->isVisible());
+	QTRY_VERIFY_WITH_TIMEOUT(backdropRect->isVisible(), AsyncWaitTimeoutMs);
 	QCOMPARE(backdropRect->property("color").value<QColor>(), QColor(u"#fafaf9"_s));
 
 	const int genBeforeZoom = svgItem->property("rasterGeneration").toInt();

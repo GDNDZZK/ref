@@ -290,8 +290,16 @@ const RE_XML_NAME = /^[A-Za-z_][A-Za-z0-9_.:-]*$/
 const RE_URL_FRAGMENT = /^url\(\s*#([A-Za-z_][A-Za-z0-9_.:-]{0,127})\s*\)$/
 const RE_TRANSFORM_OP = /([a-zA-Z]{1,16})\s*\(([^()]*)\)/y
 const RE_TRANSFORM_SEP = /\s*(?:,\s*)?/y
-const RE_FONT_SHORTHAND =
-  /^(?:(normal|italic|oblique)\s+)?(?:(normal|bold|[1-9]00)\s+)?(\d+(?:\.\d+)?)px(?:\s*\/\s*(?:normal|\d+(?:\.\d+)?(?:px)?))?\s+(.+)$/i
+const RE_FONT_SHORTHAND = new RegExp(
+  [
+    '^(?:(normal|italic|oblique)\\s+)?',
+    '(?:(normal|bold|[1-9]00)\\s+)?',
+    '(\\d+(?:\\.\\d+)?)px',
+    '(?:\\s*/\\s*(?:normal|\\d+(?:\\.\\d+)?(?:px)?))?',
+    '\\s+(.+)$',
+  ].join(''),
+  'i',
+)
 const RE_FORBIDDEN_STREAMING = /<!(?:DOCTYPE|ENTITY)\b|<\?xml-stylesheet\b/i
 
 const FILL_RULES = new Set(['nonzero', 'evenodd'])
@@ -970,7 +978,10 @@ function validateSimplePresentationProp(name: string, raw: string): string | und
   if (name === 'font-family') return sanitizeFontFamily(trimmed)
   if (name === 'font-size') return parseFontSize(trimmed)
   if (name === 'font-weight') return parseFontWeight(trimmed)
-  if (name === 'font-style') return FONT_STYLES.has(trimmed.toLowerCase()) ? trimmed.toLowerCase() : undefined
+  if (name === 'font-style') {
+    const lower = trimmed.toLowerCase()
+    return FONT_STYLES.has(lower) ? lower : undefined
+  }
   if (name === 'text-anchor') return TEXT_ANCHORS.has(trimmed) ? trimmed : undefined
   if (name === 'dominant-baseline') return DOMINANT_BASELINES.has(trimmed) ? trimmed : undefined
   return undefined
@@ -1687,7 +1698,8 @@ function resolveElementPresentation(el: Element, ctx: ValidationContext): Map<st
   }
 
   // 2. Matching <style> rules sorted by (specificity, order)
-  const classList = new Set((el.getAttribute('class') ?? '').trim().split(/\s+/).filter(Boolean))
+  const rawClass = el.getAttribute('class') ?? ''
+  const classList = new Set(rawClass.trim().split(/\s+/).filter(Boolean))
   const matched = ctx.rules
     .filter((rule) => {
       if (rule.tag !== undefined && rule.tag !== tag) return false
