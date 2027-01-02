@@ -906,6 +906,54 @@ export class ChatSession {
     return this.previews.retainViewer(id, signal)
   }
 
+  async readImageForExport(id: string, url: string, signal: AbortSignal): Promise<Blob> {
+    const abortReason = (): unknown => signal.reason ?? new DOMException('Aborted', 'AbortError')
+    if (signal.aborted) throw abortReason()
+    if (this.disposed || !url) throw new RefError('Image expired', 'preview_unbound')
+
+    const match = MARKDOWN_IMAGE_ID.exec(id)
+    const isPreview = match !== null
+    const cache = isPreview ? this.previews : this.images
+    const generation = isPreview ? this.previewGeneration : this.imageGeneration
+    const revision = this.imageRevision(id)
+
+    const isStillAuthorized = (): boolean => {
+      if (this.disposed) return false
+      if (this.imageRevision(id) !== revision) return false
+      if (isPreview) {
+        const mid = match[1]!
+        const partIndex = Number(match[2])
+        return (
+          this.previewGeneration === generation &&
+          this.previewsEnabled &&
+          Boolean(this.messageImages.get(mid)?.has(id)) &&
+          this.transcript.previewText(mid, partIndex) !== undefined
+        )
+      }
+      return this.imageGeneration === generation && this.storedImagesEnabled && this.storedImageBound(id)
+    }
+
+    const viewer = new AbortController()
+    const onAbort = () => viewer.abort(abortReason())
+    signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      const retained = isPreview
+        ? this.retainPreviewImage(id, viewer.signal)
+        : this.retainStoredImage(id, viewer.signal)
+      if (!retained) throw new RefError('Image expired', 'preview_unbound')
+      if (cache.url(id) !== url) throw new RefError('Image expired', 'preview_unbound')
+      const blob = await cache.readOriginal(id, url, viewer.signal)
+      if (signal.aborted) throw abortReason()
+      if (!isStillAuthorized() || cache.url(id) !== url) {
+        throw new RefError('Image expired', 'preview_unbound')
+      }
+      return blob
+    } finally {
+      signal.removeEventListener('abort', onAbort)
+      viewer.abort()
+    }
+  }
+
   // New viewers always go through load, even if a mounted node still has a URL.
   imageUrl(imageId: string, retry = false, signal?: AbortSignal): Promise<string> {
     const match = MARKDOWN_IMAGE_ID.exec(imageId)
