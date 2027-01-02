@@ -77,7 +77,10 @@
     "showFormula": "公式",
     "showSource": "源码",
     "mermaidError": "图表渲染失败",
-    "mathError": "公式渲染失败"
+    "mathError": "公式渲染失败",
+    "lightBackground": "浅底",
+    "darkBackground": "深底",
+    "svgError": "SVG 预览失败"
   },
   "tool": {
     "input": "输入",

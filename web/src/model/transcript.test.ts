@@ -117,6 +117,48 @@ describe('Transcript: loading', () => {
       text: 'a = 1',
     })
   })
+
+  it('distinguishes explicit SVG fence closure from message finish', () => {
+    const { transcript } = setup()
+    transcript.load(snapshot([userMessage('u1', 'draw')], { info: info({ status: { state: 'busy' } }) }))
+    transcript.flush(0)
+    transcript.apply({ type: 'message', message: assistantMessage('a1', [textPart('')]) }, 0)
+    transcript.apply(textDelta('a1', 0, '```SVG\n<svg viewBox="0 0 10 10"><rect width="5" height="5"/>'), 0)
+    transcript.flush(LATER)
+    expect(transcript.blocks.find((b) => b.kind === 'code')).toMatchObject({
+      language: 'SVG',
+      streaming: true,
+      fenceClosed: false,
+    })
+
+    // Closing fence closes the SVG block even while the assistant keeps streaming prose after it.
+    transcript.apply(textDelta('a1', 0, '</svg>\n```\nStill writing...'), LATER)
+    transcript.flush(LATER * 2)
+    expect(transcript.blocks.find((b) => b.kind === 'code')).toMatchObject({
+      language: 'SVG',
+      streaming: false,
+      fenceClosed: true,
+    })
+    // Unclosed SVG fence in a finished/truncated message has streaming: false and fenceClosed: false.
+    const closedFences = [
+      '~~~svg\r\n<svg viewBox="0 0 10 10"/>\r\n~~~',
+      '',
+      '````svg\n```\n<svg viewBox="0 0 10 10"/>\n````',
+    ].join('\r\n')
+    transcript.load(
+      snapshot([
+        userMessage('u2', 'replay'),
+        assistantMessage('a2', [textPart(closedFences)], { time_end: 1 }),
+        assistantMessage('a3', [textPart('```svg\n<svg viewBox="0 0 10 10"></svg>')], { time_end: 2 }),
+      ]),
+    )
+    transcript.flush(0)
+    const codeBlocks = transcript.blocks.filter((b) => b.kind === 'code')
+    expect(codeBlocks).toHaveLength(3)
+    expect(codeBlocks[0]).toMatchObject({ language: 'svg', streaming: false, fenceClosed: true })
+    expect(codeBlocks[1]).toMatchObject({ language: 'svg', streaming: false, fenceClosed: true })
+    expect(codeBlocks[2]).toMatchObject({ language: 'svg', streaming: false, fenceClosed: false })
+  })
   it('puts a divider before every prompt but the first, and before the first when older rows exist', () => {
     const { transcript } = setup()
     transcript.load(

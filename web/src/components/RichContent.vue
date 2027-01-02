@@ -7,11 +7,12 @@ import type {
   MarkdownBlock as MarkdownBlockModel,
   MathBlock as MathBlockModel,
 } from '../model/blocks.ts'
-import { isMermaidLanguage, splitRichSegments } from '../model/richSegments.ts'
+import { isMermaidLanguage, isSvgLanguage, splitRichSegments } from '../model/richSegments.ts'
 import CodeBlock from './CodeBlock.vue'
 import MarkdownBlock from './MarkdownBlock.vue'
 import MathBlock from './MathBlock.vue'
 import MermaidBlock from './MermaidBlock.vue'
+import SvgBlock from './SvgBlock.vue'
 const props = withDefaults(
   defineProps<{
     text: string
@@ -36,7 +37,9 @@ const blocks = computed<RichBlock[]>(() =>
       stale: props.stale,
       text: segment.text,
     }
-    if (segment.kind === 'code') return { ...base, kind: 'code', language: segment.language }
+    if (segment.kind === 'code') {
+      return { ...base, kind: 'code', language: segment.language, fenceClosed: segment.closed === true }
+    }
     if (segment.kind === 'math') return { ...base, kind: 'math' }
     return { ...base, kind: 'markdown' }
   }),
@@ -49,6 +52,7 @@ const blocks = computed<RichBlock[]>(() =>
       <MarkdownBlock v-if="block.kind === 'markdown'" :block="block" />
       <MathBlock v-else-if="block.kind === 'math'" :block="block" />
       <MermaidBlock v-else-if="isMermaidLanguage(block.language)" :block="block" />
+      <SvgBlock v-else-if="isSvgLanguage(block.language)" :block="block" />
       <CodeBlock v-else :block="block" />
     </template>
   </div>

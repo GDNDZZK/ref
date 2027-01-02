@@ -77,7 +77,10 @@
     "showFormula": "Formula",
     "showSource": "Source",
     "mermaidError": "Failed to render diagram",
-    "mathError": "Failed to render formula"
+    "mathError": "Failed to render formula",
+    "lightBackground": "Light background",
+    "darkBackground": "Dark background",
+    "svgError": "Failed to preview SVG"
   },
   "tool": {
     "input": "Input",

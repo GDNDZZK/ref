@@ -11,6 +11,7 @@ import CodeBlock from '../CodeBlock.vue'
 import ImageLightbox from '../ImageLightbox.vue'
 import MermaidBlock from '../MermaidBlock.vue'
 import RichContent from '../RichContent.vue'
+import SvgBlock from '../SvgBlock.vue'
 import GoalFileDialog from './GoalFileDialog.vue'
 
 const PNG_1X1_B64 =
@@ -68,6 +69,10 @@ describe('GoalFileDialog', () => {
       'flowchart TD',
       '  A --> B',
       '```',
+      '',
+      '```svg',
+      '<svg viewBox="0 0 80 40"><rect width="80" height="40" fill="#325aaf"/></svg>',
+      '```',
     ].join('\n')
     const goalFile = vi.fn().mockResolvedValue({
       type: 'text',
@@ -88,6 +93,28 @@ describe('GoalFileDialog', () => {
     expect(wrapper.findComponent(RichContent).exists()).toBe(true)
     expect(wrapper.find('table').exists()).toBe(true)
     expect(wrapper.findComponent(MermaidBlock).exists()).toBe(true)
+    expect(wrapper.findComponent(SvgBlock).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps non-markdown .svg files as plain source in CodeBlock', async () => {
+    const rawSvg = '<svg viewBox="0 0 40 40"><rect width="40" height="40"/></svg>'
+    const goalFile = vi.fn().mockResolvedValue({
+      type: 'text',
+      path: '/repo/assets/logo.svg',
+      bytes: rawSvg.length,
+      text: rawSvg,
+    } satisfies GoalFileContent)
+
+    const { wrapper } = mountDialog('/repo/assets/logo.svg', goalFile)
+    await flushPromises()
+    await nextTick()
+
+    expect(wrapper.findComponent(SvgBlock).exists()).toBe(false)
+    const code = wrapper.findComponent(CodeBlock)
+    expect(code.exists()).toBe(true)
+    expect(code.props('block').language).toBe('svg')
+    expect(code.text()).toContain('<svg viewBox="0 0 40 40">')
     wrapper.unmount()
   })
 

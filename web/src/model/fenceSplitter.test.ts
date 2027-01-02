@@ -48,6 +48,9 @@ const cases: [string, string, string][] = [
   ['four spaces is not a fence', '    ```\nx', '    ```\nx'],
   ['inline code is not a fence', '```a``` b', '```a``` b'],
   ['short run is not a fence', '``x`` y', '``x`` y'],
+  ['mixed-case svg with info', '```SvG title\n<svg/>\n```', '[SvG]<svg/>[/]'],
+  ['tilde svg fence without trailing lf', '~~~SVG\n<svg/>\n~~~', '[SVG]<svg/>[/]'],
+  ['four-backtick svg containing triple backticks', '````svg\n```\n<svg/>\n````', '[svg]```\n<svg/>[/]'],
 ]
 
 describe('FenceSplitter', () => {

@@ -2,21 +2,17 @@
 // A fenced mermaid block: renders a themed SVG diagram via pele with source toggle and lightbox zoom.
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { useCopyFeedback } from '../composables/useCopyFeedback.ts'
 import { useTheme } from '../composables/useTheme.ts'
 import { completeMermaidPrefix, renderMermaidSvg } from '../mermaid/render.ts'
 import type { MermaidRenderResult, MermaidThemeColors } from '../mermaid/render.ts'
 import type { CodeBlock } from '../model/blocks.ts'
 import { colors } from '../theme/generated/theme.ts'
-import Icon from './Icon.vue'
-import ImageLightbox from './ImageLightbox.vue'
-import TextButton from './TextButton.vue'
+import DiagramCard, { type DiagramImage } from './DiagramCard.vue'
 
 type MermaidRenderOk = Extract<MermaidRenderResult, { ok: true }>
 
 const props = defineProps<{ block: CodeBlock }>()
 
-const COPIED_SHOWN_MS = 1500
 const TRIAL_MIN_MS = 250
 const TRIAL_MAX_MS = 2000
 const ADAPTIVE_FACTOR = 4
@@ -25,14 +21,8 @@ const FONT_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, 'DejaVu Sans Mono',
 
 const { t } = useI18n()
 const { isDark } = useTheme()
-const { copied, copy } = useCopyFeedback(
-  () => navigator.clipboard.writeText(props.block.text),
-  COPIED_SHOWN_MS,
-)
 
 const manualSource = ref<boolean | null>(null)
-const lightboxOpen = ref(false)
-const lightboxEverOpened = ref(false)
 const lastValid = shallowRef<MermaidRenderOk | undefined>(undefined)
 
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -90,7 +80,6 @@ watch(
   () => props.block.key,
   () => {
     manualSource.value = null
-    lightboxOpen.value = false
     clearTrialTimer()
     lastValid.value = undefined
     lastTriedKey = ''
@@ -137,8 +126,21 @@ const diagramResult = computed<MermaidRenderOk | undefined>(() => {
   return rendered.value?.ok ? rendered.value : undefined
 })
 
+const diagram = computed<DiagramImage | undefined>(() => {
+  if (!diagramResult.value) return undefined
+  return {
+    url: diagramResult.value.dataUrl,
+    width: diagramResult.value.width,
+    height: diagramResult.value.height,
+  }
+})
+
 const renderError = computed(() =>
   !props.block.streaming && rendered.value && !rendered.value.ok ? rendered.value.error : undefined,
+)
+
+const errorText = computed(() =>
+  renderError.value ? `${t('code.mermaidError')}: ${renderError.value}` : undefined,
 )
 
 const canToggle = computed(
@@ -148,160 +150,16 @@ const canToggle = computed(
 function toggleView(): void {
   manualSource.value = !showingSource.value
 }
-
-function openLightbox(): void {
-  if (!diagramResult.value) return
-  lightboxEverOpened.value = true
-  lightboxOpen.value = true
-}
 </script>
 
 <template>
-  <div class="mermaid-block">
-    <div class="header">
-      <span class="language">{{ block.language || 'mermaid' }}</span>
-      <div class="actions">
-        <TextButton
-          v-if="canToggle"
-          class="view-toggle"
-          :label="showingSource ? t('code.showDiagram') : t('code.showSource')"
-          @click="toggleView"
-        />
-        <TextButton :label="copied ? t('code.copied') : t('code.copy')" @click="copy" />
-      </div>
-    </div>
-
-    <div v-if="diagramResult" class="diagram-container">
-      <button
-        type="button"
-        class="diagram-button"
-        :aria-label="block.language || 'mermaid'"
-        @click="openLightbox"
-      >
-        <img
-          class="diagram"
-          :src="diagramResult.dataUrl"
-          :width="diagramResult.width"
-          :height="diagramResult.height"
-          :alt="block.language || 'mermaid'"
-        />
-        <span class="hover"><Icon icon="maximize-20" /></span>
-      </button>
-    </div>
-    <template v-else>
-      <pre class="source">{{ block.text }}</pre>
-      <div v-if="renderError" class="error-banner" role="status">
-        {{ t('code.mermaidError') }}: {{ renderError }}
-      </div>
-    </template>
-
-    <ImageLightbox
-      v-if="lightboxEverOpened"
-      :open="lightboxOpen && diagramResult !== undefined"
-      :url="diagramResult?.dataUrl ?? ''"
-      :caption="block.language || 'mermaid'"
-      @close="lightboxOpen = false"
-    />
-  </div>
+  <DiagramCard
+    :block="block"
+    kind="mermaid"
+    :diagram="diagram"
+    :showing-source="showingSource"
+    :can-toggle="canToggle"
+    :error="errorText"
+    @toggle="toggleView"
+  />
 </template>
-
-<style scoped>
-.mermaid-block {
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--code-background);
-}
-
-.header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 34px;
-  padding: 0 8px 0 14px;
-}
-
-.language {
-  color: var(--text-muted);
-  font: var(--small-font-size) var(--font-mono);
-}
-
-.actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.diagram-container {
-  display: flex;
-  justify-content: center;
-  border-top: 1px solid var(--border);
-  background: var(--background);
-}
-
-.diagram-button {
-  position: relative;
-  display: flex;
-  justify-content: center;
-  width: 100%;
-  padding: 14px;
-  cursor: pointer;
-  line-height: 0;
-}
-
-.diagram-button::after {
-  position: absolute;
-  inset: 0;
-  background: rgb(0 0 0 / 0.12);
-  content: '';
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--motion-quick) var(--motion-ease);
-}
-
-.diagram-button .hover {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 1;
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-small);
-  background: rgb(0 0 0 / 0.52);
-  color: white;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--motion-quick) var(--motion-ease);
-}
-
-.diagram-button:hover::after,
-.diagram-button:hover .hover,
-.diagram-button:focus-visible .hover {
-  opacity: 1;
-}
-
-.diagram {
-  display: block;
-  max-width: 100%;
-  height: auto;
-}
-
-.source {
-  margin: 0;
-  padding: 0 14px 12px;
-  font: var(--code-font-size) / 1.45 var(--font-mono);
-  white-space: pre;
-  overflow-wrap: normal;
-  overflow-x: auto;
-  max-width: 100%;
-}
-
-.error-banner {
-  padding: 8px 14px;
-  border-top: 1px solid var(--border);
-  color: var(--danger-text);
-  font-size: var(--small-font-size);
-}
-</style>

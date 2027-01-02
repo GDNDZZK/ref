@@ -260,7 +260,7 @@ describe('renderMarkdown', () => {
   it('keeps block code preformatted and horizontally scrollable', () => {
     for (const [file, selector] of [
       ['src/components/CodeBlock.vue', /\.source\s*\{([^}]*)\}/],
-      ['src/components/MermaidBlock.vue', /\.source\s*\{([^}]*)\}/],
+      ['src/components/DiagramCard.vue', /\.source\s*\{([^}]*)\}/],
       ['src/styles/base.css', /\.prose\s+pre\s*\{([^}]*)\}/],
     ] as const) {
       const css = readFileSync(resolve(process.cwd(), file), 'utf8')
@@ -683,5 +683,13 @@ describe('renderMarkdown', () => {
       expect(mathHtml).toContain('想要<strong>“<span class="math-inline"><img class="math-inline-svg"')
       expect(mathHtml).toContain('”</strong>吗')
     })
+  })
+
+  it('keeps raw SVG outside diagram fences inert', (): void => {
+    const html = renderMarkdown('<svg onload="alert(1)"><rect width="10" height="10"/></svg>')
+    const host = document.createElement('div')
+    host.innerHTML = html
+    expect(host.querySelector('svg')).toBeNull()
+    expect(host.textContent).toContain('<svg onload="alert(1)">')
   })
 })

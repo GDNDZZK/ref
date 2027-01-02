@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 
 import { useI18n } from 'vue-i18n'
 import { clamp } from '../clamp.ts'
 import { Key } from '../keys.ts'
+import { colors } from '../theme/generated/theme.ts'
 import AnimatedIcon from './AnimatedIcon.vue'
 import Chevron from './Chevron.vue'
 import Icon from './Icon.vue'
@@ -14,6 +15,7 @@ export interface LightboxItem {
   caption: string
   selectionId?: number
   error?: string
+  svgBackdrop?: 'light' | 'dark'
   decodeFailed?: () => void
 }
 
@@ -570,7 +572,11 @@ onBeforeUnmount(() => {
       <div
         v-if="open && currentItem"
         class="scrim"
-        :style="{ '--margin': `${LIGHTBOX_MARGIN}px` }"
+        :style="{
+          '--margin': `${LIGHTBOX_MARGIN}px`,
+          '--svg-backdrop-light': colors.light.background,
+          '--svg-backdrop-dark': colors.dark.background,
+        }"
         role="dialog"
         @click.self="onScrimClick"
         @wheel="onWheel"
@@ -657,7 +663,14 @@ onBeforeUnmount(() => {
               v-if="currentItem.url"
               :key="pictureKey"
               class="picture"
-              :class="{ zoomed: scale > 1, dragging, pinching, 'wheel-panning': wheelPanning }"
+              :class="{
+                zoomed: scale > 1,
+                dragging,
+                pinching,
+                'wheel-panning': wheelPanning,
+                'svg-backdrop-light': currentItem.svgBackdrop === 'light',
+                'svg-backdrop-dark': currentItem.svgBackdrop === 'dark',
+              }"
               :src="currentItem.url"
               :alt="currentItem.caption"
               draggable="false"
@@ -844,6 +857,14 @@ onBeforeUnmount(() => {
 .picture.pinching,
 .picture.wheel-panning {
   transition: none;
+}
+
+.picture.svg-backdrop-light {
+  background: var(--svg-backdrop-light);
+}
+
+.picture.svg-backdrop-dark {
+  background: var(--svg-backdrop-dark);
 }
 
 .preview-error {

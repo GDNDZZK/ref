@@ -7,6 +7,10 @@ export function isMermaidLanguage(language: string): boolean {
   return language.trim().toLowerCase() === 'mermaid'
 }
 
+export function isSvgLanguage(language: string): boolean {
+  return language.trim().toLowerCase() === 'svg'
+}
+
 // Splits complete text into markdown and fenced code segments using the same
 // FenceSplitter-backed PartView as streamed assistant messages.
 export function splitRichSegments(text: string): Segment[] {

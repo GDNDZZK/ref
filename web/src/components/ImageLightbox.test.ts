@@ -898,4 +898,36 @@ describe('ImageLightbox', () => {
     expect(document.body.querySelector('.caption')).toBeNull()
     wrapper.unmount()
   })
+
+  it('applies a diagram backdrop only to the selected SVG', async (): Promise<void> => {
+    const images: LightboxItem[] = [
+      { url: 'blob:svg-light', caption: 'svg-light', svgBackdrop: 'light' },
+      { url: 'blob:svg-dark', caption: 'svg-dark', svgBackdrop: 'dark' },
+      { url: 'https://example.invalid/photo.png', caption: 'photo' },
+    ]
+    const wrapper = mount(ImageLightbox, {
+      props: { images, index: 0 },
+      attachTo: document.body,
+      global: { plugins: [createAppI18n(['en'])] },
+    })
+    await nextTick()
+
+    let picture = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+    expect(picture.classList.contains('svg-backdrop-light')).toBe(true)
+    expect(picture.classList.contains('svg-backdrop-dark')).toBe(false)
+
+    await wrapper.setProps({ index: 1 })
+    await nextTick()
+    picture = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+    expect(picture.classList.contains('svg-backdrop-light')).toBe(false)
+    expect(picture.classList.contains('svg-backdrop-dark')).toBe(true)
+
+    await wrapper.setProps({ index: 2 })
+    await nextTick()
+    picture = document.body.querySelector('.scrim img.picture') as HTMLImageElement
+    expect(picture.classList.contains('svg-backdrop-light')).toBe(false)
+    expect(picture.classList.contains('svg-backdrop-dark')).toBe(false)
+
+    wrapper.unmount()
+  })
 })

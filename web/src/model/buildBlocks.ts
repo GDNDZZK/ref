@@ -279,7 +279,14 @@ function segmentBlocks(
       streaming: streaming && isLast && !segment.closed,
       text: segment.text,
     }
-    if (segment.kind === 'code') return { ...segmentBase, kind: 'code', language: segment.language }
+    if (segment.kind === 'code') {
+      return {
+        ...segmentBase,
+        kind: 'code',
+        language: segment.language,
+        fenceClosed: segment.closed === true,
+      }
+    }
     if (segment.kind === 'math') return { ...segmentBase, kind: 'math' }
     return { ...segmentBase, kind: 'markdown', partIndex, previewReady, partText, previewContext }
   })

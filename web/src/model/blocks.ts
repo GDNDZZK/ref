@@ -63,6 +63,7 @@ export interface CodeBlock extends BlockBase {
   kind: 'code'
   language: string // empty without an info string
   text: string
+  fenceClosed?: boolean
 }
 
 export interface MathBlock extends BlockBase {
