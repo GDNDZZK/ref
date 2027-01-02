@@ -20,8 +20,15 @@ Item {
 	property rect frozenSlot: Qt.rect(0, 0, 0, 0)
 	readonly property rect placedSlot: leaving ? frozenSlot : slot
 	property rect zoomRect: Qt.rect(0, 0, 0, 0)
-	property bool zoomed: Workspace.zoomedId === sessionId
+	property bool zoomed: false
 	readonly property bool expanded: zoomed
+	property bool swapSnap: false
+	property bool holdFullscreen: false
+	property bool swapArmed: false
+	property bool snapOpacity: false
+	property int swapSnapTick: 0
+	property int opacitySnapTick: 0
+	readonly property bool visualFullscreen: expanded || holdFullscreen
 	readonly property bool fading: leaving && Workspace.splitView
 	readonly property bool othersZoomed: anyZoomed && !zoomed
 	// Whether the tile moves between its slot and the whole area (slowly) or just reflows.
@@ -39,41 +46,180 @@ Item {
 	readonly property bool hasRoot: rootId !== ""
 	readonly property int rootColorIndex: facts.rootColorIndex ?? -1
 	readonly property color rootColor: !hasRoot ? "transparent" : (rootColorIndex >= 0 ? rootPalette[rootColorIndex % rootPalette.length] : Theme.hashColor(rootId))
-	readonly property bool rootTinted: hasRoot && !focused && !expanded
+	readonly property bool rootTinted: hasRoot && !focused && !visualFullscreen
 	function focusPane() {
 		pane.focusInput()
 	}
-	function finishResizeLayout() {
+	function finishResizeLayout(): void {
+		if (swapSnap) {
+			settledLayoutWidth = paneTargetWidth
+			paneWidthFloor = paneTargetWidth
+			resizingLayout = false
+			return
+		}
 		if (!resizingLayout || resizeSettleTimer.running || widthAnim.running || sidebarAnimating)
 			return
 		settledLayoutWidth = paneTargetWidth
 		resizingLayout = false
 	}
-	function canStartEnlargeResize() {
-		return expanded && arrived && !sidebarAnimating && paneTargetWidth > pane.width + 1
+	function canStartEnlargeResize(): bool {
+		return !swapSnap && expanded && arrived && !sidebarAnimating && paneTargetWidth > pane.width + 1
+	}
+	function prepareSwap(outgoing: bool): void {
+		swapArmed = false
+		snapOpacity = false
+		swapSnap = true
+		if (outgoing)
+			holdFullscreen = true
+		settle.stop()
+		resizeSettleTimer.stop()
+		unzooming = false
+		resizingLayout = false
+		if (arrival.running)
+			arrival.stop()
+		frame.opacity = 1
+		frame.scale = 1
+		arrived = true
+		++swapSnapTick
+	}
+	function syncSwapLayout(): void {
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+		if (expanded) {
+			holdFullscreen = false
+			unzooming = true
+		}
+		++swapSnapTick
+		paneWidthFloor = paneTargetWidth
+		settledLayoutWidth = paneTargetWidth
+	}
+	function armSwap(): void {
+		if (!swapSnap)
+			return
+		swapArmed = true
+		finishSwap()
+	}
+	function finishSwap(): void {
+		if (!swapSnap || !swapArmed)
+			return
+		if (expanded) {
+			if (opacity < 1 || opacityAnim.running || sidebarAnimating)
+				return
+			swapArmed = false
+			holdFullscreen = false
+			unzooming = true
+			settle.stop()
+			resizeSettleTimer.stop()
+			resizingLayout = false
+			paneWidthFloor = paneTargetWidth
+			settledLayoutWidth = paneTargetWidth
+			swapSnap = false
+			return
+		}
+		if (opacity > 0 || opacityAnim.running)
+			return
+		swapArmed = false
+		holdFullscreen = false
+		unzooming = false
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+		++swapSnapTick
+		paneWidthFloor = paneTargetWidth
+		settledLayoutWidth = paneTargetWidth
+		swapSnap = false
+	}
+	function releaseSwapForUnzoom(): void {
+		if (!swapSnap && !holdFullscreen && !swapArmed)
+			return
+		swapArmed = false
+		snapOpacity = false
+		holdFullscreen = false
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+		if (expanded)
+			unzooming = true
+		++swapSnapTick
+		paneWidthFloor = paneTargetWidth
+		settledLayoutWidth = paneTargetWidth
+		swapSnap = false
+	}
+	function resetSwapToGrid(): void {
+		if (!swapSnap && !holdFullscreen && !swapArmed)
+			return
+		swapArmed = false
+		swapSnap = true
+		snapOpacity = true
+		++opacitySnapTick
+		holdFullscreen = false
+		unzooming = false
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+		++swapSnapTick
+		paneWidthFloor = paneTargetWidth
+		settledLayoutWidth = paneTargetWidth
+		snapOpacity = false
+		swapSnap = false
+	}
+	function prepareSnapToGrid(): void {
+		if (!expanded && !swapSnap && !holdFullscreen && !swapArmed)
+			return
+		swapArmed = false
+		snapOpacity = false
+		swapSnap = true
+		holdFullscreen = false
+		unzooming = false
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+	}
+	function finishSnapToGrid(): void {
+		if (!swapSnap && !holdFullscreen && !swapArmed)
+			return
+		swapArmed = false
+		snapOpacity = false
+		holdFullscreen = false
+		unzooming = false
+		settle.stop()
+		resizeSettleTimer.stop()
+		resizingLayout = false
+		++swapSnapTick
+		paneWidthFloor = paneTargetWidth
+		settledLayoutWidth = paneTargetWidth
+		swapSnap = false
 	}
 
-	readonly property int targetBorderWidth: expanded ? 0 : 1
-	readonly property real targetWidth: expanded ? zoomRect.width : placedSlot.width
+	readonly property int targetBorderWidth: visualFullscreen ? 0 : 1
+	readonly property real targetWidth: visualFullscreen ? zoomRect.width : placedSlot.width
 	readonly property real paneTargetWidth: Math.max(0, targetWidth - 2 * targetBorderWidth)
 	property real paneWidthFloor: paneTargetWidth
 	property bool arrived: false
 	property bool resizingLayout: false
 	property real settledLayoutWidth: 0
 	readonly property int resizeSettleMs: 130
-	x: expanded ? zoomRect.x : placedSlot.x
-	y: expanded ? zoomRect.y : placedSlot.y
-	width: targetWidth
-	height: expanded ? zoomRect.height : placedSlot.height
+	x: swapSnapTick >= 0 ? (visualFullscreen ? zoomRect.x : placedSlot.x) : 0
+	y: swapSnapTick >= 0 ? (visualFullscreen ? zoomRect.y : placedSlot.y) : 0
+	width: swapSnapTick >= 0 ? targetWidth : 0
+	height: swapSnapTick >= 0 ? (visualFullscreen ? zoomRect.height : placedSlot.height) : 0
 	z: expanded ? 1 : fading ? -1 : 0
-	opacity: othersZoomed || fading ? 0 : 1
-	scale: othersZoomed || fading ? Motion.tileExitScale : 1
+	opacity: opacitySnapTick >= 0 ? (othersZoomed || fading ? 0 : 1) : 0
+	scale: swapSnapTick >= 0 ? (visualFullscreen ? 1 : (othersZoomed || fading ? Motion.tileExitScale : 1)) : 0
 	visible: opacity > 0
-	enabled: !leaving
+	enabled: !leaving && !othersZoomed
 
-	Behavior on x { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
-	Behavior on y { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
+	Behavior on x {
+		enabled: !tile.swapSnap
+		NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+	}
+	Behavior on y {
+		enabled: !tile.swapSnap
+		NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+	}
 	Behavior on width {
+		enabled: !tile.swapSnap
 		NumberAnimation {
 			id: widthAnim
 			duration: tile.travelDuration
@@ -81,8 +227,18 @@ Item {
 			onRunningChanged: if (!running) tile.finishResizeLayout()
 		}
 	}
-	Behavior on height { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
+	Behavior on height {
+		enabled: !tile.swapSnap
+		NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+	}
 	onPaneTargetWidthChanged: {
+		if (swapSnap) {
+			paneWidthFloor = paneTargetWidth
+			settledLayoutWidth = paneTargetWidth
+			resizingLayout = false
+			resizeSettleTimer.stop()
+			return
+		}
 		paneWidthFloor = pane.width > 0 ? Math.min(pane.width, paneTargetWidth) : paneTargetWidth
 		if (canStartEnlargeResize()) {
 			resizingLayout = true
@@ -100,16 +256,46 @@ Item {
 			resizeSettleTimer.restart()
 		}
 	}
-	Behavior on opacity { NumberAnimation { duration: Motion.standard; easing.type: tile.fading ? Motion.exitEase : Motion.ease } }
-	Behavior on scale { NumberAnimation { duration: Motion.standard; easing.type: tile.fading ? Motion.exitEase : Motion.ease } }
+	onOpacityChanged: finishSwap()
+	onVisibleChanged: {
+		if (visible && focused && expanded && swapSnap)
+			pane.focusInput()
+	}
+	Behavior on opacity {
+		enabled: !tile.snapOpacity
+		NumberAnimation {
+			id: opacityAnim
+			duration: Motion.standard
+			easing.type: tile.fading ? Motion.exitEase : Motion.ease
+			onRunningChanged: if (!running) tile.finishSwap()
+		}
+	}
+	Behavior on scale {
+		enabled: !tile.swapSnap
+		NumberAnimation { duration: Motion.standard; easing.type: tile.fading ? Motion.exitEase : Motion.ease }
+	}
 
 	// A tile that leaves stays where it was while it fades; the others reflow into its slot.
 	onLeavingChanged: {
-		if (leaving)
+		if (leaving) {
 			frozenSlot = slot
+		} else {
+			if (!expanded && !swapSnap)
+				holdFullscreen = false
+			if (expanded) {
+				prepareSwap(false)
+				syncSwapLayout()
+				armSwap()
+			}
+		}
 	}
 
 	onExpandedChanged: {
+		if (swapSnap) {
+			settle.stop()
+			unzooming = expanded
+			return
+		}
 		if (expanded) {
 			unzooming = true
 			settle.stop()
@@ -139,6 +325,15 @@ Item {
 	}
 
 	onSidebarAnimatingChanged: {
+		if (swapSnap) {
+			resizeSettleTimer.stop()
+			resizingLayout = false
+			paneWidthFloor = paneTargetWidth
+			settledLayoutWidth = paneTargetWidth
+			if (!sidebarAnimating)
+				finishSwap()
+			return
+		}
 		if (sidebarAnimating) {
 			if (arrived && !travelling) {
 				resizingLayout = true
@@ -153,9 +348,15 @@ Item {
 
 	// A tile arrives by fading and growing into its slot.
 	Component.onCompleted: {
+		paneWidthFloor = paneTargetWidth
 		settledLayoutWidth = paneTargetWidth
-		if (expanded)
+		if (expanded) {
 			unzooming = true
+			frame.opacity = 1
+			frame.scale = 1
+			arrived = true
+			return
+		}
 		arrival.start()
 	}
 	ParallelAnimation {
@@ -183,12 +384,15 @@ Item {
 	Rectangle {
 		id: frame
 		anchors.fill: parent
-		radius: tile.expanded ? 0 : Theme.radius
+		radius: tile.swapSnapTick >= 0 ? (tile.visualFullscreen ? 0 : Theme.radius) : 0
 		color: Theme.background
 		border.width: tile.targetBorderWidth
-		border.color: tile.fading ? Theme.background : (tile.focused || tile.expanded ? Theme.accentText : (tile.hasRoot ? tile.rootColor : Theme.border))
+		border.color: tile.fading ? Theme.background : (tile.focused || tile.visualFullscreen ? Theme.accentText : (tile.hasRoot ? tile.rootColor : Theme.border))
 
-		Behavior on radius { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
+		Behavior on radius {
+			enabled: !tile.swapSnap
+			NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+		}
 		Behavior on border.color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 
 		Rectangle {
@@ -196,14 +400,20 @@ Item {
 			x: frame.border.width
 			y: frame.border.width
 			width: parent.width - 2 * frame.border.width
-			height: tile.expanded ? 0 : Theme.tileHeaderHeight
+			height: tile.swapSnapTick >= 0 ? (tile.visualFullscreen ? 0 : Theme.tileHeaderHeight) : 0
 			topLeftRadius: Math.max(0, frame.radius - frame.border.width)
 			topRightRadius: topLeftRadius
 			color: tile.hasPermission ? Theme.warningSurface : Theme.surface
-			opacity: tile.expanded ? 0 : 1
+			opacity: tile.swapSnapTick >= 0 ? (tile.visualFullscreen ? 0 : 1) : 0
 			clip: true
-			Behavior on height { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
-			Behavior on opacity { NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease } }
+			Behavior on height {
+				enabled: !tile.swapSnap
+				NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+			}
+			Behavior on opacity {
+				enabled: !tile.swapSnap
+				NumberAnimation { duration: tile.travelDuration; easing.type: Motion.ease }
+			}
 			Behavior on color { ColorAnimation { duration: Motion.standard; easing.type: Motion.ease } }
 			Rectangle {
 				anchors.bottom: parent.bottom
@@ -378,9 +588,11 @@ Item {
 			session: tile.session
 			previewsAllowed: Workspace.splitView && !tile.othersZoomed && !tile.leaving
 			readOnly: Workspace.readOnly
-			compact: !tile.expanded
-			layoutCompact: widthAnim.running ? true : !tile.expanded
+			compact: !tile.visualFullscreen
+			layoutCompact: (tile.swapSnap && tile.visualFullscreen) ? false : (widthAnim.running ? true : !tile.visualFullscreen)
 			layoutWidth: {
+				if (tile.swapSnap && tile.visualFullscreen)
+					return tile.paneTargetWidth
 				const inset = anchors.leftMargin + anchors.rightMargin
 				if (tile.resizingLayout)
 					return tile.settledLayoutWidth
@@ -391,7 +603,7 @@ Item {
 				return width
 			}
 			keysEnabled: !Workspace.readOnly && (tile.focused || tile.expanded)
-			composerShown: !Workspace.readOnly && (tile.focused || tile.expanded)
+			composerShown: !Workspace.readOnly && (tile.focused || tile.visualFullscreen)
 			onQuestionInteracted: Workspace.focusTile(tile.sessionId)
 		}
 		// A click anywhere in an unfocused pane focuses the tile, and its input box. Use
@@ -402,7 +614,7 @@ Item {
 			anchors.fill: pane
 
 			PointHandler {
-				enabled: !tile.focused
+				enabled: !tile.focused && !tile.othersZoomed
 				acceptedButtons: Qt.LeftButton
 				target: null
 
@@ -451,7 +663,7 @@ Item {
 		function onFocusedTileChanged() {
 			// Once the input box is there to take the keyboard.
 			Qt.callLater(() => {
-				if (tile.focused)
+				if (tile.focused && !tile.othersZoomed)
 					pane.focusInput()
 			})
 		}

@@ -11,8 +11,7 @@ Item {
 	id: grid
 
 	readonly property int count: Workspace.tileStage.placed
-	property string lastZoomedId: ""
-	readonly property string activeZoomedId: Workspace.splitView ? Workspace.zoomedId : lastZoomedId
+	property string activeZoomedId: ""
 	readonly property bool zoomed: activeZoomedId !== ""
 	// Whether any tile is on screen, also one that is leaving.
 	readonly property bool occupied: repeater.count > 0
@@ -67,11 +66,86 @@ Item {
 		lightboxOpen = false
 	}
 
+	function findTile(sessionId: string): Tile {
+		if (sessionId === "")
+			return null
+		for (let i = 0; i < repeater.count; ++i) {
+			const tile = repeater.itemAt(i) as Tile
+			if (tile && tile.sessionId === sessionId && !tile.leaving)
+				return tile
+		}
+		return null
+	}
+
+	function applyZoom(next: string): void {
+		const old = activeZoomedId
+		if (old === next)
+			return
+		const direct = old !== "" && next !== "" && old !== next
+		if (direct) {
+			const outgoing = findTile(old)
+			const incoming = findTile(next)
+			if (outgoing)
+				outgoing.prepareSwap(true)
+			if (incoming)
+				incoming.prepareSwap(false)
+			activeZoomedId = next
+			if (outgoing)
+				outgoing.syncSwapLayout()
+			if (incoming)
+				incoming.syncSwapLayout()
+			if (outgoing)
+				outgoing.armSwap()
+			if (incoming)
+				incoming.armSwap()
+			return
+		}
+		for (let i = 0; i < repeater.count; ++i) {
+			const tile = repeater.itemAt(i) as Tile
+			if (!tile)
+				continue
+			if (tile.expanded)
+				tile.releaseSwapForUnzoom()
+			else if (tile.swapSnap || tile.holdFullscreen || tile.swapArmed)
+				tile.resetSwapToGrid()
+		}
+		activeZoomedId = next
+		if (!grid.zoomed)
+			flick.contentY = Math.min(flick.contentY, Math.max(0, grid.gridHeight - flick.height))
+	}
+
+	function syncSplitEntry(): void {
+		const next = Workspace.zoomedId
+		for (let i = 0; i < repeater.count; ++i) {
+			const tile = repeater.itemAt(i) as Tile
+			if (!tile)
+				continue
+			if (next === "" || tile.sessionId !== next)
+				tile.prepareSnapToGrid()
+		}
+		const target = next !== "" ? findTile(next) : null
+		if (target)
+			target.prepareSwap(false)
+		activeZoomedId = next
+		flick.contentY = 0
+		for (let i = 0; i < repeater.count; ++i) {
+			const tile = repeater.itemAt(i) as Tile
+			if (!tile)
+				continue
+			if (tile === target) {
+				tile.syncSwapLayout()
+				tile.armSwap()
+			} else if (tile.swapSnap || tile.holdFullscreen || tile.swapArmed) {
+				tile.finishSnapToGrid()
+			}
+		}
+	}
+
 	// Puts the keyboard in the input box of the focused tile.
 	function focusFocused() {
 		for (let i = 0; i < repeater.count; ++i) {
 			const tile = repeater.itemAt(i) as Tile
-			if (tile.focused)
+			if (tile && tile.focused && !tile.othersZoomed)
 				tile.focusPane()
 		}
 	}
@@ -117,7 +191,19 @@ Item {
 			Workspace.focusTile(best.sessionId)
 	}
 
-	Component.onCompleted: lastZoomedId = Workspace.zoomedId
+	Component.onCompleted: {
+		const initial = Workspace.splitView ? Workspace.zoomedId : ""
+		if (initial !== "") {
+			const target = findTile(initial)
+			if (target)
+				target.prepareSwap(false)
+			activeZoomedId = initial
+			if (target) {
+				target.syncSwapLayout()
+				target.armSwap()
+			}
+		}
+	}
 
 	Flickable {
 		id: flick
@@ -142,25 +228,29 @@ Item {
 		Connections {
 			target: Workspace
 			function onZoomedChanged() {
-				if (Workspace.splitView)
-					grid.lastZoomedId = Workspace.zoomedId
-				if (!grid.zoomed)
-					flick.contentY = Math.min(flick.contentY, Math.max(0, grid.gridHeight - flick.height))
+				if (!Workspace.splitView)
+					return
+				grid.applyZoom(Workspace.zoomedId)
 			}
 			function onSplitViewChanged() {
-				if (Workspace.splitView) {
-					grid.lastZoomedId = Workspace.zoomedId
-					flick.contentY = 0
-				}
+				if (Workspace.splitView)
+					grid.syncSplitEntry()
 			}
 		}
 
 		Repeater {
 			id: repeater
 			model: Workspace.tileStage
-			onItemAdded: grid.syncLightboxOpen()
+			onItemAdded: (index, item) => {
+				grid.syncLightboxOpen()
+				const added = item as Tile
+				if (added && !added.leaving && grid.activeZoomedId !== "" && added.sessionId === grid.activeZoomedId) {
+					added.prepareSwap(false)
+					added.syncSwapLayout()
+					added.armSwap()
+				}
+			}
 			onItemRemoved: grid.syncLightboxOpen()
-
 			delegate: Tile {
 				id: tile
 				onLightboxOpenChanged: grid.syncLightboxOpen()
@@ -183,7 +273,7 @@ Item {
 				zoomed: grid.activeZoomedId === tile.sessionId
 				anyZoomed: grid.zoomed
 				sidebarAnimating: grid.sidebarAnimating
-				stableWidth: tile.expanded ? grid.stableWidth : stableSlotWidth
+				stableWidth: tile.visualFullscreen ? grid.stableWidth : stableSlotWidth
 				zoomRect: Qt.rect(0, flick.contentY, grid.width, grid.height)
 			}
 		}

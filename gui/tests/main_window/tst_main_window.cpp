@@ -104,9 +104,11 @@ public:
 	}
 
 	void setSession(const QString& id, const QJsonObject& info) { m_sessions.insert(id, info); }
+	void removeSession(const QString& id) { m_sessions.remove(id); broadcastSessions(); }
 	void addHistory(const QString& id, const QJsonObject& info) { m_history.insert(id, info); }
 	void addArchivedHistory(const QString& id, const QJsonObject& info) { m_archivedSessions.insert(id, info); }
 	void broadcastSessions() { m_fake.send({{u"kind"_s, u"sessions"_s}, {u"sessions"_s, list()}}); }
+	QSet<QString> failForegroundAttachIds;
 	void setMessages(const QString& id, const QJsonArray& messages) { m_messages.insert(id, messages); }
 	void setTodos(const QString& id, const QJsonArray& todos) { m_sessions[id][u"todos"_s] = todos; }
 	QString savedConfigRawText() const { return m_configRawText; }
@@ -200,6 +202,11 @@ private:
 		const QString id = request.value(u"session_id"_s).toString();
 		if(op == u"attach"_s)
 		{
+			if(request.value(u"foreground"_s).toBool() && failForegroundAttachIds.contains(id))
+			{
+				m_fake.fail(request, u"Attach failed"_s);
+				return;
+			}
 			QJsonObject info = m_sessions.value(id);
 			if(info.isEmpty() && m_archivedSessions.contains(id))
 			{
@@ -1359,6 +1366,8 @@ private slots:
 	void uiZoomSettingsShortcutsResizeAndPopupsScaleCleanly();
 	void sidebarVerticalSplittersResizePersistAndReset();
 	void tileEnlargeKeepsResizingLayoutUntilWidthAnimationSettles();
+	void zoomedTileSwitchUsesFullWidthFromFirstFrame();
+	void zoomedTileSwapCanReverseAndUnzoom();
 	void composerAndUserBlockHighlightImageTokensAndAgentVariantSelects();
 	void splitUnfocusClampsScrollAndTileHeaderHasNoBindingLoop();
 	void queueStripShowsQueuedPromptsAndCoexistsWithTileComposer();
@@ -4624,6 +4633,689 @@ void TestMainWindow::tileEnlargeKeepsResizingLayoutUntilWidthAnimationSettles()
 	QVERIFY(qFuzzyCompare(tileB->property("settledLayoutWidth").toReal(), tileB->property("paneTargetWidth").toReal()));
 	QTRY_VERIFY(qFuzzyCompare(pane->property("opacity").toReal(), 1.0));
 	QVERIFY2(warningSpy.isEmpty(), "Tile enlarge transition emitted QML warnings");
+}
+
+void TestMainWindow::zoomedTileSwitchUsesFullWidthFromFirstFrame()
+{
+	MainFixture f;
+	qint64 createdAt = 10;
+	for(const QString& id : {u"ses_c"_s, u"ses_d"_s, u"ses_e"_s, u"ses_f"_s, u"ses_g"_s})
+	{
+		f.stub.add(id, ++createdAt);
+		f.stub.setMessages(id, manyMessagesJson());
+	}
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1200, 560);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid);
+	QQuickItem* flick = findByTypePrefix(tileGrid, "QQuickFlickable");
+	QVERIFY(flick);
+
+	struct TileParts
+	{
+		QPointer<QQuickItem> tile;
+		QPointer<QQuickItem> frame;
+		QPointer<QQuickItem> header;
+		QPointer<QQuickItem> pane;
+		QPointer<QQuickItem> chat;
+	};
+	const auto inspectTile = [](QQuickItem* tile) -> TileParts {
+		TileParts parts;
+		parts.tile = tile;
+		if(tile == nullptr)
+		{
+			return parts;
+		}
+		for(QQuickItem* child : tile->childItems())
+		{
+			if(QByteArray(child->metaObject()->className()).startsWith("QQuickRectangle"))
+			{
+				parts.frame = child;
+				break;
+			}
+		}
+		if(parts.frame)
+		{
+			for(QQuickItem* child : parts.frame->childItems())
+			{
+				if(QByteArray(child->metaObject()->className()).startsWith("QQuickRectangle"))
+				{
+					parts.header = child;
+					break;
+				}
+			}
+			parts.pane = findByTypePrefix(parts.frame, "SessionPane");
+			parts.chat = parts.pane ? findByTypePrefix(parts.pane, "ChatView") : nullptr;
+		}
+		return parts;
+	};
+	const auto borderWidth = [](QQuickItem* frame) -> qreal {
+		QObject* border = frame ? frame->property("border").value<QObject*>() : nullptr;
+		return border ? border->property("width").toReal() : -1.0;
+	};
+	const auto isInside = [](const QQuickItem* item, const QQuickItem* ancestor) {
+		for(const QQuickItem* cur = item; cur != nullptr; cur = cur->parentItem())
+		{
+			if(cur == ancestor)
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto findTileById = [&](const QString& sessionId) -> QQuickItem* {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* candidate : tiles)
+		{
+			if(candidate->property("sessionId").toString() == sessionId && !candidate->property("leaving").toBool())
+			{
+				return candidate;
+			}
+		}
+		return nullptr;
+	};
+
+	QQuickItem* rawA = nullptr;
+	QQuickItem* rawB = nullptr;
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		rawA = findTileById(u"ses_b"_s);
+		rawB = findTileById(u"ses_c"_s);
+		return rawA != nullptr && rawB != nullptr
+		       && rawA->property("arrived").toBool() && rawB->property("arrived").toBool()
+		       && !rawA->property("resizingLayout").toBool() && !rawB->property("resizingLayout").toBool()
+		       && flick->property("contentHeight").toReal() > flick->height() + 100.0;
+	}(), 3000);
+	const TileParts a = inspectTile(rawA);
+	const TileParts b = inspectTile(rawB);
+	QVERIFY(a.tile && a.frame && a.header && a.pane && a.chat);
+	QVERIFY(b.tile && b.frame && b.header && b.pane && b.chat);
+	QVERIFY(a.tile->width() < tileGrid->width() - 100.0);
+	QVERIFY(b.tile->width() < tileGrid->width() - 100.0);
+	QVERIFY(qAbs(a.tile->x() - b.tile->x()) > 10.0 || qAbs(a.tile->y() - b.tile->y()) > 10.0);
+
+	const auto verifyDirectSwap = [&](const TileParts& outgoing, const TileParts& incoming, const QString& targetId, bool viaOpenSession) {
+		QStringList failures;
+		bool recording = false;
+		bool sawIncomingVisible = false;
+		int sampledFrames = 0;
+		const auto recordSample = [&](const char* phase) {
+			const qreal gridW = tileGrid->width();
+			const qreal gridH = tileGrid->height();
+			const bool incomingExpanded = incoming.tile->property("expanded").toBool();
+			if(incoming.tile->opacity() > 0.0)
+			{
+				sawIncomingVisible = true;
+			}
+			if(incomingExpanded || incoming.tile->opacity() > 0.0)
+			{
+				const QPointF origin = incoming.tile->mapToItem(tileGrid, QPointF(0.0, 0.0));
+				const qreal bw = borderWidth(incoming.frame);
+				const qreal layoutW = incoming.pane->property("layoutWidth").toReal();
+				const qreal settledW = incoming.tile->property("settledLayoutWidth").toReal();
+				const qreal targetW = incoming.tile->property("paneTargetWidth").toReal();
+				const bool layoutCompact = incoming.pane->property("layoutCompact").toBool();
+				const bool resizing = incoming.tile->property("resizingLayout").toBool();
+				if(qAbs(origin.x()) > 0.5 || qAbs(origin.y()) > 0.5
+				   || qAbs(incoming.tile->width() - gridW) > 0.5 || qAbs(incoming.tile->height() - gridH) > 0.5
+				   || qAbs(incoming.tile->scale() - 1.0) > 0.001 || qAbs(incoming.frame->scale() - 1.0) > 0.001
+				   || incoming.header->height() > 0.5 || bw > 0.5
+				   || incoming.pane->x() > 0.5 || incoming.pane->y() > 0.5
+				   || qAbs(incoming.pane->width() - gridW) > 1.0 || qAbs(incoming.pane->height() - gridH) > 1.0
+				   || qAbs(layoutW - gridW) > 1.0 || qAbs(settledW - gridW) > 1.0 || qAbs(targetW - gridW) > 1.0
+				   || layoutCompact || resizing)
+				{
+					failures.append(u"[%1] incoming(%2) op=%3 origin=(%4,%5) tile=%6x%7 grid=%8x%9 scale=%10/%11 headerH=%12 border=%13 pane=(%14,%15 %16x%17) layoutW=%18 settledW=%19 targetW=%20 compact=%21 resizing=%22"_s
+					                    .arg(QString::fromLatin1(phase), targetId)
+					                    .arg(incoming.tile->opacity()).arg(origin.x()).arg(origin.y())
+					                    .arg(incoming.tile->width()).arg(incoming.tile->height())
+					                    .arg(gridW).arg(gridH)
+					                    .arg(incoming.tile->scale()).arg(incoming.frame->scale())
+					                    .arg(incoming.header->height()).arg(bw)
+					                    .arg(incoming.pane->x()).arg(incoming.pane->y())
+					                    .arg(incoming.pane->width()).arg(incoming.pane->height())
+					                    .arg(layoutW).arg(settledW).arg(targetW)
+					                    .arg(layoutCompact).arg(resizing));
+				}
+			}
+			if(outgoing.tile->opacity() > 0.0)
+			{
+				const QPointF originOut = outgoing.tile->mapToItem(tileGrid, QPointF(0.0, 0.0));
+				const bool focusInOutgoing = isInside(window->activeFocusItem(), outgoing.tile);
+				if(qAbs(originOut.x()) > 0.5 || qAbs(originOut.y()) > 0.5
+				   || qAbs(outgoing.tile->width() - gridW) > 0.5 || qAbs(outgoing.tile->height() - gridH) > 0.5
+				   || qAbs(outgoing.tile->scale() - 1.0) > 0.001 || outgoing.header->height() > 0.5
+				   || outgoing.tile->isEnabled() || outgoing.tile->z() >= incoming.tile->z() || focusInOutgoing)
+				{
+					failures.append(u"[%1] outgoing op=%2 origin=(%3,%4) tile=%5x%6 grid=%7x%8 scale=%9 headerH=%10 enabled=%11 z=%12/%13 focusInOut=%14"_s
+					                    .arg(QString::fromLatin1(phase))
+					                    .arg(outgoing.tile->opacity()).arg(originOut.x()).arg(originOut.y())
+					                    .arg(outgoing.tile->width()).arg(outgoing.tile->height())
+					                    .arg(gridW).arg(gridH)
+					                    .arg(outgoing.tile->scale()).arg(outgoing.header->height())
+					                    .arg(outgoing.tile->isEnabled())
+					                    .arg(outgoing.tile->z()).arg(incoming.tile->z())
+					                    .arg(focusInOutgoing));
+				}
+			}
+		};
+
+		{
+			QObject observer;
+			connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+				if(f.workspace->zoomedId() == targetId)
+				{
+					recording = true;
+					recordSample("zoomedChanged");
+				}
+			});
+			connect(incoming.tile.data(), &QQuickItem::opacityChanged, &observer, [&] {
+				if(recording)
+				{
+					recordSample("incoming.opacityChanged");
+				}
+			});
+			connect(outgoing.tile.data(), &QQuickItem::opacityChanged, &observer, [&] {
+				if(recording)
+				{
+					recordSample("outgoing.opacityChanged");
+				}
+			});
+			connect(window, &QQuickWindow::afterAnimating, &observer, [&] {
+				if(recording)
+				{
+					++sampledFrames;
+					recordSample("afterAnimating");
+				}
+			});
+
+			if(viaOpenSession)
+			{
+				f.workspace->openSession(targetId);
+			}
+			else
+			{
+				f.workspace->zoomTile(targetId);
+			}
+			QTRY_VERIFY_WITH_TIMEOUT([&] {
+				window->update();
+				return recording && f.workspace->zoomedId() == targetId
+				       && qFuzzyCompare(incoming.tile->opacity(), 1.0)
+				       && qFuzzyCompare(outgoing.tile->opacity() + 1.0, 1.0)
+				       && !outgoing.tile->isVisible()
+				       && !incoming.tile->property("swapSnap").toBool()
+				       && !outgoing.tile->property("swapSnap").toBool()
+				       && !outgoing.tile->property("holdFullscreen").toBool();
+			}(), 3000);
+		}
+		QVERIFY2(failures.isEmpty(), qPrintable(failures.join(u"\n"_s)));
+		QVERIFY(sawIncomingVisible);
+		QVERIFY(sampledFrames > 0);
+		QTRY_VERIFY_WITH_TIMEOUT(isInside(window->activeFocusItem(), incoming.tile), 1500);
+		QVERIFY(!isInside(window->activeFocusItem(), outgoing.tile));
+	};
+
+	// 1) Normal grid -> fullscreen zoom of A, settle with B hidden, then direct-switch A -> B via openSession.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		return f.workspace->zoomedId() == u"ses_b"_s
+		       && qAbs(a.tile->width() - tileGrid->width()) <= 0.5
+		       && !a.tile->property("resizingLayout").toBool()
+		       && qFuzzyCompare(a.tile->opacity(), 1.0)
+		       && !b.tile->isVisible() && qFuzzyCompare(b.tile->opacity() + 1.0, 1.0);
+	}(), 3000);
+	verifyDirectSwap(a, b, u"ses_c"_s, true);
+	QCOMPARE(findByTypePrefix(b.tile, "SessionPane"), b.pane.data());
+
+	// Stream content and scroll mid-way on B, then verify both survive unzoom + non-zero flick.contentY + direct swap.
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_c"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"message"_s},
+	                                      {u"message"_s, QJsonObject{{u"id"_s, u"a_stream_swap"_s},
+	                                                                 {u"role"_s, u"assistant"_s},
+	                                                                 {u"time"_s, 999},
+	                                                                 {u"parts"_s, QJsonArray()}}}}}});
+	f.fake.send({{u"kind"_s, u"event"_s},
+	             {u"session_id"_s, u"ses_c"_s},
+	             {u"event"_s, QJsonObject{{u"type"_s, u"delta"_s},
+	                                      {u"message_id"_s, u"a_stream_swap"_s},
+	                                      {u"index"_s, 0},
+	                                      {u"delta"_s, QJsonObject{{u"type"_s, u"text"_s}, {u"text"_s, u"Stream survives zoom swap"_s}}}}}});
+	const auto hasStreamText = [&](const QString& sessionId, const QString& needle) {
+		ChatSession* session = f.workspace->session(sessionId);
+		if(session == nullptr)
+		{
+			return false;
+		}
+		QAbstractItemModel* model = session->blocks();
+		for(int r = 0; r < model->rowCount(); ++r)
+		{
+			if(model->index(r, 0).data(refgui::session::ConversationModel::ContentRole).toString().contains(needle))
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	QTRY_VERIFY(hasStreamText(u"ses_c"_s, u"Stream survives zoom swap"_s));
+	b.chat->setProperty("following", false);
+	QTRY_VERIFY(b.chat->property("maxContentY").toReal() > b.chat->property("minContentY").toReal() + 120.0);
+	const qreal minChatY = b.chat->property("minContentY").toReal();
+	const qreal maxChatY = b.chat->property("maxContentY").toReal();
+	b.chat->setProperty("contentY", minChatY + (maxChatY - minChatY) * 0.4);
+	QTRY_VERIFY(!b.chat->property("following").toBool() && !b.chat->property("atYEnd").toBool());
+
+	// 2) Repeat with non-zero flick.contentY and zoomTile().
+	f.workspace->unzoom();
+	QTRY_VERIFY_WITH_TIMEOUT(f.workspace->zoomedId().isEmpty() && !b.tile->property("travelling").toBool() && tilesOnTheGrid(window->contentItem(), tileGrid), 3000);
+	flick->setProperty("contentY", 100.0);
+	QCOMPARE(flick->property("contentY").toReal(), 100.0);
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		return f.workspace->zoomedId() == u"ses_b"_s
+		       && qAbs(a.tile->width() - tileGrid->width()) <= 0.5
+		       && !a.tile->property("resizingLayout").toBool()
+		       && qFuzzyCompare(a.tile->opacity(), 1.0)
+		       && !b.tile->isVisible() && qFuzzyCompare(b.tile->opacity() + 1.0, 1.0);
+	}(), 3000);
+	QCOMPARE(flick->property("contentY").toReal(), 100.0);
+	verifyDirectSwap(a, b, u"ses_c"_s, false);
+	QCOMPARE(flick->property("contentY").toReal(), 100.0);
+	QCOMPARE(findByTypePrefix(a.tile, "SessionPane"), a.pane.data());
+	QCOMPARE(findByTypePrefix(b.tile, "SessionPane"), b.pane.data());
+	QVERIFY(!b.chat->property("following").toBool());
+	QVERIFY(!b.chat->property("atYEnd").toBool());
+	QVERIFY(b.chat->property("contentY").toReal() > b.chat->property("minContentY").toReal() + 10.0);
+	QVERIFY(hasStreamText(u"ses_c"_s, u"Stream survives zoom swap"_s));
+	QVERIFY2(warningSpy.isEmpty(), "Zoomed tile direct switch emitted QML warnings");
+}
+
+void TestMainWindow::zoomedTileSwapCanReverseAndUnzoom()
+{
+	MainFixture f;
+	qint64 createdAt = 30;
+	for(const QString& id : {u"ses_c"_s, u"ses_d"_s, u"ses_e"_s})
+	{
+		f.stub.add(id, ++createdAt);
+		f.stub.setMessages(id, manyMessagesJson());
+	}
+
+	QQmlEngine engine;
+	QSignalSpy warningSpy(&engine, &QQmlEngine::warnings);
+	engine.addImageProvider(u"icons"_s, new refgui::icons::IconProvider);
+	engine.addImageProvider(u"chatimage"_s, new ChatImageProvider([ws = QPointer<Workspace>(f.workspace.get())](const QString& id) {
+		return ws ? ws->session(id) : nullptr;
+	}));
+	QQmlComponent component(&engine, QUrl(u"qrc:/qt/qml/RefGui/Main.qml"_s));
+	QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+	std::unique_ptr<QObject> created(component.create());
+	QVERIFY2(created, qPrintable(component.errorString()));
+	auto* window = qobject_cast<QQuickWindow*>(created.get());
+	QVERIFY(window);
+	const auto flushBeforeEngineTeardown = qScopeGuard([&] {
+		created.reset();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		engine.clearSingletons();
+		engine.clearComponentCache();
+		engine.collectGarbage();
+		QCoreApplication::processEvents();
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+		QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+	});
+	window->resize(1200, 640);
+	QVERIFY(QTest::qWaitForWindowExposed(window));
+	window->requestActivate();
+	QTRY_VERIFY(window->isActive());
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY(f.workspace->isSplitView());
+	QQuickItem* tileGrid = findByTypePrefix(window->contentItem(), "TileGrid");
+	QVERIFY(tileGrid);
+
+	const auto findTileById = [&](const QString& sessionId) -> QQuickItem* {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* candidate : tiles)
+		{
+			if(candidate->property("sessionId").toString() == sessionId && !candidate->property("leaving").toBool())
+			{
+				return candidate;
+			}
+		}
+		return nullptr;
+	};
+	const auto isInside = [](const QQuickItem* item, const QQuickItem* ancestor) {
+		for(const QQuickItem* cur = item; cur != nullptr; cur = cur->parentItem())
+		{
+			if(cur == ancestor)
+			{
+				return true;
+			}
+		}
+		return false;
+	};
+	const auto headerOf = [](QQuickItem* tile) -> QQuickItem* {
+		if(tile == nullptr)
+		{
+			return nullptr;
+		}
+		for(QQuickItem* child : tile->childItems())
+		{
+			if(QByteArray(child->metaObject()->className()).startsWith("QQuickRectangle"))
+			{
+				for(QQuickItem* inner : child->childItems())
+				{
+					if(QByteArray(inner->metaObject()->className()).startsWith("QQuickRectangle"))
+					{
+						return inner;
+					}
+				}
+			}
+		}
+		return nullptr;
+	};
+	const auto allSwapsClean = [&]() {
+		QList<QQuickItem*> tiles;
+		collectTiles(tileGrid, tiles);
+		for(QQuickItem* t : tiles)
+		{
+			if(t->property("leaving").toBool())
+			{
+				continue;
+			}
+			if(t->property("swapSnap").toBool() || t->property("holdFullscreen").toBool() || t->property("swapArmed").toBool())
+			{
+				return false;
+			}
+		}
+		return !tiles.isEmpty();
+	};
+
+	QPointer<QQuickItem> tileA;
+	QPointer<QQuickItem> tileB;
+	QPointer<QQuickItem> tileC;
+	QPointer<QQuickItem> tileD;
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		tileA = findTileById(u"ses_b"_s);
+		tileB = findTileById(u"ses_c"_s);
+		tileC = findTileById(u"ses_d"_s);
+		tileD = findTileById(u"ses_e"_s);
+		return tileA && tileB && tileC && tileD
+		       && tileA->property("arrived").toBool() && tileB->property("arrived").toBool()
+		       && tileC->property("arrived").toBool() && tileD->property("arrived").toBool()
+		       && !tileA->property("resizingLayout").toBool() && !tileB->property("resizingLayout").toBool()
+		       && !tileC->property("resizingLayout").toBool() && !tileD->property("resizingLayout").toBool();
+	}(), 3000);
+	QVERIFY(tileA->width() < tileGrid->width() - 100.0);
+	QVERIFY(tileB->width() < tileGrid->width() - 100.0);
+	QPointer<QQuickItem> paneA = findByTypePrefix(tileA, "SessionPane");
+	QPointer<QQuickItem> paneB = findByTypePrefix(tileB, "SessionPane");
+	QPointer<QQuickItem> paneC = findByTypePrefix(tileC, "SessionPane");
+	QPointer<QQuickItem> headerC = headerOf(tileC);
+	QVERIFY(paneA && paneB && paneC && headerC);
+
+	// 1) Reverse switch mid-crossfade (A -> B -> A): A never drops back to its narrow grid slot.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(f.workspace->zoomedId() == u"ses_b"_s && qAbs(tileA->width() - tileGrid->width()) <= 0.5 && !tileA->property("resizingLayout").toBool() && !tileB->isVisible(), 3000);
+	{
+		QStringList failures;
+		bool reversed = false;
+		QObject observer;
+		const auto checkReverse = [&](const char* phase) {
+			const qreal gridW = tileGrid->width();
+			if(tileA->opacity() > 0.0)
+			{
+				const qreal layoutW = paneA->property("layoutWidth").toReal();
+				if(qAbs(tileA->width() - gridW) > 0.5 || qAbs(layoutW - gridW) > 1.0 || tileA->property("resizingLayout").toBool())
+				{
+					failures.append(u"[%1] reverse A width=%2 layoutW=%3 gridW=%4 resizing=%5"_s
+					                    .arg(QString::fromLatin1(phase)).arg(tileA->width()).arg(layoutW).arg(gridW).arg(tileA->property("resizingLayout").toBool()));
+				}
+			}
+		};
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			checkReverse("zoomedChanged");
+			if(!reversed && f.workspace->zoomedId() == u"ses_c"_s)
+			{
+				reversed = true;
+				QTimer::singleShot(0, &observer, [&] { f.workspace->zoomTile(u"ses_b"_s); });
+			}
+		});
+		connect(tileA.data(), &QQuickItem::opacityChanged, &observer, [&] { checkReverse("tileA.opacityChanged"); });
+		connect(window, &QQuickWindow::afterAnimating, &observer, [&] { checkReverse("afterAnimating"); });
+		f.workspace->zoomTile(u"ses_c"_s);
+		QTRY_VERIFY_WITH_TIMEOUT([&] {
+			window->update();
+			return reversed && f.workspace->zoomedId() == u"ses_b"_s
+			       && qFuzzyCompare(tileA->opacity(), 1.0) && !tileB->isVisible()
+			       && allSwapsClean();
+		}(), 3000);
+		QVERIFY2(failures.isEmpty(), qPrintable(failures.join(u"\n"_s)));
+	}
+	QTRY_VERIFY_WITH_TIMEOUT(isInside(window->activeFocusItem(), tileA), 1500);
+
+	// 2) Triple switch (A -> B -> C): C opens at full width from first frame, A and B cleanly fade out.
+	{
+		QStringList failures;
+		bool switchedToC = false;
+		bool sawCVisible = false;
+		QObject observer;
+		const auto checkC = [&](const char* phase) {
+			if(!switchedToC || f.workspace->zoomedId() != u"ses_d"_s)
+			{
+				return;
+			}
+			const qreal gridW = tileGrid->width();
+			if(tileC->opacity() > 0.0)
+			{
+				sawCVisible = true;
+				const qreal layoutW = paneC->property("layoutWidth").toReal();
+				if(qAbs(tileC->width() - gridW) > 0.5 || qAbs(layoutW - gridW) > 1.0 || qAbs(tileC->scale() - 1.0) > 0.001
+				   || headerC->height() > 0.5 || paneC->property("layoutCompact").toBool() || tileC->property("resizingLayout").toBool())
+				{
+					failures.append(u"[%1] triple C width=%2 layoutW=%3 gridW=%4 scale=%5 headerH=%6 compact=%7 resizing=%8"_s
+					                    .arg(QString::fromLatin1(phase)).arg(tileC->width()).arg(layoutW).arg(gridW)
+					                    .arg(tileC->scale()).arg(headerC->height())
+					                    .arg(paneC->property("layoutCompact").toBool()).arg(tileC->property("resizingLayout").toBool()));
+				}
+			}
+		};
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(!switchedToC && f.workspace->zoomedId() == u"ses_c"_s)
+			{
+				switchedToC = true;
+				QTimer::singleShot(0, &observer, [&] { f.workspace->zoomTile(u"ses_d"_s); });
+			}
+			checkC("zoomedChanged");
+		});
+		connect(tileC.data(), &QQuickItem::opacityChanged, &observer, [&] { checkC("tileC.opacityChanged"); });
+		connect(window, &QQuickWindow::afterAnimating, &observer, [&] { checkC("afterAnimating"); });
+		f.workspace->zoomTile(u"ses_c"_s);
+		QTRY_VERIFY_WITH_TIMEOUT([&] {
+			window->update();
+			return switchedToC && f.workspace->zoomedId() == u"ses_d"_s
+			       && qFuzzyCompare(tileC->opacity(), 1.0) && !tileA->isVisible() && !tileB->isVisible()
+			       && allSwapsClean();
+		}(), 3000);
+		QVERIFY2(failures.isEmpty(), qPrintable(failures.join(u"\n"_s)));
+		QVERIFY(sawCVisible);
+	}
+	QTRY_VERIFY_WITH_TIMEOUT(isInside(window->activeFocusItem(), tileC), 1500);
+
+	// 3) Unzoom mid-crossfade restores every live tile cleanly to its grid slot.
+	{
+		bool unzoomed = false;
+		QObject observer;
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(!unzoomed && f.workspace->zoomedId() == u"ses_b"_s)
+			{
+				unzoomed = true;
+				QTimer::singleShot(0, &observer, [&] { f.workspace->unzoom(); });
+			}
+		});
+		f.workspace->zoomTile(u"ses_b"_s);
+		QTRY_VERIFY_WITH_TIMEOUT(unzoomed && f.workspace->zoomedId().isEmpty(), 3000);
+	}
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		window->update();
+		return !tileGrid->property("zoomed").toBool() && allSwapsClean()
+		       && !tileA->property("travelling").toBool() && !tileC->property("travelling").toBool()
+		       && qFuzzyCompare(tileA->opacity(), 1.0) && qFuzzyCompare(tileB->opacity(), 1.0)
+		       && qFuzzyCompare(tileC->opacity(), 1.0) && qFuzzyCompare(tileD->opacity(), 1.0)
+		       && tileA->isEnabled() && tileB->isEnabled() && tileC->isEnabled() && tileD->isEnabled()
+		       && tilesOnTheGrid(window->contentItem(), tileGrid);
+	}(), 3000);
+
+	// 4) Concurrent sidebar toggle during A -> B direct swap keeps full width and releases snap once sidebar settles.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(f.workspace->zoomedId() == u"ses_b"_s && qAbs(tileA->width() - tileGrid->width()) <= 0.5 && !tileA->property("resizingLayout").toBool() && !tileB->isVisible(), 3000);
+	f.workspace->commands()->run(u"sidebar"_s);
+	QTRY_VERIFY(tileGrid->property("sidebarAnimating").toBool());
+	{
+		QStringList failures;
+		bool recording = false;
+		QObject observer;
+		const auto checkSidebarSwap = [&](const char* phase) {
+			if(!recording || tileB->opacity() <= 0.0)
+			{
+				return;
+			}
+			const qreal gridW = tileGrid->width();
+			const qreal layoutW = paneB->property("layoutWidth").toReal();
+			if(qAbs(tileB->width() - gridW) > 1.0 || qAbs(layoutW - gridW) > 1.5
+			   || paneB->property("layoutCompact").toBool() || tileB->property("resizingLayout").toBool())
+			{
+				failures.append(u"[%1] sidebar swap B width=%2 layoutW=%3 gridW=%4 compact=%5 resizing=%6"_s
+				                    .arg(QString::fromLatin1(phase)).arg(tileB->width()).arg(layoutW).arg(gridW)
+				                    .arg(paneB->property("layoutCompact").toBool()).arg(tileB->property("resizingLayout").toBool()));
+			}
+		};
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(f.workspace->zoomedId() == u"ses_c"_s)
+			{
+				recording = true;
+				checkSidebarSwap("zoomedChanged");
+			}
+		});
+		connect(tileB.data(), &QQuickItem::opacityChanged, &observer, [&] { checkSidebarSwap("tileB.opacityChanged"); });
+		connect(window, &QQuickWindow::afterAnimating, &observer, [&] { checkSidebarSwap("afterAnimating"); });
+		f.workspace->zoomTile(u"ses_c"_s);
+		QTRY_VERIFY_WITH_TIMEOUT([&] {
+			window->update();
+			return recording && f.workspace->zoomedId() == u"ses_c"_s
+			       && !tileGrid->property("sidebarAnimating").toBool()
+			       && qFuzzyCompare(tileB->opacity(), 1.0) && !tileA->isVisible()
+			       && allSwapsClean();
+		}(), 3000);
+		QVERIFY2(failures.isEmpty(), qPrintable(failures.join(u"\n"_s)));
+	}
+	QVERIFY(qAbs(tileB->property("settledLayoutWidth").toReal() - tileGrid->width()) <= 1.0);
+	f.workspace->commands()->run(u"sidebar"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(!tileGrid->property("sidebarAnimating").toBool() && qAbs(tileB->width() - tileGrid->width()) <= 1.0, 3000);
+
+	// 5) Attach failure during direct swap clears zoom and restores tiles cleanly to the grid.
+	f.stub.failForegroundAttachIds.insert(u"ses_e"_s);
+	{
+		bool sawTargetZoomed = false;
+		QObject observer;
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(f.workspace->zoomedId() == u"ses_e"_s)
+			{
+				sawTargetZoomed = true;
+			}
+		});
+		f.workspace->zoomTile(u"ses_e"_s);
+		QTRY_VERIFY_WITH_TIMEOUT([&] {
+			window->update();
+			return sawTargetZoomed && f.workspace->zoomedId().isEmpty() && !tileGrid->property("zoomed").toBool()
+			       && allSwapsClean() && !tileD->property("travelling").toBool()
+			       && tilesOnTheGrid(window->contentItem(), tileGrid);
+		}(), 3000);
+	}
+	f.stub.failForegroundAttachIds.clear();
+
+	// 6) Target removed mid-swap leaves no stuck hold/snap on remaining tiles.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(f.workspace->zoomedId() == u"ses_b"_s && qAbs(tileA->width() - tileGrid->width()) <= 0.5 && !tileA->property("resizingLayout").toBool(), 3000);
+	{
+		bool removed = false;
+		QObject observer;
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(!removed && f.workspace->zoomedId() == u"ses_e"_s)
+			{
+				removed = true;
+				QTimer::singleShot(0, &observer, [&] { f.stub.removeSession(u"ses_e"_s); });
+			}
+		});
+		f.workspace->zoomTile(u"ses_e"_s);
+		QTRY_VERIFY_WITH_TIMEOUT(removed && f.workspace->zoomedId().isEmpty(), 3000);
+	}
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		window->update();
+		return !tileGrid->property("zoomed").toBool() && allSwapsClean()
+		       && !tileA->property("travelling").toBool()
+		       && tilesOnTheGrid(window->contentItem(), tileGrid);
+	}(), 3000);
+
+	// 7) Leaving split view mid-swap hands over cleanly and preserves activeZoomedId until fade-out; re-entering restores grid.
+	f.workspace->zoomTile(u"ses_b"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(f.workspace->zoomedId() == u"ses_b"_s && qAbs(tileA->width() - tileGrid->width()) <= 0.5 && !tileA->property("resizingLayout").toBool(), 3000);
+	{
+		bool left = false;
+		QObject observer;
+		connect(f.workspace.get(), &Workspace::zoomedChanged, &observer, [&] {
+			if(!left && f.workspace->zoomedId() == u"ses_c"_s)
+			{
+				left = true;
+				QTimer::singleShot(0, &observer, [&] { f.workspace->toggleSplit(); });
+			}
+		});
+		f.workspace->zoomTile(u"ses_c"_s);
+		QTRY_VERIFY_WITH_TIMEOUT(left && !f.workspace->isSplitView(), 3000);
+	}
+	QCOMPARE(f.workspace->currentId(), u"ses_c"_s);
+	QCOMPARE(tileGrid->property("activeZoomedId").toString(), u"ses_c"_s);
+	QTRY_VERIFY_WITH_TIMEOUT(!tileGrid->isVisible(), 3000);
+
+	f.workspace->toggleSplit();
+	QTRY_VERIFY_WITH_TIMEOUT([&] {
+		window->update();
+		return f.workspace->isSplitView() && tileGrid->property("activeZoomedId").toString().isEmpty()
+		       && allSwapsClean() && tilesOnTheGrid(window->contentItem(), tileGrid);
+	}(), 3000);
+	QVERIFY2(warningSpy.isEmpty(), "Zoomed tile swap reverse/unzoom/interrupt emitted QML warnings");
 }
 
 void TestMainWindow::composerAndUserBlockHighlightImageTokensAndAgentVariantSelects()
