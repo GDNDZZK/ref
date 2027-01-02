@@ -3,6 +3,7 @@
 #include "mermaid/svg_preview.h"
 #include <QColor>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QImage>
 #include <QPainter>
 #include <QQuickTextureFactory>
@@ -1199,6 +1200,7 @@ private slots:
 		QTest::newRow("xml-decl-and-bom") << QString(QChar(0xFEFF)) + u"<?xml version=\"1.0\" encoding=\"UTF-8\"?><svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" viewBox=\"0 0 40 20\"><!-- comment --><text x=\"5\" y=\"15\"><![CDATA[a < b & c]]></text></svg>"_s << true << QSizeF(40.0, 20.0);
 		QTest::newRow("path-arc-compact") << u"<svg viewBox=\"0 0 100 100\"><path d=\"M10 10a5,5 0 0110,10L50-5z\" fill=\"none\" stroke=\"rgb(10, 20, 30)\"/></svg>"_s << true << QSizeF(100.0, 100.0);
 		QTest::newRow("font-shorthand") << u"<svg viewBox=\"0 0 120 40\"><text x=\"10\" y=\"25\" style=\"font: italic 700 16px 'Noto Sans', sans-serif\">Hi</text></svg>"_s << true << QSizeF(120.0, 40.0);
+		QTest::newRow("valid-composed-transform") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 10 10\"><g transform=\"translate(1,2) rotate(30) scale(2) skewX(15)\"><rect width=\"4\" height=\"4\" fill=\"#325aaf\"/></g></svg>"_s << true << QSizeF(100.0, 100.0);
 
 		// Dimension / XML rejections
 		QTest::newRow("missing-dims-and-viewbox") << u"<svg><rect width=\"10\" height=\"10\"/></svg>"_s << false << QSizeF();
@@ -1235,6 +1237,14 @@ private slots:
 		QTest::newRow("missing-gradient-ref") << u"<svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"url(#missing)\"/></svg>"_s << false << QSizeF();
 		QTest::newRow("over-256k") << (u"<svg viewBox=\"0 0 10 10\"><text>"_s + QString(MaxSvgSourceBytes + 16, u'a') + u"</text></svg>"_s) << false << QSizeF();
 		QTest::newRow("too-deep") << (u"<svg viewBox=\"0 0 10 10\">"_s + QString(u"<g>"_s).repeated(35) + QString(u"</g>"_s).repeated(35) + u"</svg>"_s) << false << QSizeF();
+		// Transform matrix & tiny viewBox rejections
+		QTest::newRow("skew-89-pair") << u"<svg viewBox=\"0 0 100 100\"><g transform=\"skewX(89) skewY(89)\"><rect width=\"10\" height=\"10\" fill=\"#325aaf\"/></g></svg>"_s << false << QSizeF();
+		QTest::newRow("skew-88-9-pair") << u"<svg viewBox=\"0 0 100 100\"><g transform=\"skewX(88.9) skewY(88.9)\"><rect width=\"10\" height=\"10\" fill=\"#325aaf\"/></g></svg>"_s << false << QSizeF();
+		QTest::newRow("matrix-singular-value-overflow") << u"<svg viewBox=\"0 0 100 100\"><rect transform=\"matrix(750, 0, 750, 0, 0, 0)\" width=\"10\" height=\"10\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("composed-matrix-overflow") << u"<svg viewBox=\"0 0 100 100\"><g transform=\"matrix(100, 100, 100, 100, 0, 0)\"><rect transform=\"matrix(60, 0, 0, 60, 0, 0)\" width=\"10\" height=\"10\" fill=\"#325aaf\"/></g></svg>"_s << false << QSizeF();
+		QTest::newRow("root-viewbox-composed-matrix-overflow") << u"<svg width=\"1000\" height=\"1000\" viewBox=\"0 0 1 1\"><rect transform=\"matrix(12, 0, 0, 12, 0, 0)\" width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("tiny-viewbox-0-00001") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 0.00001 0.00001\"><rect width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
+		QTest::newRow("tiny-viewbox-rounds-to-zero") << u"<svg width=\"100\" height=\"100\" viewBox=\"0 0 1e-13 1e-13\"><rect width=\"1\" height=\"1\" fill=\"#325aaf\"/></svg>"_s << false << QSizeF();
 	}
 
 	void staticSvgPreview()
@@ -1302,6 +1312,53 @@ private slots:
 		QVERIFY(out.contains(u"fill=\"#ffffff\""_s));
 		QVERIFY(out.contains(u"fill-opacity=\"0.44\""_s));
 		QVERIFY(out.contains(u"fill=\"#00ff00\""_s));
+	}
+
+	void staticSvgPathologicalStyleFoldingAndCap()
+	{
+		// Case 1: 128 duplicate `g` selectors x 1500 duplicate declarations x 2000 `<g/>` nodes.
+		// Folding declarations and deduplicating selectors keeps total work small and preserves last-wins semantics.
+		QStringList repeatedSelectors;
+		repeatedSelectors.reserve(128);
+		for(int i = 0; i < 128; ++i)
+		{
+			repeatedSelectors.append(u"g"_s);
+		}
+		const QString repeatedDecls = QString(u"fill:red;"_s).repeated(1499) + u"fill:blue;"_s;
+		const QString repeatedGroups = QString(u"<g/>"_s).repeated(2000);
+		const QString foldedSvg =
+			u"<svg viewBox=\"0 0 100 100\"><style>"_s
+			+ repeatedSelectors.join(u',')
+			+ u"{"_s + repeatedDecls + u"}</style>"_s
+			+ repeatedGroups
+			+ u"</svg>"_s;
+
+		QElapsedTimer foldedTimer;
+		foldedTimer.start();
+		const MermaidRenderResult foldedRes = prepareSvgPreview(foldedSvg);
+		QVERIFY2(foldedTimer.elapsed() < 2000, "Duplicate CSS folding should finish rapidly without stalling");
+		QVERIFY2(foldedRes.ok, qPrintable(foldedRes.error));
+		const QString foldedOut = QString::fromUtf8(foldedRes.svg);
+		QVERIFY(foldedOut.contains(u"fill=\"#0000ff\""_s));
+		QVERIFY(!foldedOut.contains(u"fill=\"#ff0000\""_s));
+
+		// Case 2: Many separate rules exceeding the hard cap on total style property applications (65536).
+		// 80 rules * 2 declarations * 500 <g/> = 80000 applications > 65536 -> must fail safely and rapidly.
+		const QString separateRules = QString(u"g{fill:red;stroke:blue;}"_s).repeated(80);
+		const QString capSvg =
+			u"<svg viewBox=\"0 0 100 100\"><style>"_s
+			+ separateRules
+			+ u"</style>"_s
+			+ QString(u"<g/>"_s).repeated(500)
+			+ u"</svg>"_s;
+
+		QElapsedTimer capTimer;
+		capTimer.start();
+		const MermaidRenderResult capRes = prepareSvgPreview(capSvg);
+		QVERIFY2(capTimer.elapsed() < 2000, "Style application cap rejection should finish rapidly");
+		QVERIFY(!capRes.ok);
+		QVERIFY(capRes.svg.isEmpty());
+		QCOMPARE(capRes.error, u"SVG preview unavailable"_s);
 	}
 
 	void completeSvgStreamingPrefixHandlesProgressiveFrames()

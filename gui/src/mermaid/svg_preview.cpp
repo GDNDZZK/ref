@@ -35,6 +35,7 @@ constexpr int MaxDepth = 32;
 constexpr qsizetype MaxAttributesPerElement = 64;
 constexpr qsizetype MaxCssBytes = 16 * 1024;
 constexpr qsizetype MaxCssRules = 128;
+constexpr qsizetype MaxStylePropApplications = 65536;
 constexpr qsizetype MaxPathBytes = 64 * 1024;
 constexpr qsizetype MaxNumberTokens = 16384;
 constexpr qsizetype MaxIdLength = 64;
@@ -1217,6 +1218,15 @@ bool parseCssDeclarations(
 	{
 		return false;
 	}
+	QHash<QString, qsizetype> indexByProp;
+	indexByProp.reserve(out.size());
+	for(qsizetype i = 0; i < out.size(); ++i)
+	{
+		indexByProp.insert(out.at(i).first, i);
+	}
+	QList<std::pair<QString, StyleValue>> single;
+	single.reserve(4);
+
 	const qsizetype len = declBlock.size();
 	qsizetype pos = 0;
 	while(pos < len)
@@ -1267,9 +1277,23 @@ bool parseCssDeclarations(
 		}
 		const QString prop = decl.sliced(0, colon).trimmed().toString().toLower();
 		const QStringView val = decl.sliced(colon + 1).trimmed();
-		if(!parseAndStorePresentationProp(prop, val, fonts, out))
+		single.clear();
+		if(!parseAndStorePresentationProp(prop, val, fonts, single))
 		{
 			return false;
+		}
+		for(auto& [k, v] : single)
+		{
+			if(const auto it = indexByProp.constFind(k); it != indexByProp.constEnd())
+			{
+				out[it.value()].second = std::move(v);
+			}
+			else
+			{
+				const qsizetype idx = out.size();
+				indexByProp.insert(k, idx);
+				out.append({std::move(k), std::move(v)});
+			}
 		}
 	}
 	return true;
@@ -1376,6 +1400,7 @@ bool parseStyleSheet(
 		{
 			return false;
 		}
+		QSet<QString> seenSelectors;
 		for(const QStringView rawSel : selectors)
 		{
 			const QStringView sel = rawSel.trimmed();
@@ -1395,14 +1420,8 @@ bool parseStyleSheet(
 					return false; // descendant combinator forbidden
 				}
 			}
-			if(++ruleCount > MaxCssRules)
-			{
-				return false;
-			}
 
 			StyleRule rule;
-			rule.order = ruleCount;
-			rule.declarations = decls;
 			const qsizetype dot = sel.indexOf(u'.');
 			if(dot < 0)
 			{
@@ -1435,13 +1454,63 @@ bool parseStyleSheet(
 				rule.className = clsPart.toString();
 				rule.specificity = 3;
 			}
+
+			const QString selKey = sel.toString();
+			if(seenSelectors.contains(selKey))
+			{
+				continue;
+			}
+			seenSelectors.insert(selKey);
+			if(++ruleCount > MaxCssRules)
+			{
+				return false;
+			}
+			if(decls.isEmpty())
+			{
+				continue;
+			}
+			rule.order = ruleCount;
+			rule.declarations = decls;
 			rules.append(std::move(rule));
 		}
 	}
 	return true;
 }
 
-std::optional<double> validateTransform(QStringView raw)
+struct Matrix2x2
+{
+	// Linear part of SVG affine matrix(a, b, c, d, e, f):
+	// [ a  c ]
+	// [ b  d ]
+	double a = 1.0;
+	double b = 0.0;
+	double c = 0.0;
+	double d = 1.0;
+};
+
+Matrix2x2 multiplyMatrix(const Matrix2x2& lhs, const Matrix2x2& rhs)
+{
+	return {
+		lhs.a * rhs.a + lhs.c * rhs.b,
+		lhs.b * rhs.a + lhs.d * rhs.b,
+		lhs.a * rhs.c + lhs.c * rhs.d,
+		lhs.b * rhs.c + lhs.d * rhs.d,
+	};
+}
+
+bool isFiniteMatrix(const Matrix2x2& m)
+{
+	return std::isfinite(m.a) && std::isfinite(m.b) && std::isfinite(m.c) && std::isfinite(m.d);
+}
+
+double matrixMaxSingularValue(const Matrix2x2& m)
+{
+	const double s1 = std::hypot(m.a + m.d, m.b - m.c);
+	const double s2 = std::hypot(m.a - m.d, m.b + m.c);
+	return 0.5 * (s1 + s2);
+}
+
+std::optional<Matrix2x2> validateTransform(QStringView raw)
 {
 	const QStringView s = raw.trimmed();
 	if(s.isEmpty() || s.size() > 2048)
@@ -1451,7 +1520,7 @@ std::optional<double> validateTransform(QStringView raw)
 	qsizetype pos = 0;
 	const qsizetype len = s.size();
 	int opCount = 0;
-	double totalScale = 1.0;
+	Matrix2x2 composed{};
 
 	while(pos < len)
 	{
@@ -1516,7 +1585,7 @@ std::optional<double> validateTransform(QStringView raw)
 			args.append(*num);
 		}
 
-		double localScale = 1.0;
+		Matrix2x2 opMatrix{};
 		if(funcName == u"translate")
 		{
 			if(args.size() != 1 && args.size() != 2)
@@ -1530,9 +1599,9 @@ std::optional<double> validateTransform(QStringView raw)
 			{
 				return std::nullopt;
 			}
-			const double sx = std::abs(args.at(0));
-			const double sy = args.size() == 2 ? std::abs(args.at(1)) : sx;
-			localScale = std::max(sx, sy);
+			const double sx = args.at(0);
+			const double sy = args.size() == 2 ? args.at(1) : sx;
+			opMatrix = {sx, 0.0, 0.0, sy};
 		}
 		else if(funcName == u"rotate")
 		{
@@ -1540,14 +1609,28 @@ std::optional<double> validateTransform(QStringView raw)
 			{
 				return std::nullopt;
 			}
+			const double rad = args.at(0) * Pi / 180.0;
+			const double cs = std::cos(rad);
+			const double sn = std::sin(rad);
+			opMatrix = {cs, sn, -sn, cs};
 		}
-		else if(funcName == u"skewX" || funcName == u"skewY")
+		else if(funcName == u"skewX")
 		{
 			if(args.size() != 1 || std::abs(args.at(0)) >= 89.0)
 			{
 				return std::nullopt;
 			}
-			localScale = 1.0 + std::abs(std::tan(args.at(0) * Pi / 180.0));
+			const double t = std::tan(args.at(0) * Pi / 180.0);
+			opMatrix = {1.0, 0.0, t, 1.0};
+		}
+		else if(funcName == u"skewY")
+		{
+			if(args.size() != 1 || std::abs(args.at(0)) >= 89.0)
+			{
+				return std::nullopt;
+			}
+			const double t = std::tan(args.at(0) * Pi / 180.0);
+			opMatrix = {1.0, t, 0.0, 1.0};
 		}
 		else if(funcName == u"matrix")
 		{
@@ -1555,18 +1638,28 @@ std::optional<double> validateTransform(QStringView raw)
 			{
 				return std::nullopt;
 			}
-			localScale = std::max(std::hypot(args.at(0), args.at(1)), std::hypot(args.at(2), args.at(3)));
+			opMatrix = {args.at(0), args.at(1), args.at(2), args.at(3)};
 		}
 		else
 		{
 			return std::nullopt;
 		}
-		if(!std::isfinite(localScale) || localScale > MaxLocalTransformScale)
+		if(!isFiniteMatrix(opMatrix))
 		{
 			return std::nullopt;
 		}
-		totalScale *= std::max(1.0, localScale);
-		if(!std::isfinite(totalScale) || totalScale > MaxCumulativeTransformScale)
+		const double opScale = matrixMaxSingularValue(opMatrix);
+		if(!std::isfinite(opScale) || opScale > MaxLocalTransformScale)
+		{
+			return std::nullopt;
+		}
+		composed = multiplyMatrix(composed, opMatrix);
+		if(!isFiniteMatrix(composed))
+		{
+			return std::nullopt;
+		}
+		const double composedScale = matrixMaxSingularValue(composed);
+		if(!std::isfinite(composedScale) || composedScale > MaxLocalTransformScale)
 		{
 			return std::nullopt;
 		}
@@ -1575,7 +1668,7 @@ std::optional<double> validateTransform(QStringView raw)
 	{
 		return std::nullopt;
 	}
-	return totalScale;
+	return composed;
 }
 
 bool validatePointsAttr(QStringView raw, qsizetype& pathBytesUsed, qsizetype& numberTokensUsed)
@@ -1812,6 +1905,7 @@ struct RootDimensions
 	double vbMinY = 0.0;
 	double vbWidth = 0.0;
 	double vbHeight = 0.0;
+	Matrix2x2 rootTransform{};
 };
 
 struct RootDimAttr
@@ -1896,6 +1990,12 @@ std::optional<std::array<double, 4>> parseViewBox(QStringView raw)
 		++count;
 	}
 	if(count != 4 || vals[2] <= 0.0 || vals[3] <= 0.0)
+	{
+		return std::nullopt;
+	}
+	const auto formattedW = parseStrictNumber(formatNumber(vals[2]));
+	const auto formattedH = parseStrictNumber(formatNumber(vals[3]));
+	if(!formattedW.has_value() || !formattedH.has_value() || *formattedW <= 0.0 || *formattedH <= 0.0)
 	{
 		return std::nullopt;
 	}
@@ -2001,7 +2101,25 @@ std::optional<RootDimensions> resolveSize(const QXmlStreamAttributes& rootAttrs)
 	{
 		return std::nullopt;
 	}
-	return RootDimensions{QSizeF(finalW, finalH), vbMinX, vbMinY, vbW, vbH};
+	const auto emittedVbW = parseStrictNumber(formatNumber(vbW));
+	const auto emittedVbH = parseStrictNumber(formatNumber(vbH));
+	if(!emittedVbW.has_value() || !emittedVbH.has_value()
+	   || *emittedVbW <= 0.0 || *emittedVbH <= 0.0)
+	{
+		return std::nullopt;
+	}
+	const Matrix2x2 rootTransform{
+		finalW / *emittedVbW,
+		0.0,
+		0.0,
+		finalH / *emittedVbH,
+	};
+	if(!isFiniteMatrix(rootTransform)
+	   || matrixMaxSingularValue(rootTransform) > MaxCumulativeTransformScale)
+	{
+		return std::nullopt;
+	}
+	return RootDimensions{QSizeF(finalW, finalH), vbMinX, vbMinY, vbW, vbH, rootTransform};
 }
 
 struct SvgNode
@@ -2016,7 +2134,7 @@ struct SvgNode
 	QList<std::pair<QString, StyleValue>> inlineStyleAttrs;
 	QList<std::pair<QString, QString>> resolvedAttrs;
 	QList<qsizetype> children;
-	double cumulativeTransformScale = 1.0;
+	Matrix2x2 cumulativeTransform{};
 };
 
 struct StaticSvg
@@ -2085,8 +2203,8 @@ bool validateAndStoreGeometryAttr(
 	QStringView value,
 	qsizetype& pathBytesUsed,
 	qsizetype& numberTokensUsed,
-	double parentScale,
-	double& outNodeScale,
+	const Matrix2x2& parentTransform,
+	Matrix2x2& outNodeLocalTransform,
 	QList<std::pair<QString, QString>>& out)
 {
 	if(attr == u"d")
@@ -2129,12 +2247,17 @@ bool validateAndStoreGeometryAttr(
 	}
 	if(attr == u"gradientTransform")
 	{
-		const auto scale = validateTransform(value);
-		if(!scale.has_value() || (*scale * parentScale) > MaxCumulativeTransformScale)
+		const auto mat = validateTransform(value);
+		if(!mat.has_value())
 		{
 			return false;
 		}
-		outNodeScale = std::max(outNodeScale, *scale);
+		const Matrix2x2 composed = multiplyMatrix(parentTransform, *mat);
+		if(!isFiniteMatrix(composed) || matrixMaxSingularValue(composed) > MaxCumulativeTransformScale)
+		{
+			return false;
+		}
+		outNodeLocalTransform = *mat;
 		out.append({u"gradientTransform"_s, value.trimmed().toString()});
 		return true;
 	}
@@ -2396,8 +2519,10 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 			SvgNode node;
 			node.tag = tag;
 			node.parent = openStack.isEmpty() ? -1 : openStack.last();
-			const double parentScale = node.parent >= 0 ? doc.nodes.at(node.parent).cumulativeTransformScale : 1.0;
-			double localScale = 1.0;
+			const Matrix2x2 parentTransform = node.parent >= 0
+				? doc.nodes.at(node.parent).cumulativeTransform
+				: doc.dims.rootTransform;
+			Matrix2x2 localTransform{};
 			QSet<QString> seenAttrNames;
 
 			for(const QXmlStreamAttribute& attr : attrs)
@@ -2491,6 +2616,7 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 
 				if(attrName == u"class" && tagAllowsPresentation(tag))
 				{
+					QSet<QString> seenClasses;
 					qsizetype clsPos = 0;
 					const qsizetype clsLen = attrVal.size();
 					while(clsPos < clsLen)
@@ -2513,7 +2639,12 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 						{
 							return std::nullopt;
 						}
-						node.classes.append(cls.toString());
+						const QString clsStr = cls.toString();
+						if(!seenClasses.contains(clsStr))
+						{
+							seenClasses.insert(clsStr);
+							node.classes.append(clsStr);
+						}
 					}
 					continue;
 				}
@@ -2534,12 +2665,17 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 
 				if(attrName == u"transform" && tagAllowsTransform(tag))
 				{
-					const auto scale = validateTransform(attrVal);
-					if(!scale.has_value() || (*scale * parentScale) > MaxCumulativeTransformScale)
+					const auto mat = validateTransform(attrVal);
+					if(!mat.has_value())
 					{
 						return std::nullopt;
 					}
-					localScale = std::max(localScale, *scale);
+					const Matrix2x2 composed = multiplyMatrix(parentTransform, *mat);
+					if(!isFiniteMatrix(composed) || matrixMaxSingularValue(composed) > MaxCumulativeTransformScale)
+					{
+						return std::nullopt;
+					}
+					localTransform = *mat;
 					node.geometryAttrs.append({u"transform"_s, attrVal.trimmed().toString()});
 					continue;
 				}
@@ -2547,7 +2683,7 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 				if(isGeometryAttrForTag(tag, attrName))
 				{
 					if(!validateAndStoreGeometryAttr(tag, attrName, attrVal, pathBytesUsed, numberTokensUsed,
-					                                 parentScale, localScale, node.geometryAttrs))
+					                                 parentTransform, localTransform, node.geometryAttrs))
 					{
 						return std::nullopt;
 					}
@@ -2567,8 +2703,9 @@ std::optional<StaticSvg> readStaticSvg(QStringView source)
 				return std::nullopt;
 			}
 
-			node.cumulativeTransformScale = parentScale * std::max(1.0, localScale);
-			if(node.cumulativeTransformScale > MaxCumulativeTransformScale)
+			node.cumulativeTransform = multiplyMatrix(parentTransform, localTransform);
+			if(!isFiniteMatrix(node.cumulativeTransform)
+			   || matrixMaxSingularValue(node.cumulativeTransform) > MaxCumulativeTransformScale)
 			{
 				return std::nullopt;
 			}
@@ -2641,7 +2778,11 @@ bool ruleMatchesNode(const StyleRule& rule, const SvgNode& node)
 	return true;
 }
 
-bool applyStaticStylesNode(StaticSvg& doc, qsizetype nodeIdx, const InheritedPaintState& inherited)
+bool applyStaticStylesNode(
+	StaticSvg& doc,
+	qsizetype nodeIdx,
+	const InheritedPaintState& inherited,
+	qsizetype& stylePropApplications)
 {
 	SvgNode& node = doc.nodes[nodeIdx];
 	if(node.isText || node.tag == u"style")
@@ -2651,18 +2792,26 @@ bool applyStaticStylesNode(StaticSvg& doc, qsizetype nodeIdx, const InheritedPai
 
 	QHash<QString, StyleValue> resolved;
 	QStringList propOrder;
-	auto assignProp = [&](const QString& key, const StyleValue& value) {
+	auto assignProp = [&](const QString& key, const StyleValue& value) -> bool {
+		if(++stylePropApplications > MaxStylePropApplications)
+		{
+			return false;
+		}
 		if(!resolved.contains(key))
 		{
 			propOrder.append(key);
 		}
 		resolved.insert(key, value);
+		return true;
 	};
 
 	// Cascade order: presentation attrs (0) < tag (1) < .class (2) < tag.class (3) < inline style (4).
 	for(const auto& [k, v] : std::as_const(node.presentationAttrs))
 	{
-		assignProp(k, v);
+		if(!assignProp(k, v))
+		{
+			return false;
+		}
 	}
 	for(int spec = 1; spec <= 3; ++spec)
 	{
@@ -2672,16 +2821,21 @@ bool applyStaticStylesNode(StaticSvg& doc, qsizetype nodeIdx, const InheritedPai
 			{
 				for(const auto& [k, v] : std::as_const(rule.declarations))
 				{
-					assignProp(k, v);
+					if(!assignProp(k, v))
+					{
+						return false;
+					}
 				}
 			}
 		}
 	}
 	for(const auto& [k, v] : std::as_const(node.inlineStyleAttrs))
 	{
-		assignProp(k, v);
+		if(!assignProp(k, v))
+		{
+			return false;
+		}
 	}
-
 	// Verify gradient url(#id) references exist in this document.
 	for(const QString& paintKey : {u"fill"_s, u"stroke"_s})
 	{
@@ -2801,7 +2955,7 @@ bool applyStaticStylesNode(StaticSvg& doc, qsizetype nodeIdx, const InheritedPai
 	const QList<qsizetype> childrenCopy = node.children;
 	for(const qsizetype childIdx : childrenCopy)
 	{
-		if(!applyStaticStylesNode(doc, childIdx, nextState))
+		if(!applyStaticStylesNode(doc, childIdx, nextState, stylePropApplications))
 		{
 			return false;
 		}
@@ -2815,7 +2969,8 @@ bool applyStaticStyles(StaticSvg& doc)
 	{
 		return false;
 	}
-	return applyStaticStylesNode(doc, 0, InheritedPaintState{});
+	qsizetype stylePropApplications = 0;
+	return applyStaticStylesNode(doc, 0, InheritedPaintState{}, stylePropApplications);
 }
 
 void writeNode(const StaticSvg& doc, qsizetype nodeIdx, QXmlStreamWriter& writer)
