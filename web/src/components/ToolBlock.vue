@@ -273,7 +273,7 @@ function runNow(): void {
       @transitioncancel.self="onFolded"
     >
       <div class="fold">
-        <ToolBody v-if="bodyBuilt" :block="block" />
+        <ToolBody v-if="bodyBuilt" :block="block" :active="expanded" />
       </div>
     </div>
     <!-- After the body, as in the GUI: the end of the conversation shows the buttons, not the input. -->

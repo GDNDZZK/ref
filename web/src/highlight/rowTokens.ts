@@ -6,6 +6,16 @@ import { languageFromPath } from './languages.ts'
 
 export type RowTokens = readonly (readonly HighlightToken[] | undefined)[]
 
+export const MAX_DIFF_SIDE_CHARS = 32 * 1024
+const DIFF_BUDGET_MS = 4
+const DIFF_SIDES_PER_YIELD = 8
+
+interface DiffYieldBudget {
+  yieldedFirst: boolean
+  sliceStart: number
+  sidesSinceYield: number
+}
+
 const DEFAULT_LIGHT_FG = BREEZE_LIGHT.colors?.['editor.foreground']?.toLowerCase()
 const DEFAULT_DARK_FG = BREEZE_DARK.colors?.['editor.foreground']?.toLowerCase()
 
@@ -81,16 +91,74 @@ export async function highlightSourceRows(
   return result
 }
 
+function totalLinesChars(lines: readonly string[]): number {
+  if (lines.length === 0) return 0
+  let total = lines.length - 1
+  for (const line of lines) total += line.length
+  return total
+}
+
+function yieldDiffTask(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const onAbort = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      resolve()
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, 0)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function maybeYieldDiffTask(budget: DiffYieldBudget, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false
+  const needsYield =
+    !budget.yieldedFirst ||
+    budget.sidesSinceYield >= DIFF_SIDES_PER_YIELD ||
+    (budget.sidesSinceYield > 0 && performance.now() - budget.sliceStart >= DIFF_BUDGET_MS)
+  if (!needsYield) return true
+  await yieldDiffTask(signal)
+  if (signal?.aborted) return false
+  budget.yieldedFirst = true
+  budget.sliceStart = performance.now()
+  budget.sidesSinceYield = 0
+  return true
+}
+
+async function highlightDiffSide(
+  lines: readonly string[],
+  language: string,
+  signal?: AbortSignal,
+  budget?: DiffYieldBudget,
+): Promise<HighlightToken[][] | 'skipped' | undefined> {
+  if (signal?.aborted) return undefined
+  if (lines.length === 0 || totalLinesChars(lines) > MAX_DIFF_SIDE_CHARS) return 'skipped'
+  if (budget && !(await maybeYieldDiffTask(budget, signal))) return undefined
+  if (signal?.aborted) return undefined
+  const tokens = await highlightLines(lines, language, signal)
+  if (signal?.aborted || !tokens) return undefined
+  if (budget) budget.sidesSinceYield++
+  return tokens
+}
+
 async function highlightDiffSegment(
   rows: readonly DiffRow[],
   start: number,
   end: number,
   language: string,
   result: (readonly HighlightToken[] | undefined)[],
+  signal?: AbortSignal,
+  budget?: DiffYieldBudget,
 ): Promise<boolean> {
+  if (signal?.aborted) return false
   const oldIndices: number[] = []
   const oldLines: string[] = []
   const newLines: string[] = []
+  let hasAdded = false
 
   for (let i = start; i < end; i++) {
     const row = rows[i]
@@ -99,6 +167,7 @@ async function highlightDiffSegment(
       oldIndices.push(i)
       oldLines.push(row.text)
     } else if (row.kind === 'added') {
+      hasAdded = true
       newLines.push(row.text)
     } else {
       oldIndices.push(i)
@@ -107,25 +176,29 @@ async function highlightDiffSegment(
     }
   }
 
-  const oldTokens = await highlightLines(oldLines, language)
-  const newTokens = await highlightLines(newLines, language)
-  if (!oldTokens || !newTokens) return false
+  const oldTokens = await highlightDiffSide(oldLines, language, signal, budget)
+  if (oldTokens === undefined || signal?.aborted) return false
 
-  for (let k = 0; k < oldIndices.length; k++) {
-    const target = oldIndices[k]
-    const line = oldTokens[k]
-    if (target !== undefined && line) result[target] = stripLine(line)
+  const newTokens = hasAdded ? await highlightDiffSide(newLines, language, signal, budget) : 'skipped'
+  if (newTokens === undefined || signal?.aborted) return false
+
+  if (oldTokens !== 'skipped') {
+    for (let k = 0; k < oldIndices.length; k++) {
+      const target = oldIndices[k]
+      const line = oldTokens[k]
+      if (target !== undefined && line) result[target] = stripLine(line)
+    }
   }
 
-  let newCursor = 0
-  for (let i = start; i < end; i++) {
-    const row = rows[i]
-    if (!row || row.kind === 'removed') continue
-    if (row.kind === 'added') {
-      const line = newTokens[newCursor]
+  if (newTokens !== 'skipped') {
+    let newCursor = 0
+    for (let i = start; i < end; i++) {
+      const row = rows[i]
+      if (!row || row.kind === 'removed') continue
+      const line = row.kind === 'added' ? newTokens[newCursor] : undefined
       if (line) result[i] = stripLine(line)
+      newCursor++
     }
-    newCursor++
   }
 
   return true
@@ -134,14 +207,18 @@ async function highlightDiffSegment(
 export async function highlightDiffRows(
   rows: readonly DiffRow[],
   path: string,
+  signal?: AbortSignal,
 ): Promise<RowTokens | undefined> {
+  if (signal?.aborted) return undefined
   const language = languageFromPath(path)
   if (!language || totalDiffChars(rows) > MAX_CHARS) return undefined
 
   const result: (readonly HighlightToken[] | undefined)[] = Array.from({ length: rows.length })
+  const budget: DiffYieldBudget = { yieldedFirst: false, sliceStart: 0, sidesSinceYield: 0 }
   let index = 0
 
   while (index < rows.length) {
+    if (signal?.aborted) return undefined
     const current = rows[index]
     if (!current || current.kind === 'hunk' || current.kind === 'file') {
       index++
@@ -155,9 +232,9 @@ export async function highlightDiffRows(
       index++
     }
 
-    const ok = await highlightDiffSegment(rows, start, index, language, result)
-    if (!ok) return undefined
+    const ok = await highlightDiffSegment(rows, start, index, language, result, signal, budget)
+    if (!ok || signal?.aborted) return undefined
   }
 
-  return result
+  return signal?.aborted ? undefined : result
 }

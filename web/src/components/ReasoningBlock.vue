@@ -1,13 +1,15 @@
 <script setup lang="ts">
 // The model's reasoning: open while it streams, folded away once it ends (ReasoningBlock.qml).
-import { computed, ref, useTemplateRef } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useChatScroll } from '../composables/chatScroll.ts'
 import { useChatSession } from '../composables/chatSessionContext.ts'
 import { useStuck } from '../composables/useStuck.ts'
 import { useTheme } from '../composables/useTheme.ts'
 import { useIncrementalMarkdown } from '../markdown/useIncrementalMarkdown.ts'
+import type { MarkdownSegment } from '../markdown/useIncrementalMarkdown.ts'
 import type { ReasoningBlock } from '../model/blocks.ts'
+import { prefersReducedMotion } from '../motion/reducedMotion.ts'
 import { PULSE_DIMMED, usePulse } from '../motion/usePulse.ts'
 import { motion } from '../theme/generated/motion.ts'
 import Chevron from './Chevron.vue'
@@ -21,6 +23,7 @@ const session = useChatSession()
 const root = useTemplateRef<HTMLElement>('root')
 const header = useTemplateRef<HTMLElement>('header')
 const title = useTemplateRef<HTMLElement>('title')
+const body = useTemplateRef<HTMLElement>('body')
 const sentinel = useTemplateRef<HTMLElement>('sentinel')
 const stuck = useStuck(sentinel)
 
@@ -28,22 +31,72 @@ const stuck = useStuck(sentinel)
 const flipped = ref(false)
 const expanded = computed(() => (props.block.streaming || session.thinkingExpanded) !== flipped.value)
 const streaming = computed(() => props.block.streaming)
-const segments = useIncrementalMarkdown(() => ({
-  text: props.block.text,
-  streaming: props.block.streaming,
-  isDark: isDark.value,
-}))
+const closingSegments = shallowRef<readonly MarkdownSegment[] | undefined>()
+let holdingHeader = false
+
+const liveSegments = useIncrementalMarkdown(() =>
+  expanded.value
+    ? { text: props.block.text, streaming: props.block.streaming, isDark: isDark.value }
+    : { text: '', streaming: false, isDark: false },
+)
 usePulse(title, streaming, { dimmed: PULSE_DIMMED, period: motion.calmPulse })
 
+function canAnimateFold(): boolean {
+  if (prefersReducedMotion()) return false
+  const el = body.value
+  if (!el || typeof getComputedStyle !== 'function') return false
+  const durations = getComputedStyle(el).transitionDuration
+  if (!durations) return false
+  return durations.split(',').some((part) => Number.parseFloat(part) > 0)
+}
+
+function releaseHeader(): void {
+  if (!holdingHeader) return
+  holdingHeader = false
+  chatScroll.releaseHeader()
+}
+
+watch(
+  expanded,
+  (isExpanded, wasExpanded) => {
+    if (isExpanded) {
+      closingSegments.value = undefined
+      releaseHeader()
+      return
+    }
+    if (wasExpanded && canAnimateFold() && liveSegments.value.length > 0) {
+      closingSegments.value = liveSegments.value
+      return
+    }
+    closingSegments.value = undefined
+    releaseHeader()
+  },
+  { flush: 'sync' },
+)
+
+onBeforeUnmount(() => {
+  closingSegments.value = undefined
+  releaseHeader()
+})
+
+const renderedSegments = computed(() => {
+  if (expanded.value) return liveSegments.value
+  return closingSegments.value ?? []
+})
+const showThoughts = computed(() => expanded.value || closingSegments.value !== undefined)
+
 function toggle(): void {
-  if (expanded.value && stuck.value && root.value && header.value) {
+  if (expanded.value && stuck.value && root.value && header.value && canAnimateFold()) {
     chatScroll.holdHeader(root.value, header.value.offsetHeight)
+    holdingHeader = true
   }
   flipped.value = !flipped.value
 }
 
 function onFolded(event: TransitionEvent): void {
-  if (event.propertyName === 'grid-template-rows') chatScroll.releaseHeader()
+  if (event.propertyName !== 'grid-template-rows') return
+  if (!expanded.value) closingSegments.value = undefined
+  releaseHeader()
 }
 </script>
 
@@ -62,17 +115,18 @@ function onFolded(event: TransitionEvent): void {
       <span ref="title" class="title">{{ block.streaming ? t('chat.thinking') : t('chat.thought') }}</span>
     </button>
     <div
+      ref="body"
       class="body"
       :class="{ open: expanded }"
       @transitionend.self="onFolded"
       @transitioncancel.self="onFolded"
     >
       <div class="fold">
-        <div class="thoughts">
+        <div v-if="showThoughts" class="thoughts">
           <span class="rule" />
           <div class="prose">
             <!-- eslint-disable-next-line vue/no-v-html -->
-            <div v-for="seg in segments" :key="seg.key" class="prose-segment" v-html="seg.html" />
+            <div v-for="seg in renderedSegments" :key="seg.key" class="prose-segment" v-html="seg.html" />
           </div>
         </div>
       </div>

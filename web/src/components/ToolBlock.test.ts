@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { ref, shallowReactive } from 'vue'
-import { describe, expect, it, vi } from 'vitest'
+import { nextTick, ref, shallowReactive } from 'vue'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import editWarningsPart from '../../../crates/proto/fixtures/part/tool_done_edit_warnings.json'
 import { chatScrollKey } from '../composables/chatScroll.ts'
 import { chatSessionKey } from '../composables/chatSessionContext.ts'
@@ -15,6 +15,23 @@ import { info } from '../model/testMessages.ts'
 import { useConnectionStore } from '../stores/connection.ts'
 import { useWorkspaceStore } from '../stores/workspace.ts'
 import ToolBlock from './ToolBlock.vue'
+
+const highlightDiffRowsSpy = vi.hoisted(() => vi.fn())
+
+vi.mock('../highlight/rowTokens.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../highlight/rowTokens.ts')>()
+  return {
+    ...actual,
+    highlightDiffRows: (...args: Parameters<typeof actual.highlightDiffRows>) => {
+      highlightDiffRowsSpy(...args)
+      return actual.highlightDiffRows(...args)
+    },
+  }
+})
+
+beforeEach(() => {
+  highlightDiffRowsSpy.mockClear()
+})
 
 type ToolPart = Extract<Part, { type: 'tool' }>
 
@@ -169,18 +186,29 @@ describe('ToolBlock', () => {
     expect(wrapper.session.stop).toHaveBeenCalledTimes(1)
   })
 
-  it('highlights collapsed diff previews and expanded edit cards', async () => {
+  it('keeps collapsed diff previews unhighlighted and highlights expanded edit cards', async () => {
     const part = editWarningsPart as unknown as ToolPart
     const block = blockFromPart(part)
     const collapsed = mountToolBlock(block, false)
     await flushPromises()
-    await vi.waitFor(() => expect(collapsed.find('.diff-preview .row.added .token').exists()).toBe(true))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(collapsed.find('.diff-preview .row.added').exists()).toBe(true)
+    expect(collapsed.get('.diff-preview .row.added .text').text().length).toBeGreaterThan(0)
+    expect(collapsed.find('.diff-preview .row.added .token').exists()).toBe(false)
+    expect(highlightDiffRowsSpy).not.toHaveBeenCalled()
     collapsed.unmount()
 
     const expanded = mountToolBlock(block, true)
     await flushPromises()
     await vi.waitFor(() => expect(expanded.find('.rows .row.added .token').exists()).toBe(true))
+    expect(highlightDiffRowsSpy).toHaveBeenCalledTimes(1)
     expect(expanded.find('pre.text').exists()).toBe(false)
+
+    expanded.session.detailsExpanded = false
+    await nextTick()
+    await flushPromises()
+    expect(expanded.find('.body .rows .row.added .token').exists()).toBe(false)
+    expect(highlightDiffRowsSpy).toHaveBeenCalledTimes(1)
     expanded.unmount()
   })
 

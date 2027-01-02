@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import permissionFixture from '../../../crates/proto/fixtures/session_event/permission.json'
 import { createAppI18n } from '../i18n/index.ts'
 import type { PermissionRequest } from '../proto/generated'
@@ -84,5 +84,17 @@ describe('ToolPermission', () => {
     expect(source).toMatch(/\.permission\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);/s)
     expect(source).toMatch(/\.fold\s*\{[^}]*min-width:\s*0;/s)
     expect(source).toMatch(/\.section\s*\{[^}]*min-width:\s*0;/s)
+  })
+
+  it('deactivates diff highlighting once the permission request is answered', async () => {
+    const wrapper = mountPermission(BASE_REQUEST)
+    await flushPromises()
+    await vi.waitFor(() => expect(wrapper.find('.rows .row.added .token').exists()).toBe(true))
+
+    await wrapper.setProps({ request: undefined })
+    await flushPromises()
+    expect(wrapper.find('.rows').exists()).toBe(true)
+    expect(wrapper.find('.rows .row.added .token').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

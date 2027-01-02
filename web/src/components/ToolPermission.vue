@@ -80,7 +80,7 @@ const choices = computed(() => {
             <span class="removed">-{{ preview.removed }}</span>
             <ToolChip v-if="preview.truncated">{{ t('tool.truncated') }}</ToolChip>
           </template>
-          <DiffView v-if="preview.diff" :diff="preview.diff" :path="path" />
+          <DiffView v-if="preview.diff" :diff="preview.diff" :path="path" :active="request !== undefined" />
         </ToolSection>
         <div class="choices">
           <span v-if="readonly" class="readonly-status">{{ t('observer.waitingApproval') }}</span>

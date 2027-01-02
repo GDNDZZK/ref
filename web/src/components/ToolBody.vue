@@ -40,7 +40,9 @@ import ToolOutput from './ToolOutput.vue'
 import ToolSection from './ToolSection.vue'
 import ToolText from './ToolText.vue'
 
-const props = defineProps<{ block: ToolBlock }>()
+const props = withDefaults(defineProps<{ block: ToolBlock; active?: boolean }>(), {
+  active: true,
+})
 
 const JSON_INDENT = 2
 const HTTP_BAD_REQUEST = 400
@@ -230,7 +232,7 @@ function open(target: string): void {
           <span class="added">+{{ countOf('added') }}</span>
           <span class="removed">-{{ countOf('removed') }}</span>
         </div>
-        <DiffView :diff="diff!" :path="metaString(meta, 'path')" />
+        <DiffView :diff="diff!" :path="metaString(meta, 'path')" :active="active" />
         <div v-if="warnings.length > 0" class="warnings">
           <div v-for="(warning, index) in warnings" :key="index" class="warning">{{ warning }}</div>
         </div>

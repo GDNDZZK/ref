@@ -411,17 +411,46 @@ export interface DiffRow {
   text: string
 }
 
+export interface DiffPreview {
+  rows: DiffRow[]
+  hidden: number
+}
+
+function parseDiffLine(line: string): DiffRow {
+  if (line.startsWith('+++') || line.startsWith('---')) return { kind: 'file', sign: '', text: line }
+  if (line.startsWith('@@')) return { kind: 'hunk', sign: '', text: line }
+  if (line.startsWith('+')) return { kind: 'added', sign: '+', text: line.slice(1) }
+  if (line.startsWith('-')) return { kind: 'removed', sign: '-', text: line.slice(1) }
+  return { kind: 'context', sign: '', text: line.startsWith(' ') ? line.slice(1) : line }
+}
+
 export function parseDiff(diff: string): DiffRow[] {
-  return diff
-    .trimEnd()
-    .split('\n')
-    .map((line): DiffRow => {
-      if (line.startsWith('+++') || line.startsWith('---')) return { kind: 'file', sign: '', text: line }
-      if (line.startsWith('@@')) return { kind: 'hunk', sign: '', text: line }
-      if (line.startsWith('+')) return { kind: 'added', sign: '+', text: line.slice(1) }
-      if (line.startsWith('-')) return { kind: 'removed', sign: '-', text: line.slice(1) }
-      return { kind: 'context', sign: '', text: line.startsWith(' ') ? line.slice(1) : line }
-    })
+  return diff.trimEnd().split('\n').map(parseDiffLine)
+}
+
+export function parseDiffPreview(diff: string, limit: number): DiffPreview {
+  const trimmed = diff.trimEnd()
+  const maxRows = Math.max(0, Math.floor(limit))
+  const rows: DiffRow[] = []
+  let start = 0
+
+  while (rows.length < maxRows) {
+    const nl = trimmed.indexOf('\n', start)
+    if (nl === -1) {
+      rows.push(parseDiffLine(trimmed.slice(start)))
+      return { rows, hidden: 0 }
+    }
+    rows.push(parseDiffLine(trimmed.slice(start, nl)))
+    start = nl + 1
+  }
+
+  let hidden = 1
+  let pos = trimmed.indexOf('\n', start)
+  while (pos !== -1) {
+    hidden++
+    pos = trimmed.indexOf('\n', pos + 1)
+  }
+  return { rows, hidden }
 }
 
 // ---- read and grep: `[path#tag]` followed by numbered lines ------------------------------------
